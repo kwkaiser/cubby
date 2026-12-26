@@ -168,22 +168,10 @@ const SCENES: &[Scene] = &[("status", status), ("empty", |_| {}), ("fixture", fi
     s.perm_menu = Some("per_1".into());
 })];
 
-static FONTS: &[&[u8]] = &[
-    rune_theme_opencode::FONTS[0],
-    rune_theme_opencode::FONTS[1],
-    rune_theme_opencode::FONTS[2],
-    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Italic.ttf"),
-];
-
-static ICON_FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/OpenMono-Icons.ttf")];
-
 fn main() {
     let spec = AppSpec {
         scenes: SCENES,
-        fonts: FONTS,
-        families: ("Inter", "OpenMono"),
+        families: ("system-ui", "ui-monospace"),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -191,7 +179,6 @@ fn main() {
         ..AppSpec::new("wyrda", (1280.0, 820.0), App::init, view::view)
     };
     Runtime::new(spec)
-        .lazy_pua_fonts(ICON_FONTS)
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)
         .settle_ready(std::time::Duration::from_secs(30), App::settled)

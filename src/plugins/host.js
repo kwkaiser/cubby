@@ -212,7 +212,7 @@ const Theme = {
         return native.resolve(color);
     },
     Font(family) {
-        return family === "mono" ? "OpenMono" : "Inter";
+        return family === "mono" ? "ui-monospace" : "system-ui";
     },
     Scheme() {
         return "system";

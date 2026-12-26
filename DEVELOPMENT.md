@@ -80,9 +80,9 @@ Pinned in `Cargo.toml`; bump both together, because OpenCode Desktop pins its ow
   `packages/desktop`)
 - **rune** `anomalyco/rune` @ `591bc516d500b169855c176a50eab40f38c11dec`
 
-Beyond the crates, a few assets are copied from OpenCode Desktop at that revision: the context
-plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fonts
-(`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
+Beyond the crates, the context plugin (`plugins/context/`) is copied from OpenCode Desktop at
+that revision, which Desktop loads from disk. Fonts are not vendored: the UI uses the system's
+`system-ui` and `ui-monospace` families. The context plugin carries local changes: a tool-definition browser
 (`tool_defs.js`) and markdown / highlighted-code rendering in the raw context reader
 (`raw_modal.js`). Re-apply them when bumping the pinned revision.
 
