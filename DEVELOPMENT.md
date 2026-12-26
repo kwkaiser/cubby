@@ -43,7 +43,7 @@ as OpenCode's own terminal tabs.
 - **The server is the source of truth.** wyrda finds or starts `opencode serve` and keeps
   sessions, archives, credentials and terminals there, so it stays interoperable with OpenCode
   Desktop and the CLI.
-- **Fit the existing workflow.** herdr's Ctrl-a leader and keybindings, tmt for tasks, the stylix
+- **Fit the existing workflow.** herdr's Ctrl-a leader and keybindings, the stylix
   theme, and vim-style editing through a plugin.
 - **Performance and cross-platform builds** come first. Rune targets macOS, Linux and Windows.
 
@@ -65,8 +65,8 @@ unchanged.
         ├ opencode-feature-review / -terminal-surface       review panel, terminal tabs
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
-        └ wyrda-only                                        workspaces, steps, archive,
-                                                            pairing, tmt finder, keybindings
+        └ wyrda-only                                        tags and session tree, steps,
+                                                            archive, pairing, keybindings
 ```
 
 Network work runs on opencode-kit's async runtime. Results come back over channels and wake the UI
@@ -80,21 +80,26 @@ Pinned in `Cargo.toml`; bump both together, because OpenCode Desktop pins its ow
   `packages/desktop`)
 - **rune** `anomalyco/rune` @ `591bc516d500b169855c176a50eab40f38c11dec`
 
-Beyond the crates, a few assets are copied unchanged from OpenCode Desktop at that revision: the
-context plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fonts
-(`assets/fonts/`, OFL).
+Beyond the crates, a few assets are copied from OpenCode Desktop at that revision: the context
+plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fonts
+(`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
+(`tool_defs.js`) and markdown / highlighted-code rendering in the raw context reader
+(`raw_modal.js`). Re-apply them when bumping the pinned revision.
 
 ## What wyrda adds
 
-- **Workspaces**: sessions are grouped by directory in a sidebar tree. A navigation mode lets you
-  move through it with the keyboard.
+- **Tags**: sessions carry tags (`spike`, `key=value`), kept in `~/.local/state/wyrda/tags.toml`.
+  A few keys are special: `workspace=<name>` groups sessions in the sidebar tree, `parent=<id>`
+  nests a session under another (subagents and forks are nested automatically), and `archived`
+  is the server's own archive. Workspaces have their own picker (`C-a c`), separate from tags
+  (`C-a t`), and the sidebar can be filtered to sessions carrying every selected tag (`C-a b t`).
+  A navigation mode moves through the tree with vim keys.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
   renaming. `C-a ?` lists every binding; the list lives in `src/keys.rs`.
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
-- **Archive**: archiving, not deleting, is the default way to get rid of a session or workspace.
-- **tmt finder**: herdr's fzf-driven `tmt pick` / `create` / `close` flows, with tmt's own
-  previews.
+- **Archive**: archiving, not deleting, is the default way to get rid of a session; archived
+  sessions can be shown inline with `C-a h`.
 - **Plugins**: OpenCode's plugin contract, with a small wyrda extension for composer keys, which
   the vim-mode plugin uses.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
@@ -103,7 +108,7 @@ context plugin (`plugins/context/`), which Desktop loads from disk, and the Open
 ## Configuration
 
 `~/.config/wyrda/config.toml` (or `$WYRDA_CONFIG`); every field is optional. Machine state
-(workspaces, paired servers) lives in TOML under `~/.local/state/wyrda/`. User plugins load from
+(tags, paired servers) lives in TOML under `~/.local/state/wyrda/`. User plugins load from
 `~/.config/wyrda/plugins/<id>/`.
 
 ## Build and test

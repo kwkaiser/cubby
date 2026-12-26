@@ -3,15 +3,16 @@ mod archive;
 mod bridge;
 mod config;
 mod connect;
-mod finder;
 mod keys;
 mod dock;
 mod events;
+mod filter;
 mod remote;
 mod review;
 mod plugins;
 mod service;
 mod steps;
+mod tags;
 mod suggest;
 mod term;
 mod theme;
@@ -52,7 +53,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
     changed |= connect::poll(s, tx);
-    changed |= finder::poll(s, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= session_view::poll(s, now, tx);
@@ -148,7 +148,17 @@ fn status(s: &mut App) {
     s.pending.extend(opencode_kit::model::parse_permission(&serde_json::json!({
         "id": "per_1", "sessionID": "ses_d", "action": "bash", "resources": ["rm -rf target"], "message": "Run rm -rf target",
     })));
-    s.sync_workspaces();
+    s.tags = tags::Tags::default();
+    s.tags.define(&tags::workspace("event-loop"));
+    s.tags.define("spike");
+    s.tags.define(&tags::workspace("docs"));
+    s.tags.put("ses_a", tags::workspace("event-loop"));
+    s.tags.put("ses_b", tags::workspace("event-loop"));
+    s.tags.put("ses_b", "spike".into());
+    s.tags.put("ses_c", format!("{}=ses_a", tags::PARENT));
+    s.tags.put("ses_d", format!("{}=ses_a", tags::PARENT));
+    s.tags.put("ses_a", "prio=high".into());
+    s.tags.open.insert("ses_a".into());
 }
 
 type Scene = (&'static str, fn(&mut App));

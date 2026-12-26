@@ -1,19 +1,18 @@
 use std::sync::mpsc::Receiver;
 
 use opencode_kit::client::Write;
-use opencode_kit::model::SessionInfo;
+use opencode_kit::model::{OptTimestamp, SessionCold, SessionInfo};
 use opencode_ui::widgets::LABEL;
 use rune::{Cursor, El, Tx, el, icon, row, text};
-use rune_theme_opencode::icons::{ARCHIVE, FOLDER, RESET, TRASH};
+use rune_theme_opencode::icons::{ARCHIVE, RESET, TRASH};
 use session_view::palette::Pal;
 
-use crate::app::{App, short_dir};
+use crate::app::App;
 use crate::config::Remove;
 use crate::ui;
-use crate::workspace::{Item, Workspace};
+use crate::workspace::Item;
 
 const LIMIT: usize = 200;
-const ROW_H: f32 = 30.0;
 
 #[derive(Default)]
 pub struct Archive {
@@ -43,9 +42,12 @@ impl App {
             self.sidebar_open = true;
             self.fetch_archived();
         }
-        if self.nav.is_some() {
-            self.nav = self.nav_items().into_iter().next();
+        if let Some(cur) = self.nav.clone()
+            && !self.nav_items().contains(&cur)
+        {
+            self.nav = Some(self.current_item());
         }
+        self.status = Some(if self.archive.shown { "Showing archived sessions".into() } else { "Hiding archived sessions".into() });
         tx.animated();
     }
 
@@ -56,71 +58,110 @@ impl App {
         }
     }
 
-    pub fn archive_session(&mut self, id: &str, tx: &mut Tx) {
+    fn known_ids(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.sessions
+            .iter()
+            .chain(&self.archive.sessions)
+            .chain(self.children.values().flatten())
+            .map(|i| i.id.to_string())
+            .filter(|id| seen.insert(id.clone()))
+            .collect()
+    }
+
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        self.known_ids().into_iter().filter(|k| self.descends(k, id)).collect()
+    }
+
+    pub fn ancestors(&self, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = id.to_owned();
+        while let Some(p) = self.parent_of(&cur) {
+            if p == id || out.contains(&p) || out.len() >= 64 {
+                break;
+            }
+            out.push(p.clone());
+            cur = p;
+        }
+        out
+    }
+
+    fn flag_archived(&mut self, id: &str, at: Option<i64>) {
+        let ts = at.map_or(OptTimestamp::NONE, OptTimestamp::some);
+        let copies = self.sessions.iter_mut().chain(self.archive.sessions.iter_mut()).chain(self.children.values_mut().flatten());
+        for info in copies.filter(|i| &*i.id == id) {
+            match info.cold.as_mut() {
+                Some(c) => c.archived = ts,
+                None if at.is_some() => info.cold = Some(Box::new(SessionCold { archived: ts, rare: None })),
+                None => {}
+            }
+        }
+    }
+
+    fn archive_one(&mut self, id: &str) {
         self.write(Write::Archive(id.to_owned()));
-        let title = self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
         if let Some(at) = self.sessions.iter().position(|s| &*s.id == id) {
             let info = self.sessions.remove(at);
             self.archive.sessions.insert(0, info);
         }
+        self.flag_archived(id, Some(self.now_ms()));
         self.unseen.remove(id);
-        self.confirm_delete = None;
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        self.status = Some(format!("Archived “{title}”"));
+    }
+
+    fn restore_one(&mut self, id: &str) {
+        self.write(Write::Unarchive(id.to_owned()));
+        if let Some(at) = self.archive.sessions.iter().position(|s| &*s.id == id) {
+            let info = self.archive.sessions.remove(at);
+            if info.parent.is_none() {
+                self.sessions.push(info);
+                self.sessions.sort_by_key(|i| std::cmp::Reverse(crate::workspace::activity(i)));
+            }
+        }
+        self.flag_archived(id, None);
+    }
+
+    fn title_of(&self, id: &str) -> String {
+        self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into())
+    }
+
+    pub fn archive_session(&mut self, id: &str, tx: &mut Tx) {
+        let title = self.title_of(id);
+        let below: Vec<String> = self.descendants(id).into_iter().filter(|d| !self.is_archived(d)).collect();
+        self.archive_one(id);
+        for d in &below {
+            self.archive_one(d);
+        }
+        self.confirm_delete = None;
+        self.status = Some(match below.len() {
+            0 => format!("Archived “{title}”"),
+            1 => format!("Archived “{title}” and 1 session under it"),
+            n => format!("Archived “{title}” and {n} sessions under it"),
+        });
         tx.animated();
     }
 
     pub fn restore_session(&mut self, id: &str, tx: &mut Tx) {
-        self.write(Write::Unarchive(id.to_owned()));
-        if let Some(at) = self.archive.sessions.iter().position(|s| &*s.id == id) {
-            let info = self.archive.sessions.remove(at);
-            let dir = info.directory.to_string();
-            self.sessions.push(info);
-            self.sessions.sort_by_key(|i| std::cmp::Reverse(i.updated));
-            if self.archived_workspaces.contains(&dir) {
-                self.restore_workspace(&dir, tx);
-            }
-            self.sync_workspaces();
+        let title = self.title_of(id);
+        let above: Vec<String> = self.ancestors(id).into_iter().filter(|a| self.is_archived(a)).collect();
+        self.restore_one(id);
+        for a in &above {
+            self.restore_one(a);
         }
         self.confirm_delete = None;
+        self.status = Some(match above.len() {
+            0 => format!("Restored “{title}”"),
+            1 => format!("Restored “{title}” and its parent"),
+            n => format!("Restored “{title}” and {n} sessions above it"),
+        });
         tx.animated();
     }
 
-    pub fn restore_workspace(&mut self, dir: &str, tx: &mut Tx) {
-        self.archived_workspaces.retain(|d| d != dir);
-        if !self.workspaces.iter().any(|w| w.dir == dir) {
-            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true, name: None });
-        }
-        self.save_workspaces();
-        tx.animated();
+    pub fn toggle_session_archived(&mut self, id: &str, tx: &mut Tx) {
+        if self.is_archived(id) { self.restore_session(id, tx) } else { self.archive_session(id, tx) }
     }
-
-    pub fn archive_items(&self) -> Vec<Item> {
-        let mut out: Vec<Item> = self.archived_workspaces.iter().cloned().map(Item::Workspace).collect();
-        out.extend(grouped(self).into_iter().flat_map(|(_, ss)| ss.into_iter().map(|s| Item::Session(s.id.to_string()))));
-        out
-    }
-
-    pub fn restore_item(&mut self, item: &Item, tx: &mut Tx) {
-        match item {
-            Item::Workspace(d) => self.restore_workspace(&d.clone(), tx),
-            Item::Session(id) => self.restore_session(&id.clone(), tx),
-        }
-    }
-}
-
-fn grouped(s: &App) -> Vec<(String, Vec<&SessionInfo>)> {
-    let mut out: Vec<(String, Vec<&SessionInfo>)> = Vec::new();
-    for info in &s.archive.sessions {
-        let dir = info.directory.to_string();
-        match out.iter_mut().find(|(d, _)| *d == dir) {
-            Some((_, list)) => list.push(info),
-            None => out.push((dir, vec![info])),
-        }
-    }
-    out
 }
 
 pub fn poll(s: &mut App) -> bool {
@@ -128,6 +169,7 @@ pub fn poll(s: &mut App) -> bool {
         Some(Ok(list)) => {
             s.archive.sessions = list.into_iter().filter(|i| i.parent.is_none()).collect();
             s.archive.loaded = true;
+            s.want_children();
             true
         }
         Some(Err(e)) => {
@@ -159,9 +201,9 @@ pub fn remove_button(s: &App, p: &Pal, id: &str) -> El {
     button(p, format!("archive-{id}"), "Archive session", &ARCHIVE, move |s, tx| s.archive_session(&id, tx))
 }
 
-pub fn archive_workspace_button(p: &Pal, dir: &str) -> El {
-    let dir = dir.to_owned();
-    button(p, format!("ws-archive-{dir}"), "Archive workspace", &ARCHIVE, move |s, tx| s.archive_workspace(&dir, tx))
+pub fn restore_button(p: &Pal, id: &str) -> El {
+    let id = id.to_owned();
+    button(p, format!("restore-{id}"), "Restore session", &RESET, move |s, tx| s.restore_session(&id, tx))
 }
 
 pub fn delete_button(s: &App, p: &Pal, id: &str) -> El {
@@ -191,7 +233,7 @@ pub fn toggle(s: &App, p: &Pal) -> El {
     row()
         .key("archive-toggle")
         .role("button")
-        .label(if on { "Show workspaces" } else { "Show archived" })
+        .label(if on { "Hide archived" } else { "Show archived" })
         .checked(on)
         .px(6.0)
         .h(22.0)
@@ -203,85 +245,7 @@ pub fn toggle(s: &App, p: &Pal) -> El {
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut App, tx: &mut Tx| s.toggle_archived(tx))
         .child(icon(&ARCHIVE, 13.0).color(if on { p.icon } else { p.icon_faint }))
-        .child(text(if on { "Done" } else { "Archived" }).font(LABEL).color(if on { p.text } else { p.faint }))
-}
-
-fn ring(s: &App, p: &Pal, item: Item, r: El) -> El {
-    if s.nav.as_ref() == Some(&item) { r.border(1.0, p.accent) } else { r }
-}
-
-fn base_row(key: String, label: String, indent: f32, p: &Pal) -> El {
-    row()
-        .key(key)
-        .role("listitem")
-        .label(label)
-        .w_full()
-        .h(ROW_H)
-        .pl(indent)
-        .pr(4.0)
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .fill(p.bg_deep)
-        .hover_fill(p.hover)
-}
-
-fn section(label: &str, p: &Pal) -> El {
-    text(label.to_owned()).key(format!("archive-section-{label}")).font(LABEL).color(p.faint).px(10.0).pt(6.0)
-}
-
-fn dir_name(dir: &str) -> String {
-    std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_owned())
-}
-
-pub fn rows(s: &App, p: &Pal) -> Vec<El> {
-    let mut out = Vec::new();
-    if !s.archived_workspaces.is_empty() {
-        out.push(section("Workspaces", p));
-        for dir in &s.archived_workspaces {
-            let restore = dir.clone();
-            let r = base_row(format!("archived-ws-{dir}"), short_dir(dir), 6.0, p)
-                .child(icon(&FOLDER, 15.0).color(p.icon_muted))
-                .child(text(dir_name(dir)).font(LABEL).color(p.muted).max_lines(1).grow(1.0).shrink().min_w(0.0))
-                .child(button(p, format!("restore-ws-{dir}"), "Restore workspace", &RESET, move |s, tx| s.restore_workspace(&restore, tx)));
-            out.push(ring(s, p, Item::Workspace(dir.clone()), r));
-        }
-    }
-    let groups = grouped(s);
-    if !groups.is_empty() {
-        out.push(section("Sessions", p));
-    }
-    for (dir, list) in groups {
-        out.push(
-            row()
-                .key(format!("archived-dir-{dir}"))
-                .h(ROW_H - 6.0)
-                .pl(10.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&FOLDER, 13.0).color(p.icon_faint))
-                .child(text(dir_name(&dir)).font(LABEL).color(p.faint).max_lines(1)),
-        );
-        for info in list {
-            let id = info.id.to_string();
-            let title = if info.title.is_empty() { "Untitled".to_owned() } else { info.title.to_string() };
-            let (open, restore) = (id.clone(), id.clone());
-            let active = s.active.as_deref() == Some(id.as_str());
-            let r = base_row(format!("archived-{id}"), title.clone(), 22.0, p)
-                .fill(if active { p.row_active } else { p.bg_deep })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, tx: &mut Tx| s.open_session(&open, tx))
-                .child(text(title).font(LABEL).color(if active { p.text } else { p.muted }).max_lines(1).grow(1.0).shrink().min_w(0.0))
-                .child(button(p, format!("restore-{id}"), "Restore session", &RESET, move |s, tx| s.restore_session(&restore, tx)))
-                .child(delete_button(s, p, &id));
-            out.push(ring(s, p, Item::Session(id), r));
-        }
-    }
-    if out.is_empty() {
-        let msg = if s.archive.loaded || s.link().is_none() { "Nothing archived" } else { "Loading archived sessions…" };
-        out.push(text(msg).key("archive-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
-    }
-    out
+        .child(text("Archived").font(LABEL).color(if on { p.text } else { p.faint }))
 }
 
 pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {

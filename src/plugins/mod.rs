@@ -1,3 +1,5 @@
+mod nodes;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -25,6 +27,7 @@ const CONTEXT: &[(&str, &str)] = &[
     ("tab_charts.js", include_str!("../../plugins/context/tab_charts.js")),
     ("tab_ledger.js", include_str!("../../plugins/context/tab_ledger.js")),
     ("tab_shared.js", include_str!("../../plugins/context/tab_shared.js")),
+    ("tool_defs.js", include_str!("../../plugins/context/tool_defs.js")),
 ];
 const VIM: &[(&str, &str)] = &[
     ("init.js", include_str!("../../plugins/vim/init.js")),
@@ -161,7 +164,14 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
     for node in opencode_plugin_runtime::ui_nodes::base_nodes::<crate::app::App>(|_| Vec::new()) {
         opts = opts.node(node);
     }
-    opts = opts.node(opencode_plugin_runtime::ui_nodes::node("dialogHeader", |a| opencode_plugin_runtime::ui_nodes::dialog_header(a, |e| e)));
+    opts = opts
+        .node(opencode_plugin_runtime::ui_nodes::node("dialogHeader", |a| {
+            opencode_plugin_runtime::ui_nodes::dialog_header(a, |close| {
+                close.cursor(rune::Cursor::Pointer).on_press(|s: &mut crate::app::App, tx: &mut rune::Tx| s.dismiss_plugin_dialog(tx))
+            })
+        }))
+        .node(opencode_plugin_runtime::ui_nodes::node("markdown", nodes::markdown))
+        .node(opencode_plugin_runtime::ui_nodes::node("code", nodes::code));
     opts
         .strict_props(false)
         .palette(Rc::new(opencode_plugin_runtime::theme::palette))
@@ -355,12 +365,12 @@ impl Plugins {
         }
     }
 
-    pub fn set_state(&mut self, state: Value, stamp: u64, dark: bool, server: Option<Server>) {
+    pub fn set_state(&mut self, state: Value, stamp: u64, dark: bool, server: Option<Server>) -> bool {
         let mut sh = self.shared.borrow_mut();
         sh.server = server;
         sh.dark = dark;
         if stamp == self.stamp {
-            return;
+            return false;
         }
         self.stamp = stamp;
         sh.state = state;
@@ -368,6 +378,7 @@ impl Plugins {
         for p in &self.list {
             p.script.set_palette(Rc::new(opencode_plugin_runtime::theme::palette));
         }
+        true
     }
 
     pub fn patch_composer(&self, composer: Value) {

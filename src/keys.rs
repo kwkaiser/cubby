@@ -20,36 +20,37 @@ pub struct Rename {
 type Group = (&'static str, &'static [(&'static str, &'static str)]);
 
 const LEADER: Group = ("Leader (C-a, then)", &[
-    ("c", "new workspace"),
     ("w", "navigation mode"),
     ("n", "new session"),
+    ("c", "workspace"),
+    ("C", "new session in directory"),
+    ("t", "tags"),
+    ("h", "show / hide archived"),
+    ("H", "archive / restore session"),
+    ("x ×2", "delete session"),
     ("1", "chat tab"),
     ("2 … 0", "terminal tab"),
     ("q", "close terminal tab"),
     ("r w / r s", "rename tab / workspace"),
-    ("x", "archive workspace"),
-    ("a", "archived list"),
     ("s", "steps panel"),
     ("d", "cycle timeline detail"),
-    ("b", "toggle sidebar"),
+    ("b b", "toggle sidebar"),
+    ("b t", "sidebar tag filter"),
     ("i", "connect a provider"),
-    ("g", "find task"),
-    ("G", "new task"),
-    ("X", "close task"),
     ("p", "pair a device"),
     ("o", "servers"),
     ("C-a", "send C-a to the terminal"),
     ("?", "this list"),
 ]);
 
-const ARCHIVED: Group = ("Archived list", &[("j / k", "move"), ("u", "restore"), ("⏎", "open read-only"), ("D D", "delete permanently"), ("a", "back"), ("esc", "leave")]);
-
-const FINDER: Group = ("Task finder", &[
-    ("⏎", "open"),
-    ("tab", "mark"),
-    ("ctrl-t", "tasks ↔ repos"),
-    ("ctrl-w", "make worktree"),
-    ("ctrl-x ×2", "tmt done"),
+const TAGS: Group = ("Tags (C-a t) / workspaces (C-a c)", &[
+    ("tab", "mark / unmark"),
+    ("⏎", "apply marked tags"),
+    ("ctrl-⏎", "create typed tag + apply"),
+    ("ctrl-x ×2", "delete tag everywhere"),
+    ("key=value", "one value per key"),
+    ("filter: tab", "toggle tag"),
+    ("filter: ctrl-c", "clear filter"),
     ("esc", "close"),
 ]);
 
@@ -66,27 +67,29 @@ fn nav(remove: Remove) -> Group {
     match remove {
         Remove::Archive => ("Navigation mode", &[
             ("j / k", "move"),
+            ("J / K", "reorder / change workspace"),
             ("g / G", "first / last"),
             ("h / l", "fold / unfold"),
             ("⏎ / o", "open"),
             ("n", "new session here"),
-            ("c", "new workspace"),
+            ("t / c", "tags / workspace"),
+            ("y / p", "yank / put under"),
             ("d d", "archive session"),
+            ("u", "restore archived"),
             ("D D", "delete session"),
-            ("x", "archive workspace"),
-            ("a", "archived list"),
             ("q / esc", "leave"),
         ]),
         Remove::Delete => ("Navigation mode", &[
             ("j / k", "move"),
+            ("J / K", "reorder / change workspace"),
             ("g / G", "first / last"),
             ("h / l", "fold / unfold"),
             ("⏎ / o", "open"),
             ("n", "new session here"),
-            ("c", "new workspace"),
+            ("t / c", "tags / workspace"),
+            ("y / p", "yank / put under"),
             ("d d / D D", "delete session"),
-            ("x", "archive workspace"),
-            ("a", "archived list"),
+            ("u", "restore archived"),
             ("q / esc", "leave"),
         ]),
     }
@@ -137,9 +140,12 @@ impl App {
                 Some((Target::Session(sid), title))
             }
             "s" => {
-                let dir = self.directory.clone();
-                let current = self.workspace_name(&dir);
-                Some((Target::Workspace(dir), current))
+                let name = match &self.nav {
+                    Some(crate::workspace::Item::Workspace(w)) => w.clone(),
+                    Some(crate::workspace::Item::Session(id)) => self.workspace_of(id),
+                    None => self.current_workspace(),
+                };
+                (!name.is_empty()).then(|| (Target::Workspace(name.clone()), name))
             }
             _ => None,
         }
@@ -168,8 +174,10 @@ impl App {
                 tx.animated();
             }
             None => {
-                if pick == "w" {
-                    self.status = Some("Nothing to rename yet".into());
+                match pick.as_str() {
+                    "w" => self.status = Some("Nothing to rename yet".into()),
+                    "s" => self.status = Some("This session isn't in a workspace".into()),
+                    _ => {}
                 }
                 self.close_rename(tx);
             }
@@ -192,13 +200,26 @@ impl App {
         let srv = self.link().map(|l| l.server.clone());
         match r.target {
             Target::Choose => {}
-            Target::Workspace(dir) => {
-                if let Some(w) = self.workspaces.iter_mut().find(|w| w.dir == dir) {
-                    let base = crate::workspace::base_name(&dir);
-                    w.name = (!name.is_empty() && name != base).then_some(name);
-                    w.pinned = true;
+            Target::Workspace(old) => {
+                let (from, to) = (crate::tags::workspace(&old), crate::tags::workspace(&name));
+                if name.is_empty() || name == old {
+                } else if name.chars().any(char::is_whitespace) {
+                    self.status = Some("Workspace names can't contain spaces".into());
+                } else if self.tags.defined.contains(&to) {
+                    self.status = Some(format!("{to} already exists"));
+                } else {
+                    self.tags.define(&from);
+                    self.tags.rename(&from, &to);
+                    if self.draft_workspace.as_deref() == Some(old.as_str()) {
+                        self.draft_workspace = Some(name.clone());
+                    }
+                    if let Some(crate::workspace::Item::Workspace(w)) = &mut self.nav
+                        && *w == old
+                    {
+                        *w = name.clone();
+                    }
+                    self.save_tags();
                 }
-                self.save_workspaces();
             }
             Target::Tab { sid, id, number } => {
                 let title = if name.is_empty() { number.to_string() } else { format!("{number}:{name}") };
@@ -252,7 +273,7 @@ fn group(p: &Pal, (title, keys): Group) -> El {
 
 fn help_card(s: &App, p: &Pal) -> El {
     let left = col().w(320.0).gap(18.0).child(group(p, LEADER));
-    let right = col().w(320.0).gap(18.0).child(group(p, nav(s.cfg.remove))).child(group(p, ARCHIVED)).child(group(p, FINDER));
+    let right = col().w(320.0).gap(18.0).child(group(p, nav(s.cfg.remove))).child(group(p, TAGS));
     let third = col().w(300.0).gap(18.0).child(group(p, COMPOSER)).child(group(p, DIALOGS));
     col()
         .key("help-body")
@@ -273,11 +294,11 @@ fn rename_card(p: &Pal, r: &Rename) -> El {
             let title = match target {
                 Target::Tab { number, .. } => format!("Tab {number}"),
                 Target::Session(_) => "Session".to_owned(),
-                Target::Workspace(dir) => format!("Workspace {}", crate::app::short_dir(dir)),
+                Target::Workspace(name) => format!("Workspace {name}"),
                 Target::Choose => String::new(),
             };
             let placeholder = match target {
-                Target::Workspace(dir) => crate::workspace::base_name(dir),
+                Target::Workspace(name) => name.clone(),
                 Target::Tab { .. } => "terminal".to_owned(),
                 _ => "Untitled".to_owned(),
             };

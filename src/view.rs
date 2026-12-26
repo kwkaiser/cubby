@@ -1,14 +1,14 @@
 use opencode_kit::model::SessionInfo;
 use opencode_ui::widgets::{BODY, BODY_MED, LABEL};
 use rune::{Cursor, Cx, El, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
-use rune_theme_opencode::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, NEW_SESSION, PLUS, SPEECH_BUBBLE, TERMINAL};
+use rune_theme_opencode::icons::{BRAIN, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FORK, NEW_SESSION, SPEECH_BUBBLE, TERMINAL, WORKSPACE};
 use session_view::TimelineHost;
 use session_view::composer::dock;
 use session_view::palette::Pal;
 
 use crate::app::{App, Conn, Panel, short_dir};
 use crate::ui;
-use crate::workspace::Item;
+use crate::workspace::{Item, Node, workspace_label};
 
 const ROW_H: f32 = 30.0;
 const GLIDE: Spring = Spring::new(0.26, 0.0);
@@ -59,7 +59,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(workspace_prompt(s, p));
     layers.extend(crate::remote::overlays(s, p));
     layers.extend(crate::connect::overlays(s, p, cx));
-    layers.extend(crate::finder::overlays(s, p, cx));
+    layers.extend(crate::tags::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
     el().key("root").w_full().h_full().children(layers)
 }
@@ -153,13 +153,13 @@ fn header(s: &App, p: &Pal) -> El {
             .child(icon(&rune_theme_opencode::icons::GLOBE, 12.0).color(p.icon))
             .child(text(r.name.clone()).font(LABEL).color(p.text).max_lines(1))
     });
-    let leader = s.leader.is_some().then(|| {
+    let leader = (s.leader.is_some() || s.chord).then(|| {
         row().key("leader").px(8.0).h(22.0).center_y().radius(5.0).fill(p.accent)
-            .child(text("C-a").font(LABEL).color(p.bg_base))
+            .child(text(if s.chord { "C-a b" } else { "C-a" }).font(LABEL).color(p.bg_base))
     });
     let nav = s.nav.is_some().then(|| {
         row().key("nav-mode").px(8.0).h(22.0).center_y().radius(5.0).fill(p.row_active)
-            .child(text(if s.archive.shown { "ARCHIVED" } else { "NAV" }).font(LABEL).color(p.text).max_lines(1))
+            .child(text(if s.archive.shown { "NAV · ARCHIVED" } else { "NAV" }).font(LABEL).color(p.text).max_lines(1))
     });
     row()
         .key("header")
@@ -207,7 +207,7 @@ fn tab_strip(s: &App, p: &Pal) -> El {
 fn workspace_prompt(s: &App, p: &Pal) -> Vec<El> {
     let Some(prompt) = s.ws_prompt.as_ref() else { return Vec::new() };
     let matches = prompt.matches();
-    let field = opencode_ui::popover::search_field(p, "workspace-path", &prompt.edit, "Directory for the new workspace")
+    let field = opencode_ui::popover::search_field(p, "workspace-path", &prompt.edit, "Directory for the new session")
         .on_edit(|s: &mut App| &mut s.ws_prompt.as_mut().expect("prompt").edit)
         .on_input_key(|s: &mut App, ev, tx| s.workspace_prompt_key(ev, tx));
     let rows: Vec<El> = matches
@@ -248,7 +248,7 @@ fn workspace_prompt(s: &App, p: &Pal) -> Vec<El> {
         .px(8.0)
         .py(8.0)
         .gap(6.0)
-        .child(text("New workspace").font(BODY_MED).color(p.text).px(6.0).pt(4.0))
+        .child(text("New session in directory").font(BODY_MED).color(p.text).px(6.0).pt(4.0))
         .child(row().key("workspace-field").w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(field))
         .child(col().key("workspace-matches").w_full().gap(1.0).children(rows));
     ui::dialog("workspace", p, card, Some(120.0), App::close_workspace_prompt)
@@ -362,44 +362,31 @@ fn empty(s: &App, p: &Pal) -> El {
         .gap(6.0)
         .child(text("New session").font(BODY_MED).color(p.text))
         .child(text(short_dir(&s.directory)).font(BODY).color(p.muted))
+        .children(s.draft_workspace.clone().map(|w| text(w).font(LABEL).color(p.faint)))
 }
 
 fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
-    let new = row()
-        .key("new-workspace")
-        .role("button")
-        .label("New workspace")
-        .focusable(true)
-        .w_full()
-        .h(ROW_H)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .hover_fill(p.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(|s: &mut App, tx: &mut Tx| s.open_workspace_prompt(tx))
-        .child(icon(&PLUS, 16.0).color(p.icon))
-        .child(text("New workspace").font(LABEL).color(p.text));
     let mut rows: Vec<El> = Vec::new();
-    for w in s.workspaces.iter().filter(|_| !s.archive.shown) {
-        rows.push(workspace_row(s, p, w, rm));
-        let mut sessions: Vec<El> = s.workspace_sessions(&w.dir).map(|i| session_row(s, p, i, rm)).collect();
-        if sessions.is_empty() {
-            sessions.push(text("No sessions yet").key(format!("empty-{}", w.dir)).font(LABEL).color(p.faint).pl(22.0).h(ROW_H));
+    for n in s.tree() {
+        match &n.item {
+            Item::Workspace(name) => {
+                rows.push(workspace_row(s, p, name, &n, rm));
+                if n.open && n.kids == 0 {
+                    rows.push(text("No sessions yet").key(format!("empty-{name}")).font(LABEL).color(p.faint).pl(36.0).h(ROW_H));
+                }
+            }
+            Item::Session(id) => {
+                if let Some(info) = s.session(id) {
+                    rows.push(session_row(s, p, info, &n, rm));
+                }
+            }
         }
-        let group = col()
-            .key(format!("ws-sessions-{}", w.dir))
-            .w_full()
-            .gap(1.0)
-            .animated_height_auto(w.open, side_spring(rm))
-            .children(sessions);
-        rows.push(inert_when(group, !w.open));
     }
-    if s.archive.shown {
-        rows = crate::archive::rows(s, p);
+    if rows.is_empty() {
+        let msg = if s.sessions_loaded || s.link().is_none() { "No sessions yet" } else { "Loading sessions…" };
+        rows.push(text(msg).key("sidebar-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
     }
-    let list = col().key(if s.archive.shown { "archive-list" } else { "workspace-list" }).w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(1.0).motion(glide(rm)).children(rows);
+    let list = col().key("workspace-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(1.0).motion(glide(rm)).children(rows);
     let inner = col()
         .key("sidebar")
         .w(s.cfg.sidebar_width)
@@ -409,17 +396,17 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         .pb(8.0)
         .gap(8.0)
         .fill(p.bg_deep)
-        .child(new)
         .child(
             row()
                 .key("sidebar-heading")
                 .w_full()
                 .pl(10.0)
                 .center_y()
-                .child(text(if s.archive.shown { "Archived" } else { "Workspaces" }).font(LABEL).color(p.faint))
+                .child(text("Workspaces").font(LABEL).color(p.faint))
                 .child(el().grow(1.0))
                 .child(crate::archive::toggle(s, p)),
         )
+        .children(crate::filter::panel(s, p))
         .child(list);
     let slot = row()
         .key("sidebar-slot")
@@ -450,16 +437,31 @@ fn nav_ring(s: &App, p: &Pal, item: &Item, r: El) -> El {
     if s.nav.as_ref() == Some(item) { r.border(1.0, p.accent) } else { r }
 }
 
-fn workspace_row(s: &App, p: &Pal, w: &crate::workspace::Workspace, rm: bool) -> El {
-    let dir = w.dir.clone();
-    let current = s.directory == w.dir;
-    let name = s.workspace_name(&w.dir);
-    let count = s.workspace_sessions(&w.dir).count();
-    let (toggle_dir, new_dir, open) = (dir.clone(), dir.clone(), w.open);
+
+fn chevron(p: &Pal, key: String, item: Item, open: bool, shown: bool) -> El {
+    let slot = el().key(key).size(14.0, 14.0).center();
+    if !shown {
+        return slot;
+    }
+    slot.role("button")
+        .label(if open { "Fold" } else { "Unfold" })
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            s.set_open(&item, !open);
+            tx.instant();
+        })
+        .child(icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(p.icon_faint))
+}
+
+fn workspace_row(s: &App, p: &Pal, name: &str, n: &Node, rm: bool) -> El {
+    let current = s.current_workspace() == name;
+    let label = workspace_label(name);
+    let (toggle, new) = (n.item.clone(), name.to_owned());
+    let open = n.open;
     let r = row()
-        .key(format!("ws-{dir}"))
+        .key(format!("ws-{name}"))
         .role("button")
-        .label(name.clone())
+        .label(label.clone())
         .expanded(open)
         .focusable(true)
         .w_full()
@@ -474,17 +476,17 @@ fn workspace_row(s: &App, p: &Pal, w: &crate::workspace::Workspace, rm: bool) ->
         .cursor(Cursor::Pointer)
         .motion(glide(rm))
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            s.set_workspace_open(&toggle_dir, !open);
+            s.set_open(&toggle, !open);
             tx.instant();
         })
         .child(icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(p.icon_faint))
-        .child(icon(&FOLDER, 15.0).color(if current { p.icon } else { p.icon_muted }))
-        .children(s.workspace_state(&w.dir).map(|st| state_dot(p, format!("ws-state-{dir}"), Some(st), rm)))
-        .child(text(name).font(LABEL).color(if current { p.text } else { p.muted }).max_lines(1).shrink().min_w(0.0))
-        .child(text(if count > 0 { count.to_string() } else { String::new() }).font(LABEL).color(p.faint))
+        .child(icon(if name.is_empty() { &FOLDER } else { &WORKSPACE }, 15.0).color(if current { p.icon } else { p.icon_muted }))
+        .children(s.workspace_state(name).map(|st| state_dot(p, format!("ws-state-{name}"), Some(st), rm)))
+        .child(text(label).font(LABEL).color(if current { p.text } else { p.muted }).max_lines(1).shrink().min_w(0.0))
+        .child(text(if n.kids > 0 { n.kids.to_string() } else { String::new() }).font(LABEL).color(p.faint))
         .child(el().grow(1.0))
         .child(
-            el().key(format!("ws-new-{dir}"))
+            el().key(format!("ws-new-{name}"))
                 .role("button")
                 .label("New session")
                 .size(22.0, 22.0)
@@ -493,29 +495,31 @@ fn workspace_row(s: &App, p: &Pal, w: &crate::workspace::Workspace, rm: bool) ->
                 .hover_fill(p.pressed)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
-                    s.enter_workspace(&new_dir, tx);
+                    s.new_session_in(&new, None, tx);
                     tx.focus("prompt", tx.focus_visible());
                 })
                 .child(icon(&NEW_SESSION, 14.0).color(p.icon_faint)),
-        )
-        .child(crate::archive::archive_workspace_button(p, &dir));
-    nav_ring(s, p, &Item::Workspace(dir), r)
+        );
+    nav_ring(s, p, &n.item, r)
 }
 
-fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
+fn session_row(s: &App, p: &Pal, info: &SessionInfo, n: &Node, rm: bool) -> El {
     let id = info.id.to_string();
     let active = s.active.as_deref() == Some(id.as_str());
+    let archived = s.is_archived(&id);
     let title = if info.title.is_empty() { "Untitled".to_owned() } else { info.title.to_string() };
     let confirming = s.confirm_delete.as_deref() == Some(id.as_str());
     let open_id = id.clone();
+    let indent = 6.0 + 14.0 * n.depth as f32;
     let mut r = row()
         .key(format!("session-{id}"))
         .role("button")
         .label(title.clone())
+        .expanded(n.open && n.kids > 0)
         .focusable(true)
         .w_full()
         .h(ROW_H)
-        .pl(22.0)
+        .pl(indent)
         .pr(4.0)
         .gap(6.0)
         .center_y()
@@ -525,16 +529,29 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
         .cursor(Cursor::Pointer)
         .motion(glide(rm))
         .transition(fade(rm).hold_layout())
-        .on_press(move |s: &mut App, tx: &mut Tx| s.open_session(&open_id, tx));
+        .on_press(move |s: &mut App, tx: &mut Tx| s.open_session(&open_id, tx))
+        .child(chevron(p, format!("fold-{id}"), n.item.clone(), n.open, n.kids > 0));
     let busy = s.busy.contains(id.as_str());
     r = r.child(state_dot(p, format!("state-{id}"), s.agent_state(&id), rm));
-    let label = if busy && !active {
-        session_view::working::shimmer(s, p, &title, LABEL)
+    if info.parent.is_some() {
+        r = r.child(icon(&BRAIN, 12.0).color(p.icon_faint));
+    } else if info.fork_source().is_some() {
+        r = r.child(icon(&FORK, 12.0).color(p.icon_faint));
+    }
+    let tone = if archived { p.faint } else if active { p.text } else { p.muted };
+    let label = if busy && !active { session_view::working::shimmer(s, p, &title, LABEL) } else { text(title).font(LABEL).color(tone) };
+    r = r.child(row().key("title").grow(1.0).shrink().min_w(0.0).clip_x().motion(glide(rm)).child(label.max_lines(1).shrink().min_w(0.0)));
+    let chips: Vec<String> = s.effective_tags(&id).into_iter().filter(|t| crate::tags::key(t) != crate::tags::WORKSPACE).collect();
+    if !chips.is_empty() {
+        r = r.child(text(chips.join(" ")).key("tags").font(LABEL).color(p.faint).max_lines(1).shrink().min_w(0.0));
+    }
+    let remove = if confirming {
+        crate::archive::delete_button(s, p, &id)
+    } else if archived {
+        crate::archive::restore_button(p, &id)
     } else {
-        text(title).font(LABEL).color(if active { p.text } else { p.muted })
+        crate::archive::remove_button(s, p, &id)
     };
-    r = r.child(row().key("title").grow(1.0).shrink().min_w(0.0).clip_x().motion(glide(rm)).child(label.max_lines(1).grow(1.0).shrink().min_w(0.0)));
-    let remove = if confirming { crate::archive::delete_button(s, p, &id) } else { crate::archive::remove_button(s, p, &id) };
     let r = r.child(remove.transition(fade(rm)));
-    nav_ring(s, p, &Item::Session(id), r)
+    nav_ring(s, p, &n.item, r)
 }

@@ -6,8 +6,14 @@ const ui = require("@opencode/ui");
 const palette = require("./palette");
 const analyze = require("./analyze");
 const views = require("./raw_modal_views");
+const toolDefs = require("./tool_defs");
 
 let S = null;
+
+function jsonish(txt) {
+    const t = String(txt || "").trim();
+    return t.startsWith("{") || t.startsWith("[");
+}
 
 function lc(v) {
     return String(v || "").toLowerCase();
@@ -447,6 +453,7 @@ function rawDialog(env, view) {
     const ps = rm.partState && sel && (rm.partState.idx === sel.idx || rm.partLoading) ? rm.partState : null;
     const isSwapping = !!rm.partLoading && (!rm.partState || (sel && rm.partState.idx !== sel.idx));
     const toolView = views.resolveToolView(ps);
+    const defs = sel && sel.slot === "tools" ? toolDefs.resolve(ps) : null;
     const tMode = toolView ? (rm.toolTab || "all") : "all";
     const imgSample = ps && ps.status === "ready" ? views.sampleImageStates(env, ps.images) : { states: null, sig: "" };
 
@@ -458,14 +465,18 @@ function rawDialog(env, view) {
             ? "rm-body-loading"
             : ps.status === "error"
                 ? "rm-body-err"
-                : toolView
-                    ? `rm-body-${ps.idx}-${tMode}`
-                    : `rm-body-${ps.idx}`;
-    const bodyVer = `${rm.seq}:${sel ? sel.idx : -1}:${ps ? rm.partRev : 0}:${tMode}:${isSwapping ? 1 : 0}:${imgSample.sig}:${pal.key}:${localeId}`;
+                : defs
+                    ? `rm-body-${ps.idx}-defs`
+                    : toolView
+                        ? `rm-body-${ps.idx}-${tMode}`
+                        : `rm-body-${ps.idx}`;
+    const bodyVer = `${rm.seq}:${sel ? sel.idx : -1}:${ps ? rm.partRev : 0}:${tMode}:${isSwapping ? 1 : 0}:${imgSample.sig}:${pal.key}:${localeId}:${rm.toolDefSel || 0}:${rm.toolDefTab || ""}`;
     const readerBody = view.Memo(bodyKey, bodyVer, () => {
         const I18n = env.I18n;
         const bodyAlpha = isSwapping ? 0.45 : 1;
         const monoText = (txt, color) => ui.text(txt, { size: 12, mono: true, lineHeight: 20, wrap: true, selectable: true, color, opacity: bodyAlpha });
+        const codeText = (txt, color) => (jsonish(txt) ? ui.code({ content: txt, language: "json", wrap: true }) : monoText(txt, color));
+        const richText = (txt) => (jsonish(txt) ? ui.code({ content: txt, language: "json", wrap: true }) : ui.markdown({ source: txt, selectable: true }));
         const fmtOrEmpty = (raw) => (raw ? analyze.formatBody(env, raw) : I18n.T("rawModal.empty"));
         if (!sel) {
             return ui.box({ w: "full", grow: 1, center: true }, [ui.text(I18n.T("rawModal.selectPart"), { ...S.SUB, color: "text-faint" })]);
@@ -476,18 +487,21 @@ function rawDialog(env, view) {
         if (ps.status === "error") {
             return ui.box({ w: "full", grow: 1, center: true, px: 28 }, [ui.text(ps.error ? analyze.formatError(env, ps.error) : I18n.T("rawModal.error.loadPart"), { ...S.SUB, color: "text-muted", wrap: true })]);
         }
+        if (defs) {
+            return toolDefs.render(env, view, S, rm, defs);
+        }
         const imgCards = views.buildImagePreviews(env, S, ps.images, imgSample.states, bodyAlpha);
         if (toolView) {
             let contentNodes;
             if (tMode === "input") {
-                contentNodes = [monoText(fmtOrEmpty(toolView.inp), "text-chrome")];
+                contentNodes = [codeText(fmtOrEmpty(toolView.inp), "text-chrome")];
             } else if (tMode === "output") {
                 contentNodes = S.compact([monoText(fmtOrEmpty(toolView.out), "text-chrome"), ...imgCards]);
             } else if (tMode === "error" && toolView.err) {
                 contentNodes = [monoText(analyze.formatBody(env, toolView.err), "status-danger")];
             } else {
                 contentNodes = [
-                    ui.col({ w: "full", gap: 8 }, [ui.text(I18n.T("rawModal.section.input"), { size: 11, weight: "medium", color: "text-faint", opacity: bodyAlpha }), monoText(fmtOrEmpty(toolView.inp), "text-chrome")]),
+                    ui.col({ w: "full", gap: 8 }, [ui.text(I18n.T("rawModal.section.input"), { size: 11, weight: "medium", color: "text-faint", opacity: bodyAlpha }), codeText(fmtOrEmpty(toolView.inp), "text-chrome")]),
                     ui.box({ w: "full", h: 0.5, fill: "border-weak", opacity: bodyAlpha, my: 4 }),
                     ui.col({ w: "full", gap: 8 }, [ui.text(I18n.T("rawModal.section.output"), { size: 11, weight: "medium", color: "text-faint", opacity: bodyAlpha }), monoText(fmtOrEmpty(toolView.out), "text-muted")]),
                     ...imgCards,
@@ -517,7 +531,7 @@ function rawDialog(env, view) {
         const plainBody = ps.text ? analyze.formatBody(env, ps.text) : (imgCards.length === 0 ? I18n.T("rawModal.empty") : "");
         return ui.col(
             { key: `rp-body-${ps.idx}`, w: "full", grow: 1, minH: 0, scrollY: true, px: 24, py: 18, gap: 14 },
-            S.compact([plainBody && monoText(plainBody, "text-chrome"), ...imgCards])
+            S.compact([plainBody && richText(plainBody), ...imgCards])
         );
     });
 

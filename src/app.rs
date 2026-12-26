@@ -100,15 +100,21 @@ pub struct App {
     pub remote: crate::remote::Store,
     pub pair: Option<crate::remote::PairDialog>,
     pub servers_dialog: Option<crate::remote::ServersDialog>,
-    pub workspaces: Vec<crate::workspace::Workspace>,
+    pub tags: crate::tags::Tags,
+    pub children: HashMap<String, Vec<SessionInfo>>,
+    pub children_asked: HashSet<String>,
+    pub draft_workspace: Option<String>,
+    pub yanked: Option<String>,
     pub nav: Option<crate::workspace::Item>,
     pub leader: Option<f64>,
-    pub archived_workspaces: Vec<String>,
     pub archive: crate::archive::Archive,
     pub providers: crate::connect::State,
     pub ws_prompt: Option<crate::workspace::Prompt>,
     pub terms: crate::term::Terminals,
-    pub finder: Option<crate::finder::Finder>,
+    pub tag_picker: Option<crate::tags::Picker>,
+    pub filter: Vec<String>,
+    pub filter_ui: Option<crate::filter::FilterUi>,
+    pub chord: bool,
     pub help: bool,
     pub rename: Option<crate::keys::Rename>,
 }
@@ -117,9 +123,9 @@ impl App {
     pub fn init() -> Self {
         let (cfg, err) = config::load();
         let providers = crate::connect::State::new(&cfg.providers);
-        let (workspaces, current, archived_workspaces) = crate::workspace::load();
+        let tags = crate::tags::Tags::load();
         let directory = arg("--dir")
-            .or(current.filter(|d| std::path::Path::new(d).is_dir()))
+            .or(tags.current.clone().filter(|d| std::path::Path::new(d).is_dir()))
             .or_else(|| cfg.directory.clone())
             .or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()))
             .unwrap_or_default();
@@ -174,15 +180,21 @@ impl App {
             remote: crate::remote::Store::load(),
             pair: None,
             servers_dialog: None,
-            workspaces,
+            tags,
+            children: HashMap::new(),
+            children_asked: HashSet::new(),
+            draft_workspace: None,
+            yanked: None,
             nav: None,
             leader: None,
-            archived_workspaces,
             archive: Default::default(),
             providers,
             ws_prompt: None,
             terms: Default::default(),
-            finder: None,
+            tag_picker: None,
+            filter: Vec::new(),
+            filter_ui: None,
+            chord: false,
             help: false,
             rename: None,
             cfg,
@@ -192,7 +204,6 @@ impl App {
     pub fn setup(&mut self, waker: Waker) {
         self.headless = std::env::args().any(|a| a == "--snap" || a == "--tree" || a == "--trace" || a == "--frames");
         self.waker = Some(waker.clone());
-        self.sync_workspaces();
         self.view.setup(waker.clone(), self.headless);
         self.review.set_waker(waker.clone());
         self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
@@ -249,7 +260,11 @@ impl App {
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
-        self.sessions.iter().find(|s| &*s.id == id).or_else(|| self.archived_session(id))
+        self.sessions
+            .iter()
+            .find(|s| &*s.id == id)
+            .or_else(|| self.archived_session(id))
+            .or_else(|| self.children.values().flatten().find(|s| &*s.id == id))
     }
 
     pub fn refresh_sessions(&mut self) {
@@ -267,12 +282,10 @@ impl App {
         }
         self.confirm_delete = None;
         self.view.expanded.clear();
-        if let Some(dir) = self.session_workspace(id)
-            && dir != self.directory
-            && self.archived_session(id).is_none()
+        if let Some(dir) = self.session_dir(id)
+            && !self.is_archived(id)
         {
-            self.directory = dir.clone();
-            self.set_workspace_open(&dir, true);
+            self.set_directory(dir);
         }
         if !self.transcripts.contains_key(id) {
             self.read(Request::Session(id.to_owned()));
@@ -296,8 +309,10 @@ impl App {
         self.unseen.contains(id).then_some(AgentState::Done)
     }
 
-    pub fn workspace_state(&self, dir: &str) -> Option<AgentState> {
-        self.workspace_sessions(dir).filter_map(|i| self.agent_state(&i.id)).max()
+    pub fn workspace_state(&self, name: &str) -> Option<AgentState> {
+        let mut ids: Vec<&str> = self.sessions.iter().map(|i| &*i.id).collect();
+        ids.extend(self.children.values().flatten().map(|i| &*i.id));
+        ids.into_iter().filter(|id| self.workspace_of(id) == name).filter_map(|id| self.agent_state(id)).max()
     }
 
     pub fn note_dark(&self, dark: bool) {
@@ -313,6 +328,14 @@ impl App {
     }
 
     pub fn new_session(&mut self, tx: &mut Tx) {
+        let ws = match self.nav.clone() {
+            Some(crate::workspace::Item::Workspace(w)) => Some(w),
+            Some(crate::workspace::Item::Session(id)) => Some(self.workspace_of(&id)),
+            None => self.active.clone().filter(|id| self.session(id).is_some()).map(|id| self.workspace_of(&id)),
+        };
+        if let Some(ws) = ws {
+            self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
+        }
         self.active = None;
         self.confirm_delete = None;
         self.edit = TextEdit::new("");
@@ -324,6 +347,11 @@ impl App {
         self.write(Write::Delete(id.to_owned()));
         self.sessions.retain(|s| &*s.id != id);
         self.archive.sessions.retain(|s| &*s.id != id);
+        for list in self.children.values_mut() {
+            list.retain(|s| &*s.id != id);
+        }
+        self.tags.forget(id);
+        self.save_tags();
         self.transcripts.remove(id);
         self.busy.remove(id);
         self.confirm_delete = None;
@@ -549,6 +577,7 @@ impl ComposerHost for App {
                 self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
                 self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
                 self.active = Some(session.clone());
+                self.adopt_draft(&session);
                 session
             }
         };
@@ -606,7 +635,13 @@ impl ComposerHost for App {
         }
     }
     fn composer_placeholder(&self) -> String {
-        if self.active.is_some() { "Ask anything…".into() } else { format!("New session in {}", short_dir(&self.directory)) }
+        if self.active.is_some() {
+            return "Ask anything…".into();
+        }
+        match &self.draft_workspace {
+            Some(w) => format!("New session in {} · {w}", short_dir(&self.directory)),
+            None => format!("New session in {}", short_dir(&self.directory)),
+        }
     }
     fn composer_face(&self, p: &Pal) -> Option<Vec<rune::El>> {
         session_view::dock::face(self, p)

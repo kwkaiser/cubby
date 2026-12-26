@@ -38,7 +38,6 @@ pub struct Config {
     pub leader_timeout: f64,
     pub remove: Remove,
     pub providers: Vec<String>,
-    pub tmt: String,
     pub detail: String,
     pub timeline: std::collections::HashMap<String, String>,
 }
@@ -61,7 +60,6 @@ impl Default for Config {
             leader_timeout: 1.5,
             remove: Remove::Archive,
             providers: vec!["openrouter".into(), "amazon-bedrock".into()],
-            tmt: "tmt".into(),
             detail: "compact".into(),
             timeline: Default::default(),
         }

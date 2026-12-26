@@ -271,12 +271,10 @@ impl SlashHost for App {
             cmd("wyrda.pair", "pair", "Pair a device", "Show a one-time link and QR code to connect another device to this server"),
             cmd("wyrda.servers", "servers", "Servers", "Switch servers, or paste a pairing link to add one"),
             cmd("wyrda.steps", "steps", "Show steps", "Open the latest run's thoughts and tool calls"),
-            cmd("wyrda.archive", "archive", "Archive session", "Archive this session; restore it from the archived list"),
-            cmd("wyrda.archived", "archived", "Show archived", "Toggle the archived sessions and workspaces list"),
+            cmd("wyrda.archive", "archive", "Archive session", "Archive this session; C-a h shows archived sessions to restore"),
+            cmd("wyrda.archived", "archived", "Show archived", "Show or hide archived sessions in the sidebar"),
+            cmd("wyrda.tag", "tag", "Tags", "Tag this session, or create and delete tags"),
             cmd("wyrda.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),
-            cmd("wyrda.tasks", "tasks", "Find task", "Search tmt tasks and their repos, with a preview"),
-            cmd("wyrda.task-new", "task-new", "New task", "Create a tmt task: pick a base, a topic and repos"),
-            cmd("wyrda.task-done", "task-done", "Close task", "Run tmt done on the task this workspace is in"),
         ];
         for id in &self.providers.shortcuts {
             let provider = id.trim_start_matches(crate::connect::PREFIX);
@@ -303,9 +301,7 @@ impl SlashHost for App {
             },
             "wyrda.archived" => self.toggle_archived(tx),
             "wyrda.connect" => self.open_connect(None, tx),
-            "wyrda.tasks" => self.open_tasks(tx),
-            "wyrda.task-new" => self.open_task_create(tx),
-            "wyrda.task-done" => self.open_task_close(tx),
+            "wyrda.tag" => self.open_tag_picker("", tx),
             other if self.run_connect_command(other, tx) => {}
             _ => {}
         }

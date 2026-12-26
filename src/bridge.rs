@@ -175,14 +175,21 @@ impl App {
         (state, h.finish())
     }
 
-    pub fn sync_plugins(&mut self, tx: &mut Tx) -> bool {
-        self.dark = self.dark_seen.get();
+    fn push_plugin_state(&mut self) -> bool {
         let dark = self.dark;
         let (state, stamp) = self.plugin_state(dark);
         let server = self.link().map(|l| l.server.clone());
-        self.plugins.set_state(state, stamp, dark, server);
-        let mut changed = self.plugins.poll(self.clock, tx);
-        changed |= self.apply_plugin_actions(tx);
+        self.plugins.set_state(state, stamp, dark, server)
+    }
+
+    pub fn sync_plugins(&mut self, tx: &mut Tx) -> bool {
+        self.dark = self.dark_seen.get();
+        let mut changed = self.push_plugin_state();
+        changed |= self.plugins.poll(self.clock, tx);
+        if self.apply_plugin_actions(tx) {
+            self.push_plugin_state();
+            changed = true;
+        }
         changed
     }
 
@@ -250,6 +257,16 @@ impl App {
         }
         tx.instant();
         true
+    }
+
+    pub fn dismiss_plugin_dialog(&mut self, tx: &mut Tx) {
+        if let Some((key, _)) = self.plugin_dialog.take()
+            && let Some((plugin, _)) = key.split_once(':')
+            && let Some(pi) = self.plugins.find(plugin)
+        {
+            let _ = self.plugins.list[pi].script.call("dismissDialog", []);
+        }
+        tx.instant();
     }
 
     fn run_app_command(&mut self, id: &str, tx: &mut Tx) {
@@ -371,15 +388,7 @@ pub fn dialog(s: &App, p: &Pal) -> Option<El> {
             .center()
             .padding(40.0)
             .fill(p.scrim)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                if let Some((key, _)) = s.plugin_dialog.take()
-                    && let Some((plugin, _)) = key.split_once(':')
-                    && let Some(pi) = s.plugins.find(plugin)
-                {
-                    let _ = s.plugins.list[pi].script.call("dismissDialog", []);
-                }
-                tx.instant();
-            })
+            .on_press(|s: &mut App, tx: &mut Tx| s.dismiss_plugin_dialog(tx))
             .child(
                 col()
                     .key("plugin-dialog")

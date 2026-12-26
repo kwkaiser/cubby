@@ -77,7 +77,7 @@ impl ConnectHost for App {
         &mut self.providers.catalogs
     }
     fn active_directory(&self) -> String {
-        self.active.as_deref().and_then(|id| self.session_workspace(id)).unwrap_or_else(|| self.directory.clone())
+        self.active.as_deref().and_then(|id| self.session_dir(id)).unwrap_or_else(|| self.directory.clone())
     }
     fn agent_directory(&self) -> Option<String> {
         Some(self.active_directory()).filter(|d| !d.is_empty())

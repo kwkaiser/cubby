@@ -1,23 +1,28 @@
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
+use opencode_kit::client::Request;
+use opencode_kit::model::SessionInfo;
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::tags::{PARENT, WORKSPACE};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Workspace {
-    pub dir: String,
-    pub open: bool,
-    pub pinned: bool,
-    pub name: Option<String>,
-}
+const PREFETCH: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Workspace(String),
     Session(String),
+}
+
+pub struct Node {
+    pub item: Item,
+    pub depth: usize,
+    pub open: bool,
+    pub kids: usize,
 }
 
 #[derive(Default)]
@@ -27,168 +32,423 @@ pub struct Prompt {
     cache: RefCell<Option<(String, Vec<String>)>>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Stored {
-    #[serde(default)]
-    current: Option<String>,
-    #[serde(default)]
-    workspace: Vec<StoredWorkspace>,
-    #[serde(default, alias = "hidden")]
-    archived: Vec<String>,
+pub fn activity(info: &SessionInfo) -> i64 {
+    match info.busy.get().max(info.idle.get()) {
+        Some(t) => t.max(info.created),
+        None => info.updated,
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredWorkspace {
-    dir: String,
-    #[serde(default)]
-    open: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+fn siblings(nodes: &[Node], at: usize) -> Vec<String> {
+    let depth = nodes[at].depth;
+    let start = nodes[..at].iter().rposition(|n| n.depth < depth).map_or(0, |p| p + 1);
+    nodes[start..]
+        .iter()
+        .take_while(|n| n.depth >= depth)
+        .filter(|n| n.depth == depth)
+        .filter_map(|n| match &n.item {
+            Item::Session(id) => Some(id.clone()),
+            Item::Workspace(_) => None,
+        })
+        .collect()
 }
 
-fn state_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("wyrda/workspaces.toml"))
-}
-
-pub fn load() -> (Vec<Workspace>, Option<String>, Vec<String>) {
-    let stored: Stored = state_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
-    let list = stored.workspace.into_iter().map(|w| Workspace { dir: w.dir, open: w.open, pinned: true, name: w.name }).collect();
-    (list, stored.current, stored.archived)
-}
-
-pub fn base_name(dir: &str) -> String {
-    Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_owned())
+pub fn workspace_label(name: &str) -> String {
+    if name.is_empty() { "Unfiled".to_owned() } else { name.to_owned() }
 }
 
 impl App {
-    pub fn workspace_name(&self, dir: &str) -> String {
-        self.workspaces.iter().find(|w| w.dir == dir).and_then(|w| w.name.clone()).unwrap_or_else(|| base_name(dir))
+    pub fn is_archived(&self, id: &str) -> bool {
+        self.archived_session(id).is_some() || self.session(id).is_some_and(SessionInfo::is_archived)
     }
 
-    pub fn save_workspaces(&self) {
-        if self.headless {
-            return;
+    pub fn server_parent(&self, id: &str) -> Option<String> {
+        let info = self.session(id)?;
+        info.parent.as_deref().or_else(|| info.fork_source()).map(str::to_owned)
+    }
+
+    pub fn parent_of(&self, id: &str) -> Option<String> {
+        match self.tags.get(id, PARENT) {
+            Some("") => None,
+            Some(p) => Some(p.to_owned()),
+            None => self.server_parent(id),
         }
-        let Some(path) = state_path() else { return };
-        let stored = Stored {
-            current: Some(self.directory.clone()),
-            workspace: self
-                .workspaces
-                .iter()
-                .filter(|w| w.pinned)
-                .map(|w| StoredWorkspace { dir: w.dir.clone(), open: w.open, name: w.name.clone() })
-                .collect(),
-            archived: self.archived_workspaces.clone(),
-        };
-        if let Ok(body) = toml::to_string_pretty(&stored) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+    }
+
+    pub fn workspace_of(&self, id: &str) -> String {
+        let mut cur = id.to_owned();
+        for _ in 0..64 {
+            if let Some(w) = self.tags.get(&cur, WORKSPACE) {
+                return w.to_owned();
             }
-            let _ = std::fs::write(path, body);
-        }
-    }
-
-    pub fn sync_workspaces(&mut self) {
-        if !self.workspaces.iter().any(|w| w.dir == self.directory) {
-            self.workspaces.insert(0, Workspace { dir: self.directory.clone(), open: true, pinned: true, name: None });
-        }
-        let mut seen: Vec<String> = Vec::new();
-        for s in &self.sessions {
-            let dir = s.directory.as_str();
-            if dir.is_empty()
-                || seen.iter().any(|d| d == dir)
-                || self.workspaces.iter().any(|w| w.dir == dir)
-                || self.archived_workspaces.iter().any(|d| d == dir)
-            {
-                continue;
+            match self.parent_of(&cur) {
+                Some(p) => cur = p,
+                None => break,
             }
-            seen.push(dir.to_owned());
         }
-        self.workspaces.extend(seen.into_iter().map(|dir| Workspace { dir, open: false, pinned: false, name: None }));
+        String::new()
     }
 
-    pub fn workspace_sessions<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = &'a opencode_kit::model::SessionInfo> + 'a {
-        self.sessions.iter().filter(move |s| s.directory.as_str() == dir)
-    }
-
-    pub fn nav_items(&self) -> Vec<Item> {
-        if self.archive.shown {
-            return self.archive_items();
-        }
+    pub fn inherited(&self, id: &str) -> Vec<String> {
+        let mut have: Vec<String> = self.tags.of(id).iter().filter(|t| !crate::tags::hidden(t)).cloned().collect();
         let mut out = Vec::new();
-        for w in &self.workspaces {
-            out.push(Item::Workspace(w.dir.clone()));
-            if w.open {
-                out.extend(self.workspace_sessions(&w.dir).map(|s| Item::Session(s.id.to_string())));
+        for a in self.ancestors(id) {
+            for t in self.tags.of(&a) {
+                let taken = have.iter().any(|h| h == t || (crate::tags::value(t).is_some() && crate::tags::key(h) == crate::tags::key(t)));
+                if !crate::tags::hidden(t) && !taken {
+                    have.push(t.clone());
+                    out.push(t.clone());
+                }
             }
         }
         out
     }
 
-    pub fn current_item(&self) -> Item {
-        if self.archive.shown {
-            let items = self.archive_items();
-            return self.active.clone().map(Item::Session).filter(|i| items.contains(i)).or_else(|| items.into_iter().next()).unwrap_or(Item::Workspace(self.directory.clone()));
-        }
-        match &self.active {
-            Some(id) if self.session(id).is_some() => Item::Session(id.clone()),
-            _ => Item::Workspace(self.directory.clone()),
-        }
+    pub fn effective_tags(&self, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = self.tags.of(id).iter().filter(|t| !crate::tags::hidden(t)).cloned().collect();
+        out.extend(self.inherited(id));
+        out
     }
 
-    pub fn set_workspace_open(&mut self, dir: &str, open: bool) {
-        if let Some(w) = self.workspaces.iter_mut().find(|w| w.dir == dir) {
-            w.open = open;
-            w.pinned |= open;
+    pub fn descends(&self, id: &str, ancestor: &str) -> bool {
+        let mut cur = id.to_owned();
+        for _ in 0..64 {
+            match self.parent_of(&cur) {
+                Some(p) if p == ancestor => return true,
+                Some(p) => cur = p,
+                None => return false,
+            }
         }
-        self.save_workspaces();
+        false
     }
 
-    pub fn archive_workspace(&mut self, dir: &str, tx: &mut Tx) {
-        let Some(at) = self.workspaces.iter().position(|w| w.dir == dir) else { return };
-        self.workspaces.remove(at);
-        if !self.archived_workspaces.iter().any(|d| d == dir) {
-            self.archived_workspaces.push(dir.to_owned());
+    pub fn session_dir(&self, id: &str) -> Option<String> {
+        self.session(id).map(|s| s.directory.to_string()).filter(|d| !d.is_empty())
+    }
+
+    fn pool(&self) -> Vec<&SessionInfo> {
+        let mut seen = HashSet::new();
+        let archived = self.archive.shown.then_some(&self.archive.sessions).into_iter().flatten();
+        self.sessions
+            .iter()
+            .chain(archived)
+            .chain(self.children.values().flatten())
+            .filter(|i| self.archive.shown || !i.is_archived())
+            .filter(|i| seen.insert(i.id.to_string()))
+            .collect()
+    }
+
+    pub fn tree(&self) -> Vec<Node> {
+        let pool = self.pool();
+        let ids: HashSet<&str> = pool.iter().map(|i| &*i.id).collect();
+        let mut up: HashMap<String, String> = HashMap::new();
+        for info in &pool {
+            if let Some(p) = self.parent_of(&info.id).filter(|p| ids.contains(p.as_str())) {
+                up.insert(info.id.to_string(), p);
+            }
         }
-        if let Some(Item::Workspace(d)) | Some(Item::Session(d)) = &self.nav
-            && (d == dir || self.session_workspace(d).as_deref() == Some(dir))
-        {
-            let next = self.workspaces.get(at.min(self.workspaces.len().saturating_sub(1)));
-            self.nav = next.map(|w| Item::Workspace(w.dir.clone()));
-        }
-        self.status = Some(format!("Archived {}; its sessions are kept", crate::app::short_dir(dir)));
-        if self.directory == dir {
-            match self.workspaces.get(at.min(self.workspaces.len().saturating_sub(1))).map(|w| w.dir.clone()) {
-                Some(next) => self.enter_workspace(&next, tx),
-                None => {
-                    self.active = None;
-                    self.save_workspaces();
+        let starts: Vec<String> = up.keys().cloned().collect();
+        for id in starts {
+            let mut cur = up.get(&id).cloned();
+            for _ in 0..=up.len() {
+                match cur {
+                    Some(c) if c == id => {
+                        up.remove(&id);
+                        break;
+                    }
+                    Some(c) => cur = up.get(&c).cloned(),
+                    None => break,
                 }
             }
-        } else {
-            self.save_workspaces();
         }
-        tx.instant();
+        let keep: Option<HashSet<String>> = (!self.filter.is_empty()).then(|| {
+            let mut keep = HashSet::new();
+            for info in &pool {
+                let have = self.effective_tags(&info.id);
+                if self.filter.iter().all(|f| have.contains(f)) {
+                    let mut cur = Some(info.id.to_string());
+                    while let Some(c) = cur {
+                        if !keep.insert(c.clone()) {
+                            break;
+                        }
+                        cur = up.get(&c).cloned();
+                    }
+                }
+            }
+            keep
+        });
+        let filtering = keep.is_some();
+        let mut kids: HashMap<String, Vec<&SessionInfo>> = HashMap::new();
+        let mut groups: HashMap<String, Vec<&SessionInfo>> = HashMap::new();
+        let mut names = self.tags.workspaces();
+        for info in pool.iter().filter(|i| keep.as_ref().is_none_or(|k| k.contains(&*i.id))) {
+            match up.get(&*info.id) {
+                Some(p) => kids.entry(p.clone()).or_default().push(info),
+                None => {
+                    let w = self.tags.get(&info.id, WORKSPACE).unwrap_or("").to_owned();
+                    if !w.is_empty() && !names.contains(&w) {
+                        names.push(w.clone());
+                    }
+                    groups.entry(w).or_default().push(info);
+                }
+            }
+        }
+        for list in kids.values_mut().chain(groups.values_mut()) {
+            list.sort_by_key(|i| (self.tags.rank.get(&*i.id).map_or((0, 0), |r| (1, *r)), Reverse(activity(i))));
+        }
+        if groups.contains_key("") {
+            names.push(String::new());
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let list = groups.remove(&name).unwrap_or_default();
+            if filtering && list.is_empty() {
+                continue;
+            }
+            let open = filtering || !self.tags.folded.contains(&name);
+            out.push(Node { item: Item::Workspace(name), depth: 0, open, kids: list.len() });
+            if open {
+                for info in list {
+                    self.walk(info, 1, &kids, filtering, &mut out);
+                }
+            }
+        }
+        out
     }
 
-    pub fn enter_workspace(&mut self, dir: &str, tx: &mut Tx) {
-        self.archived_workspaces.retain(|d| d != dir);
-        self.directory = dir.to_owned();
-        if !self.workspaces.iter().any(|w| w.dir == dir) {
-            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true, name: None });
+    fn walk(&self, info: &SessionInfo, depth: usize, kids: &HashMap<String, Vec<&SessionInfo>>, filtering: bool, out: &mut Vec<Node>) {
+        let id = info.id.to_string();
+        let mine = kids.get(&id);
+        let open = self.tags.open.contains(&id) || (filtering && mine.is_some());
+        out.push(Node { item: Item::Session(id), depth, open, kids: mine.map_or(0, Vec::len) });
+        if open && let Some(list) = mine {
+            for k in list {
+                self.walk(k, depth + 1, kids, filtering, out);
+            }
         }
-        self.set_workspace_open(dir, true);
+    }
+
+    fn rerank(&mut self, ids: &[String]) {
+        for (i, id) in ids.iter().enumerate() {
+            self.tags.rank.insert(id.clone(), i as i64);
+        }
+    }
+
+    pub fn move_item(&mut self, item: &Item, dir: isize) {
+        let nodes = self.tree();
+        let Some(at) = nodes.iter().position(|n| n.item == *item) else { return };
+        match item {
+            Item::Workspace(name) => {
+                let mut names: Vec<String> = nodes
+                    .iter()
+                    .filter_map(|n| match &n.item {
+                        Item::Workspace(w) if !w.is_empty() => Some(w.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(i) = names.iter().position(|w| w == name) else { return };
+                let j = i as isize + dir;
+                if j < 0 || j as usize >= names.len() {
+                    return;
+                }
+                names.swap(i, j as usize);
+                let mut order = names.iter().map(|w| crate::tags::workspace(w));
+                for t in self.tags.defined.iter_mut() {
+                    if crate::tags::key(t) == WORKSPACE
+                        && let Some(next) = order.next()
+                    {
+                        *t = next;
+                    }
+                }
+                self.tags.defined.extend(order);
+            }
+            Item::Session(id) => {
+                let sibs = siblings(&nodes, at);
+                let Some(i) = sibs.iter().position(|s| s == id) else { return };
+                let j = i as isize + dir;
+                if j >= 0 && (j as usize) < sibs.len() {
+                    let mut sibs = sibs;
+                    sibs.swap(i, j as usize);
+                    self.rerank(&sibs);
+                } else if nodes[at].depth == 1 {
+                    let groups: Vec<String> = nodes
+                        .iter()
+                        .filter_map(|n| match &n.item {
+                            Item::Workspace(w) => Some(w.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let here = self.tags.get(id, WORKSPACE).unwrap_or("").to_owned();
+                    let Some(k) = groups.iter().position(|w| *w == here) else { return };
+                    let k = k as isize + dir;
+                    if k < 0 || k as usize >= groups.len() {
+                        return;
+                    }
+                    let target = groups[k as usize].clone();
+                    if target.is_empty() {
+                        self.tags.drop_key(id, WORKSPACE);
+                    } else {
+                        self.tags.put(id, crate::tags::workspace(&target));
+                    }
+                    self.tags.folded.remove(&target);
+                    let nodes = self.tree();
+                    if let Some(at) = nodes.iter().position(|n| n.item == *item) {
+                        let mut sibs = siblings(&nodes, at);
+                        sibs.retain(|s| s != id);
+                        if dir > 0 { sibs.insert(0, id.clone()) } else { sibs.push(id.clone()) }
+                        self.rerank(&sibs);
+                    }
+                    self.status = Some(format!("Moved to {}", workspace_label(&target)));
+                } else {
+                    return;
+                }
+            }
+        }
+        self.save_tags();
+    }
+
+    pub fn neighbor(&self, id: &str) -> Vec<Item> {
+        let items = self.nav_items();
+        let Some(at) = items.iter().position(|i| *i == Item::Session(id.to_owned())) else { return Vec::new() };
+        items[at + 1..].iter().chain(items[..at].iter().rev()).cloned().collect()
+    }
+
+    pub fn keep_nav(&mut self, near: Vec<Item>) {
+        let Some(cur) = self.nav.clone() else { return };
+        let items = self.nav_items();
+        if !items.contains(&cur) {
+            self.nav = near.into_iter().find(|n| items.contains(n)).or_else(|| Some(self.current_item()));
+        }
+    }
+
+    pub fn nav_items(&self) -> Vec<Item> {
+        self.tree().into_iter().map(|n| n.item).collect()
+    }
+
+    pub fn current_workspace(&self) -> String {
+        match &self.active {
+            Some(id) if self.session(id).is_some() => self.workspace_of(id),
+            _ => self.draft_workspace.clone().unwrap_or_default(),
+        }
+    }
+
+    pub fn current_item(&self) -> Item {
+        let items = self.nav_items();
+        if let Some(id) = &self.active {
+            let it = Item::Session(id.clone());
+            if items.contains(&it) {
+                return it;
+            }
+        }
+        let it = Item::Workspace(self.current_workspace());
+        if items.contains(&it) {
+            return it;
+        }
+        items.into_iter().next().unwrap_or(it)
+    }
+
+    pub fn want_children(&mut self) {
+        if self.link().is_none() {
+            return;
+        }
+        let ask: Vec<String> = self
+            .tree()
+            .into_iter()
+            .filter_map(|n| match n.item {
+                Item::Session(id) if !self.children_asked.contains(&id) => Some(id),
+                _ => None,
+            })
+            .take(PREFETCH)
+            .collect();
+        for id in ask {
+            self.children_asked.insert(id.clone());
+            self.read(Request::Children(id));
+        }
+    }
+
+    pub fn set_open(&mut self, item: &Item, open: bool) {
+        match item {
+            Item::Workspace(name) => {
+                if open {
+                    self.tags.folded.remove(name);
+                } else {
+                    self.tags.folded.insert(name.clone());
+                }
+            }
+            Item::Session(id) => {
+                if open {
+                    self.tags.open.insert(id.clone());
+                } else {
+                    self.tags.open.remove(id);
+                }
+            }
+        }
+        self.save_tags();
+        self.want_children();
+    }
+
+    pub fn new_session_in(&mut self, workspace: &str, dir: Option<String>, tx: &mut Tx) {
         self.new_session(tx);
+        self.draft_workspace = Some(workspace.to_owned()).filter(|w| !w.is_empty());
+        if let Some(dir) = dir {
+            self.set_directory(dir);
+        }
     }
 
-    pub fn session_workspace(&self, id: &str) -> Option<String> {
-        self.session(id).map(|s| s.directory.to_string()).filter(|d| !d.is_empty())
+    pub fn set_directory(&mut self, dir: String) {
+        if self.directory != dir {
+            self.directory = dir;
+            self.tags.current = Some(self.directory.clone());
+            self.save_tags();
+        }
+    }
+
+    pub fn adopt_draft(&mut self, id: &str) {
+        if let Some(w) = self.draft_workspace.clone() {
+            self.tags.put(id, crate::tags::workspace(&w));
+            self.save_tags();
+        }
+    }
+
+    fn yank(&mut self, id: &str) {
+        let title = self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
+        self.yanked = Some(id.to_owned());
+        self.status = Some(format!("Yanked “{title}”: p puts it under a session or workspace"));
+    }
+
+    fn put(&mut self, target: &Item) {
+        let Some(id) = self.yanked.clone() else {
+            self.status = Some("Nothing yanked: y on a session first".into());
+            return;
+        };
+        match target {
+            Item::Session(t) => {
+                if *t == id || self.descends(t, &id) {
+                    self.status = Some("Can't put a session under itself".into());
+                    return;
+                }
+                self.tags.put(&id, format!("{PARENT}={t}"));
+                self.tags.open.insert(t.clone());
+            }
+            Item::Workspace(w) => {
+                if self.server_parent(&id).is_some() {
+                    self.tags.put(&id, format!("{PARENT}="));
+                } else {
+                    self.tags.drop_key(&id, PARENT);
+                }
+                if w.is_empty() {
+                    self.tags.drop_key(&id, WORKSPACE);
+                } else {
+                    self.tags.put(&id, crate::tags::workspace(w));
+                    self.tags.folded.remove(w);
+                }
+            }
+        }
+        self.yanked = None;
+        self.save_tags();
+        self.status = None;
+        self.nav = Some(Item::Session(id));
+        self.want_children();
     }
 
     pub fn open_workspace_prompt(&mut self, tx: &mut Tx) {
@@ -226,10 +486,8 @@ impl App {
         let dir = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or(dir);
         self.ws_prompt = None;
         self.status = None;
-        if let Some(w) = self.workspaces.iter_mut().find(|w| w.dir == dir) {
-            w.pinned = true;
-        }
-        self.enter_workspace(&dir, tx);
+        let ws = self.current_workspace();
+        self.new_session_in(&ws, Some(dir), tx);
         tx.focus("prompt", tx.focus_visible());
     }
 
@@ -356,6 +614,25 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_remote(tx);
         return true;
     }
+    if s.chord {
+        s.chord = false;
+        tx.animated();
+        match plain(ev) {
+            Some("b") => {
+                s.sidebar_open = !s.sidebar_open;
+                if !s.sidebar_open {
+                    s.nav = None;
+                    s.filter_ui = None;
+                }
+            }
+            Some("t") => s.toggle_filter(tx),
+            _ => {}
+        }
+        return true;
+    }
+    if s.tag_picker.is_some() || s.filter_ui.is_some() && s.nav.is_none() {
+        return false;
+    }
     if s.nav.is_some() {
         tx.animated();
         return nav_key(s, ev, tx);
@@ -368,13 +645,24 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
         return;
     }
     let Some(k) = plain(ev).map(str::to_owned) else { return };
+    if s.tag_picker.is_some() {
+        s.close_tag_picker(tx);
+    }
+    if k != "x" {
+        s.confirm_delete = None;
+        if s.status.as_deref().is_some_and(|m| m.starts_with("Press C-a x")) {
+            s.status = None;
+        }
+    }
     match k.as_str() {
-        "c" => s.open_workspace_prompt(tx),
+        "c" => s.open_workspace_picker(tx),
+        "C" => s.open_workspace_prompt(tx),
         "w" => {
             if s.nav.is_some() {
                 s.nav = None;
             } else {
                 s.ws_prompt = None;
+                s.filter_ui = None;
                 s.sidebar_open = true;
                 s.nav = Some(s.current_item());
                 s.edit.focused = false;
@@ -382,10 +670,34 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
             }
         }
         "n" => {
-            s.nav = None;
             s.new_session(tx);
+            s.nav = None;
             tx.focus("prompt", tx.focus_visible());
         }
+        "t" => s.open_tag_picker("", tx),
+        "h" => s.toggle_archived(tx),
+        "H" => match s.tag_target() {
+            Some(id) => {
+                let next = s.neighbor(&id);
+                s.toggle_session_archived(&id, tx);
+                s.keep_nav(next);
+            }
+            None => s.status = Some("No session to archive".into()),
+        },
+        "x" => match s.tag_target() {
+            Some(id) if s.confirm_delete.as_deref() == Some(id.as_str()) => {
+                let next = s.neighbor(&id);
+                s.status = None;
+                s.delete_session(&id, tx);
+                s.keep_nav(next);
+            }
+            Some(id) => {
+                let title = s.session(&id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
+                s.status = Some(format!("Press C-a x again to delete “{title}” permanently"));
+                s.confirm_delete = Some(id);
+            }
+            None => s.status = Some("No session to delete".into()),
+        },
         "q" => crate::term::close_current(s, tx),
         "s" => crate::steps::open_latest(s, tx),
         "p" => s.open_pair(tx),
@@ -397,21 +709,8 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
             s.detail_preset = Some(next);
             s.status = Some(format!("Timeline detail: {}", PRESETS[next].0));
         }
-        "b" => {
-            s.sidebar_open = !s.sidebar_open;
-            if !s.sidebar_open {
-                s.nav = None;
-            }
-        }
+        "b" => s.chord = true,
         "i" => s.open_connect(None, tx),
-        "g" => s.open_tasks(tx),
-        "G" => s.open_task_create(tx),
-        "X" => s.open_task_close(tx),
-        "x" => {
-            let dir = s.directory.clone();
-            s.archive_workspace(&dir, tx);
-        }
-        "a" => s.toggle_archived(tx),
         "r" => s.open_rename(tx),
         "?" => s.toggle_help(tx),
         d if d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) => {
@@ -422,10 +721,18 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
     }
 }
 
+fn leave_nav(s: &mut App, tx: &mut Tx) {
+    s.nav = None;
+    s.edit.focused = true;
+    tx.focus("prompt", tx.focus_visible());
+}
+
 fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(cur) = s.nav.clone() else { return false };
-    let items = s.nav_items();
+    let nodes = s.tree();
+    let items: Vec<Item> = nodes.iter().map(|n| n.item.clone()).collect();
     let at = items.iter().position(|i| *i == cur).unwrap_or(0);
+    let node = nodes.get(at).filter(|n| n.item == cur);
     let step = |d: isize| -> Option<Item> {
         if items.is_empty() {
             return None;
@@ -451,108 +758,95 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if key != "d" {
         s.confirm_remove = None;
     }
-    if key != "D" && key != "d" && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
+    if key != "D" && key != "d" && key != "y" && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
         s.status = None;
     }
     let next = step(1).filter(|i| *i != cur).or_else(|| step(-1));
+    let expandable = |n: &Node| n.kids > 0 || matches!(n.item, Item::Workspace(_));
     match key.as_str() {
-        "a" => s.toggle_archived(tx),
-        "D" => crate::archive::delete_key(s, &cur, next, tx),
-        "u" | "\n" | "o" | "l" | "h" | "n" | "x" | "d" if s.archive.shown => match key.as_str() {
-            "u" => {
-                s.restore_item(&cur, tx);
-                s.nav = next.filter(|i| *i != cur);
-                if s.archive_items().is_empty() {
-                    s.archive.shown = false;
-                    s.nav = Some(cur.clone());
-                }
-            }
-            "\n" | "o" | "l" => {
-                if let Item::Session(id) = &cur {
-                    let id = id.clone();
-                    s.open_session(&id, tx);
-                }
+        "j" => s.nav = step(1),
+        "k" => s.nav = step(-1),
+        "J" => s.move_item(&cur, 1),
+        "K" => s.move_item(&cur, -1),
+        "g" => s.nav = items.first().cloned(),
+        "G" => s.nav = items.last().cloned(),
+        "h" => match node {
+            Some(n) if n.open && expandable(n) => s.set_open(&cur, false),
+            Some(n) if n.depth > 0 => {
+                s.nav = nodes[..at].iter().rev().find(|p| p.depth + 1 == n.depth).map(|p| p.item.clone());
             }
             _ => {}
         },
-        "j" => s.nav = step(1),
-        "k" => s.nav = step(-1),
-        "g" => s.nav = items.first().cloned(),
-        "G" => s.nav = items.last().cloned(),
-        "h" => {
-            let dir = match &cur {
-                Item::Workspace(d) => Some(d.clone()),
-                Item::Session(id) => s.session_workspace(id),
-            };
-            if let Some(dir) = dir {
-                s.set_workspace_open(&dir, false);
-                s.nav = Some(Item::Workspace(dir));
-            }
-        }
-        "l" => match &cur {
-            Item::Workspace(d) => {
-                let d = d.clone();
-                s.set_workspace_open(&d, true);
-            }
-            Item::Session(id) => {
+        "l" => match node {
+            Some(n) if !n.open && expandable(n) => s.set_open(&cur, true),
+            Some(Node { item: Item::Session(id), .. }) => {
                 let id = id.clone();
                 s.open_session(&id, tx);
             }
+            _ => {}
         },
         "\n" | "o" => {
             match &cur {
-                Item::Workspace(d) => {
-                    let d = d.clone();
-                    s.enter_workspace(&d, tx);
+                Item::Workspace(w) => {
+                    let w = w.clone();
+                    s.new_session_in(&w, None, tx);
                 }
                 Item::Session(id) => {
                     let id = id.clone();
                     s.open_session(&id, tx);
                 }
             }
-            s.nav = None;
-            s.edit.focused = true;
-            tx.focus("prompt", tx.focus_visible());
+            leave_nav(s, tx);
         }
         "n" => {
-            let dir = match &cur {
-                Item::Workspace(d) => Some(d.clone()),
-                Item::Session(id) => s.session_workspace(id),
-            };
-            if let Some(d) = dir {
-                s.enter_workspace(&d, tx);
+            match &cur {
+                Item::Workspace(w) => {
+                    let w = w.clone();
+                    s.new_session_in(&w, None, tx);
+                }
+                Item::Session(id) => {
+                    let (w, dir) = (s.workspace_of(id), s.session_dir(id));
+                    s.new_session_in(&w, dir, tx);
+                }
             }
-            s.nav = None;
-            tx.focus("prompt", tx.focus_visible());
-        }
-        "x" => {
-            let dir = match &cur {
-                Item::Workspace(d) => Some(d.clone()),
-                Item::Session(id) => s.session_workspace(id),
-            };
-            if let Some(d) = dir {
-                s.archive_workspace(&d, tx);
-            }
+            leave_nav(s, tx);
         }
         "d" => {
             if let Item::Session(id) = &cur {
                 let id = id.clone();
-                if s.confirm_remove.as_deref() == Some(id.as_str()) {
+                if s.is_archived(&id) && s.cfg.remove == crate::config::Remove::Archive {
+                    s.status = Some("Already archived: u restores it".into());
+                } else if s.confirm_remove.as_deref() == Some(id.as_str()) {
                     s.confirm_remove = None;
                     s.status = None;
-                    s.nav = next;
+                    if !s.archive.shown {
+                        s.nav = next;
+                    }
                     s.remove_session(&id, tx);
                 } else {
                     s.confirm_remove = Some(id);
                 }
             }
         }
-        "c" => s.open_workspace_prompt(tx),
-        "q" | "\x1b" => {
-            s.nav = None;
-            s.edit.focused = true;
-            tx.focus("prompt", tx.focus_visible());
+        "u" => {
+            if let Item::Session(id) = &cur
+                && s.is_archived(id)
+            {
+                let id = id.clone();
+                s.restore_session(&id, tx);
+            }
         }
+        "D" => crate::archive::delete_key(s, &cur, next, tx),
+        "y" => {
+            if let Item::Session(id) = &cur {
+                let id = id.clone();
+                s.yank(&id);
+            }
+        }
+        "p" => s.put(&cur),
+        "t" => s.open_tag_picker("", tx),
+        "c" => s.open_workspace_picker(tx),
+        "q" | "\x1b" => leave_nav(s, tx),
         _ => {}
     }
     tx.instant();

@@ -39,9 +39,9 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 return false;
             }
             s.sessions = sessions.into_iter().filter(|i| i.parent.is_none()).collect();
-            s.sessions.sort_by_key(|i| std::cmp::Reverse(i.updated));
+            s.sessions.sort_by_key(|i| std::cmp::Reverse(crate::workspace::activity(i)));
             s.sessions_loaded = true;
-            s.sync_workspaces();
+            s.want_children();
             if let Some(want) = s.pending_open.take() {
                 let id = if want == "latest" { s.sessions.first().map(|i| i.id.to_string()) } else { Some(want) };
                 if let Some(id) = id {
@@ -58,7 +58,17 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             true
         }
+        Incoming::Children { parent, sessions } => {
+            s.children.insert(parent, sessions);
+            s.want_children();
+            true
+        }
         Incoming::Info(info) => {
+            for list in s.children.values_mut() {
+                if let Some(slot) = list.iter_mut().find(|i| i.id == info.id) {
+                    *slot = info.clone();
+                }
+            }
             if info.is_archived() {
                 s.sessions.retain(|i| i.id != info.id);
             } else if let Some(slot) = s.sessions.iter_mut().find(|i| i.id == info.id) {
@@ -156,7 +166,18 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
             if ty == "session.deleted" {
                 s.unseen.remove(&session);
                 s.sessions.retain(|i| *i.id != *session);
+                for list in s.children.values_mut() {
+                    list.retain(|i| *i.id != *session);
+                }
                 s.transcripts.remove(&session);
+                s.tags.forget(&session);
+                s.save_tags();
+            }
+            let mut parents: Vec<String> = data["parentID"].as_str().map(str::to_owned).into_iter().collect();
+            parents.extend(s.children.iter().filter(|(_, l)| l.iter().any(|i| *i.id == *session)).map(|(p, _)| p.clone()));
+            parents.dedup();
+            for p in parents {
+                s.read(Request::Children(p));
             }
             s.refresh_sessions();
             if s.archive.shown && matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") {
