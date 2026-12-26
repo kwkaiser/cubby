@@ -1,0 +1,664 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use opencode_kit::async_task::AsyncQueue;
+use opencode_kit::client::{Incoming, Prompt, Request, Server, Write};
+use opencode_kit::model::{Message, SessionInfo, Transcript};
+use opencode_pickers::{DRAFT, Effort, PickerHost, Pickers, Selection};
+use rune::{KeyEvent, TextEdit, Tx, Waker};
+use rune_knobs::Knobs;
+use session_view::arrivals::Arrivals;
+use session_view::composer::ComposerHost;
+use opencode_feature_composer_input::prompt_history::PromptHistory;
+use session_view::composer::history::Entry;
+use session_view::palette::Pal;
+use session_view::{TimelineHost, ViewState};
+
+use crate::config::{self, Config};
+
+pub struct Link {
+    pub server: Server,
+    pub reads: AsyncQueue<Request>,
+    pub writes: AsyncQueue<Write>,
+    pub inbox: Receiver<Incoming>,
+}
+
+pub enum Conn {
+    Connecting(Receiver<Result<Server, String>>),
+    Failed(String),
+    Live(Link),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentState {
+    Done,
+    Working,
+    Attention,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Review,
+    Steps,
+    Plugin(u16, u16),
+}
+
+pub struct Catalog {
+    pub providers: Option<String>,
+    pub models: Option<String>,
+    pub agents: Option<String>,
+    pub config: Option<String>,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub directory: String,
+    pub knobs: Knobs,
+    pub clock: f64,
+    pub waker: Option<Waker>,
+    pub headless: bool,
+    pub view: ViewState,
+    pub arrivals: Arrivals,
+    pub conn: Conn,
+    pub catalog: Option<Receiver<Catalog>>,
+    pub sessions: Vec<SessionInfo>,
+    pub sessions_epoch: u64,
+    pub active: Option<String>,
+    pub transcripts: HashMap<String, Transcript>,
+    pub busy: HashSet<String>,
+    pub unseen: HashSet<String>,
+    pub edit: TextEdit,
+    pub history: PromptHistory,
+    pub suggest: opencode_feature_composer_input::suggestions::Suggest,
+    pub slash: opencode_feature_composer_input::slash::Slash,
+    pub mentions: crate::suggest::Mentions,
+    pub pickers: Pickers,
+    pub confirm_delete: Option<String>,
+    pub confirm_remove: Option<String>,
+    pub status: Option<String>,
+    pub pending_open: Option<String>,
+    pub sessions_loaded: bool,
+    pub dock: session_view::dock::Dock,
+    pub pending: Vec<opencode_kit::model::Pending>,
+    pub replying: HashSet<String>,
+    pub perm_menu: Option<String>,
+    pub panel: Option<Panel>,
+    pub review: opencode_feature_review::ReviewPane,
+    pub themes: crate::theme::Themes,
+    pub plugins: crate::plugins::Plugins,
+    pub plugin_dialog: Option<(String, serde_json::Value)>,
+    pub composer_mode: Option<String>,
+    pub dark: bool,
+    pub dark_seen: std::cell::Cell<bool>,
+    pub scheme: Option<rune::ColorScheme>,
+    pub drawer: std::cell::Cell<Option<(Panel, Option<f64>)>>,
+    pub sidebar_open: bool,
+    pub steps: Option<(String, Option<String>)>,
+    pub steps_open: HashSet<String>,
+    pub steps_stamp: u64,
+    pub detail_preset: Option<usize>,
+    pub remote: crate::remote::Store,
+    pub pair: Option<crate::remote::PairDialog>,
+    pub servers_dialog: Option<crate::remote::ServersDialog>,
+    pub workspaces: Vec<crate::workspace::Workspace>,
+    pub nav: Option<crate::workspace::Item>,
+    pub leader: Option<f64>,
+    pub archived_workspaces: Vec<String>,
+    pub archive: crate::archive::Archive,
+    pub providers: crate::connect::State,
+    pub ws_prompt: Option<crate::workspace::Prompt>,
+    pub terms: crate::term::Terminals,
+}
+
+impl App {
+    pub fn init() -> Self {
+        let (cfg, err) = config::load();
+        let providers = crate::connect::State::new(&cfg.providers);
+        let (workspaces, current, archived_workspaces) = crate::workspace::load();
+        let directory = arg("--dir")
+            .or(current.filter(|d| std::path::Path::new(d).is_dir()))
+            .or_else(|| cfg.directory.clone())
+            .or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()))
+            .unwrap_or_default();
+        let mut edit = TextEdit::new("");
+        edit.focused = true;
+        Self {
+            directory,
+            knobs: Knobs::default(),
+            clock: 0.0,
+            waker: None,
+            headless: false,
+            view: ViewState::default(),
+            arrivals: Arrivals::default(),
+            conn: Conn::Failed("not started".into()),
+            catalog: None,
+            sessions: Vec::new(),
+            sessions_epoch: 0,
+            active: None,
+            transcripts: HashMap::new(),
+            busy: HashSet::new(),
+            unseen: HashSet::new(),
+            edit,
+            history: PromptHistory::default(),
+            suggest: Default::default(),
+            slash: Default::default(),
+            mentions: Default::default(),
+            pickers: Pickers::default(),
+            confirm_delete: None,
+            confirm_remove: None,
+            status: err,
+            pending_open: arg("--session"),
+            sessions_loaded: false,
+            dock: Default::default(),
+            pending: Vec::new(),
+            replying: HashSet::new(),
+            perm_menu: None,
+            panel: (arg("--panel").as_deref() == Some("review")).then_some(Panel::Review),
+            review: Default::default(),
+            themes: Default::default(),
+            plugins: Default::default(),
+            plugin_dialog: None,
+            composer_mode: None,
+            dark: true,
+            dark_seen: std::cell::Cell::new(true),
+            scheme: None,
+            drawer: std::cell::Cell::new(None),
+            sidebar_open: true,
+            steps: None,
+            steps_open: HashSet::new(),
+            steps_stamp: 0,
+            detail_preset: None,
+            remote: crate::remote::Store::load(),
+            pair: None,
+            servers_dialog: None,
+            workspaces,
+            nav: None,
+            leader: None,
+            archived_workspaces,
+            archive: Default::default(),
+            providers,
+            ws_prompt: None,
+            terms: Default::default(),
+            cfg,
+        }
+    }
+
+    pub fn setup(&mut self, waker: Waker) {
+        self.headless = std::env::args().any(|a| a == "--snap" || a == "--tree" || a == "--trace" || a == "--frames");
+        self.waker = Some(waker.clone());
+        self.sync_workspaces();
+        self.view.setup(waker.clone(), self.headless);
+        self.review.set_waker(waker.clone());
+        self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
+        if let Some(want) = arg("--panel").filter(|w| w != "review") {
+            let (plugin, panel) = want.split_once(':').unwrap_or((want.as_str(), ""));
+            if let Some(pi) = self.plugins.find(plugin) {
+                let panels = &self.plugins.list[pi].panels;
+                let si = panels.iter().position(|p| p.id == panel).unwrap_or(0);
+                if si < panels.len() {
+                    self.panel = Some(Panel::Plugin(pi as u16, si as u16));
+                }
+            }
+        }
+        if self.headless && !std::env::args().any(|a| a == "--live") {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = self.cfg.clone();
+        let paired = self.remote.selected().cloned();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::service::ensure(&cfg, paired.as_ref()));
+            waker();
+        });
+        self.conn = Conn::Connecting(rx);
+    }
+
+    pub fn link(&self) -> Option<&Link> {
+        match &self.conn {
+            Conn::Live(link) => Some(link),
+            _ => None,
+        }
+    }
+
+    pub fn read(&self, r: Request) {
+        if let Some(link) = self.link() {
+            let _ = link.reads.send(r);
+        }
+    }
+
+    pub fn write(&self, w: Write) {
+        if let Some(link) = self.link() {
+            let _ = link.writes.send(w);
+        }
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        crate::ui::now_ms()
+    }
+
+    pub fn reload_catalog(&mut self) {
+        if let Some(server) = self.link().map(|l| l.server.clone()) {
+            self.catalog = Some(fetch_catalog(server, self.waker.clone()));
+        }
+    }
+
+    pub fn session(&self, id: &str) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| &*s.id == id).or_else(|| self.archived_session(id))
+    }
+
+    pub fn refresh_sessions(&mut self) {
+        self.sessions_epoch += 1;
+        self.read(Request::Sessions { epoch: self.sessions_epoch });
+    }
+
+    pub fn open_session(&mut self, id: &str, tx: &mut Tx) {
+        if self.active.as_deref() == Some(id) {
+            return;
+        }
+        self.active = Some(id.to_owned());
+        if !self.terms.shown.contains_key(id) {
+            self.unseen.remove(id);
+        }
+        self.confirm_delete = None;
+        self.view.expanded.clear();
+        if let Some(dir) = self.session_workspace(id)
+            && dir != self.directory
+            && self.archived_session(id).is_none()
+        {
+            self.directory = dir.clone();
+            self.set_workspace_open(&dir, true);
+        }
+        if !self.transcripts.contains_key(id) {
+            self.read(Request::Session(id.to_owned()));
+        }
+        self.load_pending(id);
+        self.edit.focused = !self.terms.shown.contains_key(id);
+        if self.panel == Some(Panel::Review) {
+            crate::review::open(self, tx);
+        }
+        tx.scroll_to_bottom(scroll_key(id));
+        tx.instant();
+    }
+
+    pub fn agent_state(&self, id: &str) -> Option<crate::app::AgentState> {
+        if self.pending.iter().any(|p| p.session() == id) {
+            return Some(AgentState::Attention);
+        }
+        if self.busy.contains(id) {
+            return Some(AgentState::Working);
+        }
+        self.unseen.contains(id).then_some(AgentState::Done)
+    }
+
+    pub fn workspace_state(&self, dir: &str) -> Option<AgentState> {
+        self.workspace_sessions(dir).filter_map(|i| self.agent_state(&i.id)).max()
+    }
+
+    pub fn note_dark(&self, dark: bool) {
+        self.dark_seen.set(dark);
+    }
+
+    pub fn toggle_panel(&mut self, panel: Panel, tx: &mut Tx) {
+        self.panel = if self.panel == Some(panel) { None } else { Some(panel) };
+        if self.panel == Some(Panel::Review) {
+            crate::review::open(self, tx);
+        }
+        tx.animated();
+    }
+
+    pub fn new_session(&mut self, tx: &mut Tx) {
+        self.active = None;
+        self.confirm_delete = None;
+        self.edit = TextEdit::new("");
+        self.edit.focused = true;
+        tx.instant();
+    }
+
+    pub fn delete_session(&mut self, id: &str, tx: &mut Tx) {
+        self.write(Write::Delete(id.to_owned()));
+        self.sessions.retain(|s| &*s.id != id);
+        self.archive.sessions.retain(|s| &*s.id != id);
+        self.transcripts.remove(id);
+        self.busy.remove(id);
+        self.confirm_delete = None;
+        if self.active.as_deref() == Some(id) {
+            self.active = None;
+        }
+        tx.instant();
+    }
+
+    pub fn forced_dark(&self) -> Option<bool> {
+        match self.cfg.appearance {
+            config::Appearance::Theme => self.themes.polarity,
+            config::Appearance::System => None,
+            config::Appearance::Dark => Some(true),
+            config::Appearance::Light => Some(false),
+        }
+    }
+
+    pub fn pal(&self, system_dark: bool) -> Pal {
+        *session_view::palette::pal(self.forced_dark().unwrap_or(system_dark))
+    }
+
+    fn compose(&mut self) -> Option<(String, Prompt)> {
+        let text = self.edit.text.trim().to_owned();
+        if text.is_empty() {
+            return None;
+        }
+        let mid = opencode_kit::client::message_id();
+        let sel = self.selection();
+        let variant = self
+            .pickers
+            .resolve_variant_ref(&sel.agent, &sel.model.provider, &sel.model.id, &sel.model.variant, sel.effort, || false)
+            .to_owned();
+        let mut prompt = Prompt { id: Some(mid.clone()), text, ..Prompt::default() };
+        if !sel.agent.is_empty() {
+            prompt.agent = Some(sel.agent.clone());
+        }
+        if !sel.model.id.is_empty() {
+            let mut model = sel.model.clone();
+            model.variant = variant;
+            prompt.model = Some(model);
+        }
+        Some((mid, prompt))
+    }
+}
+
+impl App {
+    pub fn settled(&self) -> bool {
+        if matches!(self.conn, Conn::Failed(_)) {
+            return true;
+        }
+        self.sessions_loaded
+            && self.catalog.is_none()
+            && self.pending_open.is_none()
+            && !self.mentions.searching()
+            && self.active.as_ref().is_none_or(|id| self.transcripts.contains_key(id))
+            && (self.panel != Some(Panel::Review)
+                || self.active.as_ref().is_none_or(|id| {
+                    let base = self.link().map(|l| l.server.base.as_str());
+                    self.review.session_for(id, base).is_some_and(|r| r.load.ready() || r.load.failed().is_some())
+                }))
+    }
+}
+
+pub fn scroll_key(session: &str) -> String {
+    format!("scroll-{session}")
+}
+
+pub fn arg(flag: &str) -> Option<String> {
+    let mut args = std::env::args();
+    while let Some(a) = args.next() {
+        if a == flag {
+            return args.next();
+        }
+    }
+    None
+}
+
+pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
+    let next = match &s.conn {
+        Conn::Connecting(rx) => match rx.try_recv() {
+            Ok(Ok(server)) => {
+                let Some(waker) = s.waker.clone() else { return false };
+                let (reads, writes, inbox) = opencode_kit::client::connect(server.clone(), waker);
+                Some(Conn::Live(Link { server, reads, writes, inbox }))
+            }
+            Ok(Err(e)) => Some(Conn::Failed(e)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Conn::Failed("connection thread died".into())),
+        },
+        _ => None,
+    };
+    let Some(next) = next else { return false };
+    s.conn = next;
+    if s.link().is_some() {
+        s.reload_catalog();
+        opencode_feature_connect::sync_catalogs(s, None);
+        s.refresh_sessions();
+        s.read(Request::Active { epoch: 0 });
+    }
+    tx.instant();
+    true
+}
+
+fn fetch_catalog(server: Server, waker: Option<Waker>) -> Receiver<Catalog> {
+    crate::ui::background("wyrda-catalog", waker, async move {
+        let get = |path: &'static str| {
+            let server = server.clone();
+            async move { server.get_text_ready(path).await.ok() }
+        };
+        Catalog {
+            providers: get("/api/provider").await,
+            models: get("/api/model").await,
+            agents: get("/api/agent").await,
+            config: get("/api/config").await,
+        }
+    })
+}
+
+fn data_slice(raw: &str) -> &str {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        data: &'a serde_json::value::RawValue,
+    }
+    match serde_json::from_str::<Envelope<'_>>(raw) {
+        Ok(env) => env.data.get(),
+        Err(_) => raw,
+    }
+}
+
+pub fn poll_catalog(s: &mut App) -> bool {
+    let Some(rx) = &s.catalog else { return false };
+    let Ok(c) = rx.try_recv() else { return false };
+    s.catalog = None;
+    if let Some(raw) = &c.providers {
+        s.pickers.load_providers_str(data_slice(raw));
+    }
+    if let Some(raw) = &c.config {
+        s.pickers.load_config_str(data_slice(raw));
+    }
+    if let Some(raw) = &c.models {
+        s.pickers.load_models_str(data_slice(raw));
+    }
+    if let Some(raw) = &c.agents {
+        s.pickers.load_agents_str(data_slice(raw));
+    }
+    true
+}
+
+impl TimelineHost for App {
+    fn knobs(&self) -> &Knobs {
+        &self.knobs
+    }
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+    fn now_ms(&self) -> i64 {
+        App::now_ms(self)
+    }
+    fn active_session_id(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+    fn transcript(&self, session: &str) -> Option<&Transcript> {
+        self.transcripts.get(session)
+    }
+    fn message_footer(&self, p: &session_view::palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
+        crate::steps::footer(self, p, info)
+    }
+    fn message_footer_version(&self) -> u64 {
+        1 + self.steps_stamp
+    }
+    fn timeline_detail(&self) -> session_view::detail::Detail {
+        self.cfg.detail_with(self.detail_preset)
+    }
+    fn with_transcript<R>(&self, session: &str, f: impl FnOnce(&Transcript) -> R) -> Option<R> {
+        self.transcripts.get(session).map(f)
+    }
+    fn is_session_live(&self, session: &str) -> bool {
+        self.busy.contains(session)
+    }
+    fn fold_user_messages(&self) -> bool {
+        true
+    }
+    fn reduced_motion(&self) -> bool {
+        self.cfg.reduced_motion
+    }
+    fn user_glow_at(&self, id: &str) -> Option<f64> {
+        self.arrivals.glow_at(id)
+    }
+    session_view::delegate_view_state!(view);
+}
+
+impl ComposerHost for App {
+    fn composer_edit(&self) -> &TextEdit {
+        &self.edit
+    }
+    fn composer_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.edit
+    }
+    fn composer_busy(&self) -> bool {
+        self.active.as_ref().is_some_and(|id| self.busy.contains(id))
+    }
+    fn composer_send(&mut self, tx: &mut Tx) {
+        if self.suggest.state.is_open() {
+            return;
+        }
+        let raw = self.edit.text.clone();
+        if opencode_feature_composer_input::slash::run_slash(self, &raw, tx) {
+            return;
+        }
+        let Some((mid, mut prompt)) = self.compose() else { return };
+        crate::suggest::command(self, &mut prompt);
+        crate::suggest::wire(self, &mut prompt);
+        let entry = Entry::of(&self.edit);
+        let session = match self.active.clone() {
+            Some(session) => {
+                self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
+                session
+            }
+            None => {
+                let session = opencode_kit::client::session_id();
+                self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
+                self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
+                self.active = Some(session.clone());
+                session
+            }
+        };
+        if let Some(t) = self.transcripts.get_mut(&session) {
+            t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
+        }
+        self.busy.insert(session.clone());
+        let focused = self.edit.focused;
+        self.edit = TextEdit::new("");
+        self.edit.focused = focused;
+        self.history.add(entry, false);
+        opencode_feature_composer_input::suggestions::suggest_drop(self);
+        session_view::composer::land(self, &session, &mid, "prompt", tx);
+    }
+    fn composer_stop(&mut self, tx: &mut Tx) {
+        if let Some(id) = self.active.clone() {
+            self.write(Write::Interrupt(id));
+        }
+        tx.instant();
+    }
+    fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.plugin_key(ev, tx) {
+            return true;
+        }
+        if self.composer_busy() && session_view::composer::is_stop_shortcut_tx(ev, tx) {
+            self.composer_stop(tx);
+            return true;
+        }
+        if opencode_feature_composer_input::suggestions::suggest_key(self, ev, tx) {
+            return true;
+        }
+        opencode_feature_composer_input::suggestions::history_key(self, ev, tx)
+    }
+    fn composer_on_change(&mut self, tx: &mut Tx) {
+        self.plugins.text_changed(&self.edit.text);
+        opencode_feature_composer_input::suggestions::suggest_input(self, tx);
+    }
+    fn composer_active_popup(&self) -> Option<&'static str> {
+        let state = &self.suggest.state;
+        if state.context().is_some() {
+            Some("mentions")
+        } else if state.commands().is_some() {
+            Some("commands")
+        } else {
+            None
+        }
+    }
+    fn composer_active_option(&self) -> Option<String> {
+        let state = &self.suggest.state;
+        let id = state.active()?;
+        if state.context().is_some() {
+            Some(format!("mention-{id}"))
+        } else {
+            Some(format!("command-{id}"))
+        }
+    }
+    fn composer_placeholder(&self) -> String {
+        if self.active.is_some() { "Ask anything…".into() } else { format!("New session in {}", short_dir(&self.directory)) }
+    }
+    fn composer_face(&self, p: &Pal) -> Option<Vec<rune::El>> {
+        session_view::dock::face(self, p)
+    }
+    fn composer_face_bare(&self) -> bool {
+        session_view::dock::bare(self)
+    }
+    fn composer_toolbar_items(&self, p: &Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
+        opencode_pickers::view::triggers(self, p)
+    }
+    fn composer_toolbar_trailing(&self, p: &Pal, _scope: &str) -> Vec<rune::El> {
+        crate::bridge::mode_badge(self, p).into_iter().collect()
+    }
+}
+
+impl PickerHost for App {
+    fn knobs(&self) -> &Knobs {
+        &self.knobs
+    }
+    fn composer_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.edit
+    }
+    fn pickers(&self) -> &Pickers {
+        &self.pickers
+    }
+    fn pickers_mut(&mut self) -> &mut Pickers {
+        &mut self.pickers
+    }
+    fn picker_scope(&self) -> String {
+        self.active.clone().unwrap_or_else(|| DRAFT.to_owned())
+    }
+    fn picker_draft(&self) -> bool {
+        self.active.is_none()
+    }
+    fn picker_running(&self) -> Option<Selection> {
+        let info = self.session(self.active.as_deref()?)?;
+        Some(Selection {
+            model: info.model.as_deref().cloned().unwrap_or_default(),
+            agent: info.agent.as_str().to_owned(),
+            effort: Effort::Chosen,
+        })
+    }
+    fn picker_fallback_model(&self) -> Option<opencode_kit::model::ModelRef> {
+        self.pickers.fallback_model()
+    }
+    fn picker_model_actions(&self) -> Vec<opencode_pickers::ModelAction> {
+        crate::connect::picker_actions()
+    }
+    fn picker_model_action(&mut self, _action: opencode_pickers::ModelAction, tx: &mut Tx) {
+        self.open_connect(None, tx);
+    }
+}
+
+pub fn short_dir(dir: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
+        && let Some(rest) = dir.strip_prefix(&home)
+    {
+        return format!("~{rest}");
+    }
+    dir.to_owned()
+}

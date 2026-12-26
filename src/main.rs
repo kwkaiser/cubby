@@ -1,306 +1,153 @@
-use std::{
-    io::{Read, Write},
-    num::NonZeroU16,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-
-use gpui::{
-    App, AppContext, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, ParentElement, QuitMode, Render, StatefulInteractiveElement, Styled,
-    TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, size,
-};
-use gpui_platform::application;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-
+mod app;
+mod archive;
+mod bridge;
+mod config;
+mod connect;
+mod dock;
+mod events;
+mod remote;
+mod review;
+mod plugins;
+mod service;
+mod steps;
+mod suggest;
+mod term;
 mod theme;
-use theme::Theme;
+mod ui;
+mod view;
+mod workspace;
 
-const ROWS: u16 = 24;
-const COLS: u16 = 80;
+use rune::{App as Runtime, AppSpec, Key, KeyEvent, Tx, Waker};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CellStyle {
-    fg: u32,
-    bg: u32,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+use app::App;
+
+fn setup(s: &mut App, waker: Waker) {
+    s.setup(waker);
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct StyledRun {
-    text: String,
-    style: CellStyle,
+fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    s.clock = now;
+    let mut changed = s.themes.poll(&s.directory, s.cfg.theme.as_deref(), now);
+    let scheme = match s.forced_dark() {
+        Some(true) => rune::ColorScheme::Dark,
+        Some(false) => rune::ColorScheme::Light,
+        None => rune::ColorScheme::System,
+    };
+    if s.scheme != Some(scheme) {
+        s.scheme = Some(scheme);
+        tx.set_color_scheme(scheme);
+    }
+    changed |= app::poll_conn(s, tx);
+    changed |= app::poll_catalog(s);
+    changed |= events::poll(s, tx);
+    changed |= suggest::poll(s, tx);
+    changed |= s.sync_plugins(tx);
+    changed |= dock::sync(s, tx);
+    changed |= review::poll(s, tx);
+    changed |= term::poll(s, tx);
+    changed |= workspace::poll_leader(s, tx);
+    changed |= view::poll_drawer(s, tx);
+    changed |= remote::poll(s, tx);
+    changed |= archive::poll(s);
+    changed |= connect::poll(s, tx);
+    let held = session_view::jump::held(s);
+    changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
+    changed |= session_view::poll(s, now, tx);
+    changed |= opencode_pickers::hover::poll(s, now, tx);
+    changed
 }
 
-struct TerminalView {
-    focus_handle: FocusHandle,
-    parser: Arc<Mutex<vt100::Parser>>,
-    writer: Box<dyn Write + Send>,
-    _master: Box<dyn MasterPty>,
-    _child: Box<dyn Child + Send + Sync>,
-    theme: Theme,
-    rows: Vec<Vec<StyledRun>>,
+fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || term::key(s, ev, tx)
 }
 
-impl TerminalView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: ROWS,
-                cols: COLS,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("failed to open pty");
-
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut command = CommandBuilder::new(shell);
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .expect("failed to spawn shell");
-        drop(pair.slave);
-
-        let mut reader = pair.master.try_clone_reader().expect("failed to clone reader");
-        let writer = pair.master.take_writer().expect("failed to take writer");
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            NonZeroU16::new(ROWS).unwrap(),
-            NonZeroU16::new(COLS).unwrap(),
-            0,
-        )));
-
-        let reader_parser = parser.clone();
-        std::thread::spawn(move || {
-            let mut buffer = [0u8; 4096];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut parser) = reader_parser.lock() {
-                            parser.process(&buffer[..n]);
-                        }
-                    }
-                }
-            }
-        });
-
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            let alive = this
-                .update(cx, |this, cx| {
-                    if this.refresh() {
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
-            }
-        })
-        .detach();
-
-        Self {
-            focus_handle,
-            parser,
-            writer,
-            _master: pair.master,
-            _child: child,
-            theme: Theme::gruvbox_dark_medium(),
-            rows: vec![Vec::new(); ROWS as usize],
-        }
-    }
-
-    fn refresh(&mut self) -> bool {
-        let rows = {
-            let parser = self.parser.lock().unwrap();
-            let screen = parser.screen();
-            let cursor = if screen.hide_cursor() {
-                None
-            } else {
-                Some(screen.cursor_position())
-            };
-
-            (0..ROWS)
-                .map(|row| {
-                    let mut runs: Vec<StyledRun> = Vec::new();
-                    for col in 0..COLS {
-                        let Some(cell) = screen.cell(row, col) else {
-                            continue;
-                        };
-                        if cell.is_wide_continuation() {
-                            continue;
-                        }
-
-                        let text = if cell.has_contents() {
-                            cell.contents().to_string()
-                        } else {
-                            " ".to_string()
-                        };
-
-                        let mut fg = self.theme.color(cell.fgcolor(), self.theme.foreground);
-                        let mut bg = self.theme.color(cell.bgcolor(), self.theme.background);
-                        if cell.inverse() {
-                            std::mem::swap(&mut fg, &mut bg);
-                        }
-                        if cursor == Some((row, col)) {
-                            fg = self.theme.cursor_text;
-                            bg = self.theme.cursor;
-                        }
-
-                        let style = CellStyle {
-                            fg,
-                            bg,
-                            bold: cell.bold(),
-                            italic: cell.italic(),
-                            underline: cell.underline(),
-                        };
-
-                        if let Some(last) = runs.last_mut() {
-                            if last.style == style {
-                                last.text.push_str(&text);
-                                continue;
-                            }
-                        }
-                        runs.push(StyledRun { text, style });
-                    }
-                    runs
-                })
-                .collect::<Vec<_>>()
-        };
-
-        if rows != self.rows {
-            self.rows = rows;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn send_key(&mut self, event: &KeyDownEvent) {
-        let bytes = key_to_bytes(&event.keystroke);
-        if bytes.is_empty() {
-            return;
-        }
-        let _ = self.writer.write_all(&bytes);
-        let _ = self.writer.flush();
-    }
+fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
+    term::ime(s, ime)
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut terminal = div()
-            .id("terminal")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(self.theme.background))
-            .text_color(rgb(self.theme.foreground))
-            .font_family(self.theme.font_family)
-            .text_size(px(self.theme.font_size))
-            .line_height(px(self.theme.line_height))
-            .whitespace_nowrap()
-            .p_2()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
-                this.send_key(event);
-            }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus_handle, cx);
-            }));
-
-        for runs in &self.rows {
-            let mut row_element = div()
-                .h(px(self.theme.line_height))
-                .flex()
-                .whitespace_nowrap();
-            for run in runs {
-                let mut span = div()
-                    .bg(rgb(run.style.bg))
-                    .text_color(rgb(run.style.fg))
-                    .child(run.text.clone());
-                if run.style.bold {
-                    span = span.font_weight(FontWeight::BOLD);
-                }
-                if run.style.italic {
-                    span = span.italic();
-                }
-                if run.style.underline {
-                    span = span.underline();
-                }
-                row_element = row_element.child(span);
-            }
-            terminal = terminal.child(row_element);
-        }
-
-        terminal
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && s.view.diagram.is_open() {
+        session_view::diagram::close(s, tx);
+        return true;
     }
+    if session_view::dock::shown(s).is_some() && session_view::dock::question_key(s, ev, tx) {
+        return true;
+    }
+    if ev.is_command('r') && ev.mods.shift {
+        s.toggle_panel(app::Panel::Review, tx);
+        return true;
+    }
+    if ev.is_command('n') && !ev.mods.shift {
+        s.new_session(tx);
+        return true;
+    }
+    if ev.key == Key::Escape && s.confirm_delete.take().is_some() {
+        tx.instant();
+        return true;
+    }
+    false
 }
 
-fn key_to_bytes(keystroke: &Keystroke) -> Vec<u8> {
-    if keystroke.modifiers.platform {
-        return Vec::new();
-    }
+const FIXTURE: &str = "ses_fixture";
 
-    if keystroke.modifiers.control {
-        if let Some(c) = keystroke.key.chars().next() {
-            if c.is_ascii_alphabetic() {
-                return vec![(c as u8).to_ascii_lowercase() & 0x1f];
-            }
-        }
-    }
-
-    match keystroke.key.as_str() {
-        "enter" => b"\r".to_vec(),
-        "tab" => b"\t".to_vec(),
-        "backspace" => b"\x7f".to_vec(),
-        "escape" => b"\x1b".to_vec(),
-        "up" => b"\x1b[A".to_vec(),
-        "down" => b"\x1b[B".to_vec(),
-        "right" => b"\x1b[C".to_vec(),
-        "left" => b"\x1b[D".to_vec(),
-        "home" => b"\x1b[H".to_vec(),
-        "end" => b"\x1b[F".to_vec(),
-        "pageup" => b"\x1b[5~".to_vec(),
-        "pagedown" => b"\x1b[6~".to_vec(),
-        "delete" => b"\x1b[3~".to_vec(),
-        _ => {
-            if let Some(text) = &keystroke.key_char {
-                if !text.is_empty() {
-                    return text.as_bytes().to_vec();
-                }
-            }
-            if keystroke.key.len() == 1 {
-                return keystroke.key.as_bytes().to_vec();
-            }
-            Vec::new()
-        }
-    }
+fn fixture(s: &mut App) {
+    let now = s.now_ms();
+    let page = serde_json::json!({"data": [
+        {"id": "msg_u1", "type": "user", "time": {"created": now - 60_000}, "text": "Delete the build artifacts and rebuild."},
+    ]});
+    let messages = opencode_kit::model::parse_messages(&page);
+    s.transcripts.insert(FIXTURE.into(), opencode_kit::model::Transcript::new(FIXTURE.into(), messages));
+    s.active = Some(FIXTURE.into());
 }
+
+fn permission(s: &mut App) {
+    fixture(s);
+    let p = opencode_kit::model::parse_permission(&serde_json::json!({
+        "id": "per_1", "sessionID": FIXTURE, "action": "bash", "resources": ["rm -rf target"],
+        "message": "Run rm -rf target", "save": ["rm *"],
+    }));
+    s.pending.extend(p);
+    s.busy.insert(FIXTURE.into());
+}
+
+fn status(s: &mut App) {
+    let dir = s.directory.clone();
+    let now = s.now_ms();
+    for (id, title) in [("ses_a", "Refactor the event loop"), ("ses_b", "Add leader timeout"), ("ses_c", "Write docs"), ("ses_d", "Fix terminal focus")] {
+        let info = opencode_kit::model::parse_session(&serde_json::json!({
+            "id": id, "title": title, "location": {"directory": dir}, "time": {"created": now, "updated": now},
+        }));
+        s.sessions.push(info);
+    }
+    s.busy.insert("ses_a".into());
+    s.unseen.insert("ses_b".into());
+    s.pending.extend(opencode_kit::model::parse_permission(&serde_json::json!({
+        "id": "per_1", "sessionID": "ses_d", "action": "bash", "resources": ["rm -rf target"], "message": "Run rm -rf target",
+    })));
+    s.sync_workspaces();
+}
+
+type Scene = (&'static str, fn(&mut App));
+
+const SCENES: &[Scene] = &[("status", status), ("empty", |_| {}), ("fixture", fixture), ("permission", permission), ("permission-menu", |s| {
+    permission(s);
+    s.perm_menu = Some("per_1".into());
+})];
 
 fn main() {
-    application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(800.0), px(500.0)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| TerminalView::new(window, cx)),
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+    let spec = AppSpec {
+        scenes: SCENES,
+        fonts: rune_theme_opencode::FONTS,
+        families: ("Inter", "OpenMono"),
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        min_size: Some((640.0, 420.0)),
+        ..AppSpec::new("wyrda", (1280.0, 820.0), App::init, view::view)
+    };
+    Runtime::new(spec)
+        .on_key_capture(on_key_capture)
+        .on_ime(on_ime)
+        .settle_ready(std::time::Duration::from_secs(30), App::settled)
+        .run();
 }
