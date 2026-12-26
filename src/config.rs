@@ -40,6 +40,7 @@ pub struct Config {
     pub providers: Vec<String>,
     pub detail: String,
     pub timeline: std::collections::HashMap<String, String>,
+    pub keys: crate::keymap::Overrides,
 }
 
 impl Default for Config {
@@ -62,6 +63,7 @@ impl Default for Config {
             providers: vec!["openrouter".into(), "amazon-bedrock".into()],
             detail: "compact".into(),
             timeline: Default::default(),
+            keys: Default::default(),
         }
     }
 }

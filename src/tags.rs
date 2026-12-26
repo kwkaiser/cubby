@@ -5,11 +5,12 @@ use std::rc::Rc;
 
 use opencode_search::SearchArena;
 use opencode_ui::widgets::LABEL;
-use rune::{ColorSpan, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{ColorSpan, Cursor, Cx, El, KeyEvent, TextEdit, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::keymap::Scope;
 use crate::ui;
 use crate::workspace::Item;
 
@@ -373,7 +374,7 @@ impl App {
         let kind = p.kind;
         let tag = match validate(&kind.tag_for(&p.edit.text)) {
             Ok(tag) if kind == Kind::Tags && key(&tag) == WORKSPACE => {
-                p.error = Some("Workspaces live in C-a c".into());
+                p.error = Some(format!("Workspaces live in {}", self.keys.leader("workspace")));
                 tx.instant();
                 return;
             }
@@ -426,10 +427,11 @@ impl App {
             }
         } else {
             let noun = kind.noun();
+            let del = self.keys.label(Scope::Picker, "delete");
             p.error = Some(match self.tags.uses(&tag) {
-                0 => format!("Press ctrl-x again to delete {noun} {shown}"),
-                1 => format!("Press ctrl-x again to delete {noun} {shown} from 1 session"),
-                n => format!("Press ctrl-x again to delete {noun} {shown} from {n} sessions"),
+                0 => format!("Press {del} again to delete {noun} {shown}"),
+                1 => format!("Press {del} again to delete {noun} {shown} from 1 session"),
+                n => format!("Press {del} again to delete {noun} {shown} from {n} sessions"),
             });
             p.armed = Some(tag);
         }
@@ -446,17 +448,17 @@ impl App {
         }
         let n = p.shown().len();
         p.active = p.active();
-        if ui::list_key(ev, &mut p.active, n) {
+        if ui::list_key(&self.keys, ev, &mut p.active, n) {
             p.armed = None;
             tx.instant();
             return true;
         }
-        let ctrl = |k: &str| matches!(&ev.key, Key::Text(t) if ev.mods.ctrl && t == k);
         let kind = p.kind;
-        match &ev.key {
-            Key::Escape => self.close_tag_picker(tx),
-            Key::Enter if ev.mods.ctrl || ev.mods.cmd => self.create_from_query(tx),
-            Key::Tab => {
+        let action = if self.keys.hit(Scope::Dialog, "close", ev) { Some("close") } else { self.keys.find(Scope::Picker, ev) };
+        match action {
+            Some("close") => self.close_tag_picker(tx),
+            Some("create") => self.create_from_query(tx),
+            Some("mark") => {
                 let Some(tag) = p.current().cloned() else { return true };
                 if p.target.is_none() {
                     p.error = Some("No session selected: open or select one first".into());
@@ -471,9 +473,9 @@ impl App {
                 }
                 tx.instant();
             }
-            Key::Enter => {
+            Some("apply") => {
                 let Some(id) = p.target.clone() else {
-                    p.error = Some(format!("No session selected: ctrl-⏎ only creates the {}", kind.noun()));
+                    p.error = Some(format!("No session selected: {} only creates the {}", self.keys.label(Scope::Picker, "create"), kind.noun()));
                     tx.instant();
                     return true;
                 };
@@ -482,7 +484,7 @@ impl App {
                     match cur {
                         Some(tag) => p.mark(&tag, true),
                         None if !p.edit.text.trim().is_empty() => {
-                            p.error = Some(format!("No {} “{}”: ctrl-⏎ creates it", kind.noun(), p.edit.text.trim()));
+                            p.error = Some(format!("No {} “{}”: {} creates it", kind.noun(), p.edit.text.trim(), self.keys.label(Scope::Picker, "create")));
                             tx.instant();
                             return true;
                         }
@@ -493,7 +495,7 @@ impl App {
                 self.apply_tags(kind, &id, marked);
                 self.close_tag_picker(tx);
             }
-            _ if ctrl("x") => self.delete_highlighted(tx),
+            Some("delete") => self.delete_highlighted(tx),
             _ => return false,
         }
         true
@@ -562,10 +564,12 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         (Kind::Workspaces, Some(t)) => format!("Workspace for “{t}”"),
         (Kind::Workspaces, None) => "Workspaces".to_owned(),
     };
+    let k = |id| s.keys.label(Scope::Picker, id);
+    let (create, delete, close) = (k("create"), k("delete"), s.keys.label(Scope::Dialog, "close"));
     let hints = match (f.kind, f.target.is_some()) {
-        (Kind::Tags, true) => "tab mark · ⏎ apply · ctrl-⏎ create + apply · ctrl-x ×2 delete · esc",
-        (Kind::Workspaces, true) => "⏎ move here · ctrl-⏎ create + move · ctrl-x ×2 delete · esc",
-        (_, false) => "ctrl-⏎ create · ctrl-x ×2 delete · esc",
+        (Kind::Tags, true) => format!("{} mark · {} apply · {create} create + apply · {delete} ×2 delete · {close}", k("mark"), k("apply")),
+        (Kind::Workspaces, true) => format!("{} move here · {create} create + move · {delete} ×2 delete · {close}", k("apply")),
+        (_, false) => format!("{create} create · {delete} ×2 delete · {close}"),
     };
     let placeholder = match f.kind {
         Kind::Tags => "Search, or type a new tag / key=value",
@@ -593,13 +597,13 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     if !query.is_empty() && !exact {
         let tag = f.kind.tag_for(&query);
         let msg = match validate(&tag) {
-            Ok(_) if f.kind == Kind::Tags && key(&tag) == WORKSPACE => "Workspaces live in C-a c".to_owned(),
-            Ok(_) => format!("ctrl-⏎ creates {} “{}”", f.kind.noun(), f.kind.shown(&tag)),
+            Ok(_) if f.kind == Kind::Tags && key(&tag) == WORKSPACE => format!("Workspaces live in {}", s.keys.leader("workspace")),
+            Ok(_) => format!("{} creates {} “{}”", k("create"), f.kind.noun(), f.kind.shown(&tag)),
             Err(e) => e,
         };
         items.push(text(msg).key("tags-create-hint").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
     } else if items.is_empty() {
-        items.push(text(format!("No {}s yet: type one and press ctrl-⏎", f.kind.noun())).key("tags-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
+        items.push(text(format!("No {}s yet: type one and press {}", f.kind.noun(), k("create"))).key("tags-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
     }
     let list = col().key("tags-list").w_full().grow(1.0).gap(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).children(items);
     let mut card = col().key("tags-body").w(560.0).h(h).px(12.0).py(10.0).gap(8.0).child(head);

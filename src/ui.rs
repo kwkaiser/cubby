@@ -2,11 +2,12 @@ use std::future::Future;
 use std::sync::mpsc::Receiver;
 
 use opencode_ui::widgets::{DialogKind, dialog_card, modal};
-use rune::{El, Key, KeyEvent, Tx, Waker};
+use rune::{El, KeyEvent, Tx, Waker};
 use serde_json::Value;
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::keymap::{Keymap, Scope};
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -27,12 +28,11 @@ pub fn background<T: Send + 'static>(name: &'static str, waker: Option<Waker>, w
     rx
 }
 
-pub fn list_key(ev: &KeyEvent, active: &mut usize, len: usize) -> bool {
+pub fn list_key(keys: &Keymap, ev: &KeyEvent, active: &mut usize, len: usize) -> bool {
     let last = len.saturating_sub(1);
-    let ctrl = |keys: [&str; 2]| matches!(&ev.key, Key::Text(t) if ev.mods.ctrl && keys.contains(&t.as_str()));
-    if ev.key == Key::Down || ctrl(["n", "j"]) {
+    if keys.hit(Scope::Dialog, "down", ev) {
         *active = (*active + 1).min(last);
-    } else if ev.key == Key::Up || ctrl(["p", "k"]) {
+    } else if keys.hit(Scope::Dialog, "up", ev) {
         *active = active.saturating_sub(1);
     } else {
         return false;

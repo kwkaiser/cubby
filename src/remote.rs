@@ -3,13 +3,14 @@ use std::sync::mpsc::Receiver;
 
 use opencode_kit::client::Server;
 use opencode_ui::widgets::{BODY, LABEL};
-use rune::{Cursor, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::keymap::Scope;
 use crate::ui;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -213,14 +214,14 @@ impl App {
         let waker = self.waker.clone();
         let Some(d) = &mut self.servers_dialog else { return false };
         match &ev.key {
-            _ if ui::list_key(ev, &mut d.active, n) => {}
-            Key::Escape => self.close_remote(tx),
-            Key::Text(t) if ev.mods.ctrl && t == "d" => {
+            _ if ui::list_key(&self.keys, ev, &mut d.active, n) => {}
+            _ if self.keys.hit(Scope::Dialog, "close", ev) => self.close_remote(tx),
+            _ if self.keys.hit(Scope::Dialog, "forget-server", ev) => {
                 if let Some(name) = rows.get(d.active).and_then(|r| r.name.clone()) {
                     self.forget_server(&name, tx);
                 }
             }
-            Key::Enter => {
+            _ if self.keys.hit(Scope::Dialog, "confirm", ev) => {
                 let typed = d.edit.text.trim().to_owned();
                 if typed.is_empty() {
                     if let Some(r) = rows.get(d.active) {

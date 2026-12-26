@@ -271,7 +271,7 @@ impl SlashHost for App {
             cmd("wyrda.pair", "pair", "Pair a device", "Show a one-time link and QR code to connect another device to this server"),
             cmd("wyrda.servers", "servers", "Servers", "Switch servers, or paste a pairing link to add one"),
             cmd("wyrda.steps", "steps", "Show steps", "Open the latest run's thoughts and tool calls"),
-            cmd("wyrda.archive", "archive", "Archive session", "Archive this session; C-a h shows archived sessions to restore"),
+            cmd("wyrda.archive", "archive", "Archive session", &format!("Archive this session; {} shows archived sessions to restore", self.keys.leader("toggle-archived"))),
             cmd("wyrda.archived", "archived", "Show archived", "Show or hide archived sessions in the sidebar"),
             cmd("wyrda.tag", "tag", "Tags", "Tag this session, or create and delete tags"),
             cmd("wyrda.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),

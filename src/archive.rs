@@ -257,6 +257,6 @@ pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {
         s.delete_session(&id, tx);
     } else {
         s.confirm_delete = Some(id);
-        s.status = Some("Press D again to delete permanently".into());
+        s.status = Some(format!("Press {} again to delete permanently", s.keys.label(crate::keymap::Scope::Nav, "delete")));
     }
 }

@@ -95,7 +95,7 @@ plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fon
   (`C-a t`), and the sidebar can be filtered to sessions carrying every selected tag (`C-a b t`).
   A navigation mode moves through the tree with vim keys.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
-  renaming. `C-a ?` lists every binding; the list lives in `src/keys.rs`.
+  renaming. `C-a ?` lists every binding; all of them are configurable (see Configuration).
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session; archived
@@ -110,6 +110,36 @@ plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fon
 `~/.config/wyrda/config.toml` (or `$WYRDA_CONFIG`); every field is optional. Machine state
 (tags, paired servers) lives in TOML under `~/.local/state/wyrda/`. User plugins load from
 `~/.config/wyrda/plugins/<id>/`.
+
+Keybindings live under `[keys.<section>]` in the same file, by action id: `global`, `leader`,
+`nav`, `dialog`, `picker` and `filter`. A value is a key spec or a list of alternatives, in Rune's
+chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
+space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
+`wyrda --print-keys` prints every action with its defaults, and the table itself is
+`ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
+are reported in the status line.
+
+```toml
+[keys.global]
+leader = "ctrl+b"
+
+[keys.leader]
+sidebar = "e"
+
+[keys.nav]
+down = ["j", "down", "ctrl+n"]
+```
+
+The flake exports a Home Manager module (`homeModules.default`) that writes this file:
+
+```nix
+programs.wyrda = {
+  enable = true;
+  settings.remove = "delete";
+  keys.global.leader = "ctrl+b";
+  keys.nav.down = [ "j" "down" "ctrl+n" ];
+};
+```
 
 ## Build and test
 

@@ -153,9 +153,13 @@ fn header(s: &App, p: &Pal) -> El {
             .child(icon(&rune_theme_opencode::icons::GLOBE, 12.0).color(p.icon))
             .child(text(r.name.clone()).font(LABEL).color(p.text).max_lines(1))
     });
-    let leader = (s.leader.is_some() || s.chord).then(|| {
+    let leader = (s.leader.is_some() || !s.strokes.is_empty()).then(|| {
+        let keys = std::iter::once(s.keys.label(crate::keymap::Scope::Global, "leader"))
+            .chain(Some(s.keys.typed_label(crate::keymap::Scope::Leader, &s.strokes)).filter(|t| !t.is_empty()))
+            .collect::<Vec<_>>()
+            .join(" ");
         row().key("leader").px(8.0).h(22.0).center_y().radius(5.0).fill(p.accent)
-            .child(text(if s.chord { "C-a b" } else { "C-a" }).font(LABEL).color(p.bg_base))
+            .child(text(keys).font(LABEL).color(p.bg_base))
     });
     let nav = s.nav.is_some().then(|| {
         row().key("nav-mode").px(8.0).h(22.0).center_y().radius(5.0).fill(p.row_active)

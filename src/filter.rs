@@ -3,10 +3,11 @@ use std::rc::Rc;
 
 use opencode_search::SearchArena;
 use opencode_ui::widgets::LABEL;
-use rune::{ColorSpan, Cursor, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{ColorSpan, Cursor, El, KeyEvent, TextEdit, Tx, col, el, row, text};
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::keymap::Scope;
 use crate::tags::hidden;
 
 const ROW_H: f32 = 24.0;
@@ -102,20 +103,21 @@ impl App {
         }
         let n = f.shown().len();
         f.active = f.active();
-        if crate::ui::list_key(ev, &mut f.active, n) {
+        if crate::ui::list_key(&self.keys, ev, &mut f.active, n) {
             tx.instant();
             return true;
         }
-        match &ev.key {
-            Key::Escape | Key::Enter => self.close_filter(tx),
-            Key::Tab => {
+        let keys = &self.keys;
+        match keys.find(Scope::Filter, ev) {
+            Some("close") => self.close_filter(tx),
+            Some("toggle") => {
                 let Some(tag) = f.current().cloned() else { return true };
                 f.active = (f.active + 1).min(n.saturating_sub(1));
                 let on = !self.filter.contains(&tag);
                 self.set_filtered(&tag, on);
                 tx.instant();
             }
-            Key::Text(t) if ev.mods.ctrl && t == "c" => self.clear_filter(tx),
+            Some("clear") => self.clear_filter(tx),
             _ => return false,
         }
         true

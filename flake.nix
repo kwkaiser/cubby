@@ -52,5 +52,8 @@
           };
         }
       );
+
+      homeModules.default = import ./nix/hm-module.nix;
+      homeManagerModules.default = self.homeModules.default;
     };
 }

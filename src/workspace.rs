@@ -8,6 +8,7 @@ use opencode_kit::model::SessionInfo;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::App;
+use crate::keymap::{Scope, Walk};
 use crate::tags::{PARENT, WORKSPACE};
 
 const PREFETCH: usize = 100;
@@ -495,10 +496,10 @@ impl App {
         let Some(prompt) = &mut self.ws_prompt else { return false };
         let n = prompt.matches().len();
         match &ev.key {
-            _ if crate::ui::list_key(ev, &mut prompt.active, n) => {}
-            Key::Escape => self.close_workspace_prompt(tx),
-            Key::Enter => self.submit_workspace_prompt(tx),
-            Key::Tab => {
+            _ if crate::ui::list_key(&self.keys, ev, &mut prompt.active, n) => {}
+            _ if self.keys.hit(Scope::Dialog, "close", ev) => self.close_workspace_prompt(tx),
+            _ if self.keys.hit(Scope::Dialog, "confirm", ev) => self.submit_workspace_prompt(tx),
+            _ if self.keys.hit(Scope::Dialog, "complete", ev) => {
                 if let Some(m) = prompt.matches().get(prompt.active).cloned() {
                     let shown = format!("{}/", crate::app::short_dir(&m));
                     let focused = prompt.edit.focused;
@@ -560,79 +561,67 @@ fn complete(text: &str) -> Vec<String> {
     out
 }
 
-pub fn leader_pressed(ev: &KeyEvent) -> bool {
-    let m = ev.mods;
-    if !m.ctrl || m.alt || m.shift || m.logo {
-        return false;
-    }
-    match &ev.key {
-        Key::Text(t) => t.eq_ignore_ascii_case("a"),
-        Key::Command(c) => c.eq_ignore_ascii_case(&'a'),
-        _ => false,
+pub fn delete_hint(s: &App) -> String {
+    format!("Press {} again", s.keys.leader("delete"))
+}
+
+fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.leader = None;
+    s.strokes.push(ev.clone());
+    match s.keys.walk(Scope::Leader, &s.strokes) {
+        Walk::Prefix => {
+            tx.animated();
+            true
+        }
+        Walk::Miss => {
+            s.strokes.clear();
+            tx.animated();
+            true
+        }
+        Walk::Done("send-leader") => {
+            s.strokes.clear();
+            tx.instant();
+            crate::term::send_leader(s, ev, tx)
+        }
+        Walk::Done(id) => {
+            s.strokes.clear();
+            tx.animated();
+            leader_command(s, id, tx);
+            true
+        }
     }
 }
 
-fn plain(ev: &KeyEvent) -> Option<&str> {
-    let m = ev.mods;
-    if m.ctrl || m.cmd || m.alt || m.logo {
-        return None;
-    }
-    match &ev.key {
-        Key::Text(t) => Some(t.as_str()),
-        _ => None,
-    }
+pub fn cancel_strokes(s: &mut App, tx: &mut Tx) {
+    s.strokes.clear();
+    tx.animated();
 }
 
 pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. }) {
         return false;
     }
-    if s.rename_choose(ev, tx) {
-        return true;
+    if s.leader.is_some() || !s.strokes.is_empty() {
+        return leader_key(s, ev, tx);
     }
-    if s.leader.is_some() {
-        s.leader = None;
-        if leader_pressed(ev) {
-            tx.instant();
-            return crate::term::send_leader(s, ev, tx);
-        }
-        tx.animated();
-        leader_command(s, ev, tx);
-        return true;
-    }
-    if leader_pressed(ev) {
+    if s.keys.hit(Scope::Global, "leader", ev) {
         s.leader = Some(f64::NAN);
         tx.wake_after(std::time::Duration::from_secs_f64(s.cfg.leader_timeout.max(0.05)));
         tx.instant();
         return true;
     }
-    if s.help && ev.key == Key::Escape {
+    let close = s.keys.hit(Scope::Dialog, "close", ev);
+    if s.help && close {
         s.close_help(tx);
         return true;
     }
-    if s.plugin_dialog.is_some() && ev.key == Key::Escape {
+    if s.plugin_dialog.is_some() && close {
         s.dismiss_plugin_dialog(tx);
         tx.animated();
         return true;
     }
-    if s.pair.is_some() && ev.key == Key::Escape {
+    if s.pair.is_some() && close {
         s.close_remote(tx);
-        return true;
-    }
-    if s.chord {
-        s.chord = false;
-        tx.animated();
-        match plain(ev) {
-            Some("b") => {
-                s.sidebar_open = !s.sidebar_open;
-                if !s.sidebar_open {
-                    s.nav = None;
-                    s.filter_ui = None;
-                }
-            }
-            Some("t") => s.toggle_filter(tx),
-            _ => {}
-        }
         return true;
     }
     if s.tag_picker.is_some() || s.filter_ui.is_some() && s.nav.is_none() {
@@ -645,24 +634,20 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
-    if ev.key == Key::Escape {
-        return;
-    }
-    let Some(k) = plain(ev).map(str::to_owned) else { return };
+fn leader_command(s: &mut App, id: &str, tx: &mut Tx) {
     if s.tag_picker.is_some() {
         s.close_tag_picker(tx);
     }
-    if k != "x" {
+    if id != "delete" {
         s.confirm_delete = None;
-        if s.status.as_deref().is_some_and(|m| m.starts_with("Press C-a x")) {
+        if s.status.as_deref().is_some_and(|m| m.starts_with(&delete_hint(s))) {
             s.status = None;
         }
     }
-    match k.as_str() {
-        "c" => s.open_workspace_picker(tx),
-        "C" => s.open_workspace_prompt(tx),
-        "w" => {
+    match id {
+        "workspace" => s.open_workspace_picker(tx),
+        "new-session-in-directory" => s.open_workspace_prompt(tx),
+        "navigate" => {
             if s.nav.is_some() {
                 s.nav = None;
             } else {
@@ -674,14 +659,14 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
                 tx.focus("sidebar", tx.focus_visible());
             }
         }
-        "n" => {
+        "new-session" => {
             s.new_session(tx);
             s.nav = None;
             tx.focus("prompt", tx.focus_visible());
         }
-        "t" => s.open_tag_picker("", tx),
-        "h" => s.toggle_archived(tx),
-        "H" => match s.tag_target() {
+        "tags" => s.open_tag_picker("", tx),
+        "toggle-archived" => s.toggle_archived(tx),
+        "archive" => match s.tag_target() {
             Some(id) => {
                 let next = s.neighbor(&id);
                 s.toggle_session_archived(&id, tx);
@@ -689,7 +674,7 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
             }
             None => s.status = Some("No session to archive".into()),
         },
-        "x" => match s.tag_target() {
+        "delete" => match s.tag_target() {
             Some(id) if s.confirm_delete.as_deref() == Some(id.as_str()) => {
                 let next = s.neighbor(&id);
                 s.status = None;
@@ -698,31 +683,39 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
             }
             Some(id) => {
                 let title = s.session(&id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
-                s.status = Some(format!("Press C-a x again to delete “{title}” permanently"));
+                s.status = Some(format!("{} to delete “{title}” permanently", delete_hint(s)));
                 s.confirm_delete = Some(id);
             }
             None => s.status = Some("No session to delete".into()),
         },
-        "q" => crate::term::close_current(s, tx),
-        "s" => crate::steps::open_latest(s, tx),
-        "p" => s.open_pair(tx),
-        "o" => s.open_servers(tx),
-        "d" => {
+        "close-tab" => crate::term::close_current(s, tx),
+        "steps" => crate::steps::open_latest(s, tx),
+        "pair" => s.open_pair(tx),
+        "servers" => s.open_servers(tx),
+        "cycle-detail" => {
             use session_view::detail::PRESETS;
             let current = s.detail_preset.unwrap_or_else(|| PRESETS.iter().position(|(id, _, _)| *id == s.cfg.detail).unwrap_or(2));
             let next = (current + 1) % PRESETS.len();
             s.detail_preset = Some(next);
             s.status = Some(format!("Timeline detail: {}", PRESETS[next].0));
         }
-        "b" => s.chord = true,
-        "i" => s.open_connect(None, tx),
-        "r" => s.open_rename(tx),
-        "?" => s.toggle_help(tx),
-        d if d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) => {
-            let n: u8 = d.parse().unwrap_or(1);
-            crate::term::goto_tab(s, if n == 0 { 10 } else { n }, tx);
+        "sidebar" => {
+            s.sidebar_open = !s.sidebar_open;
+            if !s.sidebar_open {
+                s.nav = None;
+                s.filter_ui = None;
+            }
         }
-        _ => {}
+        "tag-filter" => s.toggle_filter(tx),
+        "connect" => s.open_connect(None, tx),
+        "rename-tab" => s.open_rename(crate::keys::Pick::Tab, tx),
+        "rename-workspace" => s.open_rename(crate::keys::Pick::Workspace, tx),
+        "help" => s.toggle_help(tx),
+        tab => {
+            if let Some(n) = tab.strip_prefix("tab-").and_then(|n| n.parse::<u8>().ok()) {
+                crate::term::goto_tab(s, n, tx);
+            }
+        }
     }
 }
 
@@ -745,44 +738,33 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let i = (at as isize + d).clamp(0, items.len() as isize - 1) as usize;
         Some(items[i].clone())
     };
-    let key = match &ev.key {
-        Key::Down => "j".to_owned(),
-        Key::Up => "k".to_owned(),
-        Key::Left => "h".to_owned(),
-        Key::Right => "l".to_owned(),
-        Key::Enter => "\n".to_owned(),
-        Key::Escape => "\x1b".to_owned(),
-        _ => match plain(ev) {
-            Some(t) => t.to_owned(),
-            None => return true,
-        },
-    };
-    if key != "D" {
+    let Some(action) = s.keys.find(Scope::Nav, ev) else { return true };
+    if action != "delete" {
         s.confirm_delete = None;
     }
-    if key != "d" {
+    if action != "remove" {
         s.confirm_remove = None;
     }
-    if key != "D" && key != "d" && key != "y" && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
+    if !matches!(action, "delete" | "remove" | "yank") && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
         s.status = None;
     }
     let next = step(1).filter(|i| *i != cur).or_else(|| step(-1));
     let expandable = |n: &Node| n.kids > 0 || matches!(n.item, Item::Workspace(_));
-    match key.as_str() {
-        "j" => s.nav = step(1),
-        "k" => s.nav = step(-1),
-        "J" => s.move_item(&cur, 1),
-        "K" => s.move_item(&cur, -1),
-        "g" => s.nav = items.first().cloned(),
-        "G" => s.nav = items.last().cloned(),
-        "h" => match node {
+    match action {
+        "down" => s.nav = step(1),
+        "up" => s.nav = step(-1),
+        "move-down" => s.move_item(&cur, 1),
+        "move-up" => s.move_item(&cur, -1),
+        "first" => s.nav = items.first().cloned(),
+        "last" => s.nav = items.last().cloned(),
+        "fold" => match node {
             Some(n) if n.open && expandable(n) => s.set_open(&cur, false),
             Some(n) if n.depth > 0 => {
                 s.nav = nodes[..at].iter().rev().find(|p| p.depth + 1 == n.depth).map(|p| p.item.clone());
             }
             _ => {}
         },
-        "l" => match node {
+        "unfold" => match node {
             Some(n) if !n.open && expandable(n) => s.set_open(&cur, true),
             Some(Node { item: Item::Session(id), .. }) => {
                 let id = id.clone();
@@ -790,7 +772,7 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         },
-        "\n" | "o" => {
+        "open" => {
             match &cur {
                 Item::Workspace(w) => {
                     let w = w.clone();
@@ -803,7 +785,7 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             leave_nav(s, tx);
         }
-        "n" => {
+        "new-session" => {
             match &cur {
                 Item::Workspace(w) => {
                     let w = w.clone();
@@ -816,11 +798,11 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             leave_nav(s, tx);
         }
-        "d" => {
+        "remove" => {
             if let Item::Session(id) = &cur {
                 let id = id.clone();
                 if s.is_archived(&id) && s.cfg.remove == crate::config::Remove::Archive {
-                    s.status = Some("Already archived: u restores it".into());
+                    s.status = Some(format!("Already archived: {} restores it", s.keys.label(Scope::Nav, "restore")));
                 } else if s.confirm_remove.as_deref() == Some(id.as_str()) {
                     s.confirm_remove = None;
                     s.status = None;
@@ -833,7 +815,7 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
             }
         }
-        "u" => {
+        "restore" => {
             if let Item::Session(id) = &cur
                 && s.is_archived(id)
             {
@@ -841,17 +823,17 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.restore_session(&id, tx);
             }
         }
-        "D" => crate::archive::delete_key(s, &cur, next, tx),
-        "y" => {
+        "delete" => crate::archive::delete_key(s, &cur, next, tx),
+        "yank" => {
             if let Item::Session(id) = &cur {
                 let id = id.clone();
                 s.yank(&id);
             }
         }
-        "p" => s.put(&cur),
-        "t" => s.open_tag_picker("", tx),
-        "c" => s.open_workspace_picker(tx),
-        "q" | "\x1b" => leave_nav(s, tx),
+        "put" => s.put(&cur),
+        "tags" => s.open_tag_picker("", tx),
+        "workspace" => s.open_workspace_picker(tx),
+        "leave" => leave_nav(s, tx),
         _ => {}
     }
     tx.instant();

@@ -114,7 +114,8 @@ pub struct App {
     pub tag_picker: Option<crate::tags::Picker>,
     pub filter: Vec<String>,
     pub filter_ui: Option<crate::filter::FilterUi>,
-    pub chord: bool,
+    pub strokes: Vec<KeyEvent>,
+    pub keys: crate::keymap::Keymap,
     pub help: bool,
     pub rename: Option<crate::keys::Rename>,
 }
@@ -122,6 +123,8 @@ pub struct App {
 impl App {
     pub fn init() -> Self {
         let (cfg, err) = config::load();
+        let (keys, key_errors) = crate::keymap::Keymap::new(&cfg.keys);
+        let err = err.or_else(|| (!key_errors.is_empty()).then(|| key_errors.join("; ")));
         let providers = crate::connect::State::new(&cfg.providers);
         let tags = crate::tags::Tags::load();
         let directory = arg("--dir")
@@ -194,7 +197,8 @@ impl App {
             tag_picker: None,
             filter: Vec::new(),
             filter_ui: None,
-            chord: false,
+            strokes: Vec::new(),
+            keys,
             help: false,
             rename: None,
             cfg,

@@ -3,6 +3,7 @@ mod archive;
 mod bridge;
 mod config;
 mod connect;
+mod keymap;
 mod keys;
 mod dock;
 mod events;
@@ -20,7 +21,7 @@ mod ui;
 mod view;
 mod workspace;
 
-use rune::{App as Runtime, AppSpec, Key, KeyEvent, Tx, Waker};
+use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};
 
 use app::App;
 
@@ -69,22 +70,23 @@ fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key == Key::Escape && s.view.diagram.is_open() {
+    let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
+    if close && s.view.diagram.is_open() {
         session_view::diagram::close(s, tx);
         return true;
     }
     if session_view::dock::shown(s).is_some() && session_view::dock::question_key(s, ev, tx) {
         return true;
     }
-    if ev.is_command('r') && ev.mods.shift {
+    if s.keys.hit(keymap::Scope::Global, "review", ev) {
         s.toggle_panel(app::Panel::Review, tx);
         return true;
     }
-    if ev.is_command('n') && !ev.mods.shift {
+    if s.keys.hit(keymap::Scope::Global, "new-session", ev) {
         s.new_session(tx);
         return true;
     }
-    if ev.key == Key::Escape && s.confirm_delete.take().is_some() {
+    if close && s.confirm_delete.take().is_some() {
         tx.instant();
         return true;
     }
@@ -180,6 +182,10 @@ static FONTS: &[&[u8]] = &[
 static ICON_FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/OpenMono-Icons.ttf")];
 
 fn main() {
+    if std::env::args().any(|a| a == "--print-keys") {
+        print!("{}", keymap::defaults_toml());
+        return;
+    }
     let spec = AppSpec {
         scenes: SCENES,
         fonts: FONTS,
