@@ -178,7 +178,13 @@ pub fn send_leader(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    shown(s).is_some() && ts::key_terminal(s, ev, tx)
+    if shown(s).is_none() || !ts::key_terminal(s, ev, tx) {
+        return false;
+    }
+    if ev.key == rune::Key::Enter {
+        s.terms.pane.clear_held_keys();
+    }
+    true
 }
 
 pub fn ime(s: &mut App, ime: &Ime) -> bool {
@@ -311,7 +317,7 @@ impl TerminalSurfaceHost for App {
         f(self);
     }
     fn is_side_focused(&self) -> bool {
-        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.ws_prompt.is_none()
+        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.ws_prompt.is_none() && self.rename.is_none() && !self.help && self.finder.is_none()
     }
     fn focused_pane_shown_tab(&self) -> Option<String> {
         shown(self).map(|(_, id)| ts::panel_key(id))

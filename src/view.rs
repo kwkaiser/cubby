@@ -59,6 +59,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(workspace_prompt(s, p));
     layers.extend(crate::remote::overlays(s, p));
     layers.extend(crate::connect::overlays(s, p, cx));
+    layers.extend(crate::finder::overlays(s, p, cx));
+    layers.extend(crate::keys::overlays(s, p));
     el().key("root").w_full().h_full().children(layers)
 }
 
@@ -139,14 +141,6 @@ fn picker_layer(s: &App, p: &Pal) -> Vec<El> {
 }
 
 fn header(s: &App, p: &Pal) -> El {
-    let title = match &s.active {
-        Some(id) => s.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "New session".into()),
-        None => "New session".into(),
-    };
-    let dir = match &s.active {
-        Some(id) => s.session(id).map(|i| short_dir(i.directory.as_str())).unwrap_or_default(),
-        None => short_dir(&s.directory),
-    };
     let status: Option<El> = match &s.conn {
         Conn::Connecting(_) => Some(text("Connecting to opencode…").font(LABEL).color(p.muted)),
         Conn::Failed(e) => Some(text(e.clone()).font(LABEL).color(p.danger).max_lines(1)),
@@ -165,7 +159,7 @@ fn header(s: &App, p: &Pal) -> El {
     });
     let nav = s.nav.is_some().then(|| {
         row().key("nav-mode").px(8.0).h(22.0).center_y().radius(5.0).fill(p.row_active)
-            .child(text(crate::archive::nav_hint(s)).font(LABEL).color(p.text).max_lines(1))
+            .child(text(if s.archive.shown { "ARCHIVED" } else { "NAV" }).font(LABEL).color(p.text).max_lines(1))
     });
     row()
         .key("header")
@@ -174,9 +168,7 @@ fn header(s: &App, p: &Pal) -> El {
         .px(16.0)
         .gap(10.0)
         .center_y()
-        .child(text(title).font(BODY_MED).color(p.text).max_lines(1).shrink())
-        .child(text(dir).font(LABEL).color(p.faint).max_lines(1).shrink())
-        .children(tab_strip(s, p))
+        .child(tab_strip(s, p))
         .child(el().grow(1.0))
         .children(nav)
         .children(remote)
@@ -185,12 +177,8 @@ fn header(s: &App, p: &Pal) -> El {
         .child(panel_toggle(s, p, Panel::Review, "Review"))
 }
 
-fn tab_strip(s: &App, p: &Pal) -> Option<El> {
-    let sid = s.active.as_deref()?;
-    let tabs = crate::term::tabs(s, sid);
-    if tabs.is_empty() {
-        return None;
-    }
+fn tab_strip(s: &App, p: &Pal) -> El {
+    let tabs = s.active.as_deref().map(|sid| crate::term::tabs(s, sid)).unwrap_or_default();
     let current = crate::term::active_number(s);
     let chip = |n: u8, label: String, glyph: &'static rune::Icon| {
         let on = n == current;
@@ -213,7 +201,7 @@ fn tab_strip(s: &App, p: &Pal) -> Option<El> {
     };
     let mut chips = vec![chip(1, "1 chat".into(), &SPEECH_BUBBLE)];
     chips.extend(tabs.iter().map(|t| chip(t.number, crate::term::label(t), &TERMINAL)));
-    Some(row().key("tab-strip").gap(2.0).center_y().shrink().min_w(0.0).clip_x().children(chips))
+    row().key("tab-strip").gap(2.0).center_y().shrink().min_w(0.0).clip_x().children(chips)
 }
 
 fn workspace_prompt(s: &App, p: &Pal) -> Vec<El> {
@@ -262,8 +250,7 @@ fn workspace_prompt(s: &App, p: &Pal) -> Vec<El> {
         .gap(6.0)
         .child(text("New workspace").font(BODY_MED).color(p.text).px(6.0).pt(4.0))
         .child(row().key("workspace-field").w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(field))
-        .child(col().key("workspace-matches").w_full().gap(1.0).children(rows))
-        .child(text("tab completes · ⏎ creates · esc cancels").font(LABEL).color(p.faint).px(6.0).pb(2.0));
+        .child(col().key("workspace-matches").w_full().gap(1.0).children(rows));
     ui::dialog("workspace", p, card, Some(120.0), App::close_workspace_prompt)
 }
 
@@ -393,9 +380,7 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut App, tx: &mut Tx| s.open_workspace_prompt(tx))
         .child(icon(&PLUS, 16.0).color(p.icon))
-        .child(text("New workspace").font(LABEL).color(p.text))
-        .child(el().grow(1.0))
-        .child(text("C-a c").font(LABEL).color(p.faint));
+        .child(text("New workspace").font(LABEL).color(p.text));
     let mut rows: Vec<El> = Vec::new();
     for w in s.workspaces.iter().filter(|_| !s.archive.shown) {
         rows.push(workspace_row(s, p, w, rm));
@@ -468,7 +453,7 @@ fn nav_ring(s: &App, p: &Pal, item: &Item, r: El) -> El {
 fn workspace_row(s: &App, p: &Pal, w: &crate::workspace::Workspace, rm: bool) -> El {
     let dir = w.dir.clone();
     let current = s.directory == w.dir;
-    let name = std::path::Path::new(&w.dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| w.dir.clone());
+    let name = s.workspace_name(&w.dir);
     let count = s.workspace_sessions(&w.dir).count();
     let (toggle_dir, new_dir, open) = (dir.clone(), dir.clone(), w.open);
     let r = row()

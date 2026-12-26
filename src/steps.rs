@@ -331,7 +331,7 @@ pub fn open_latest(s: &mut App, tx: &mut Tx) {
 pub fn panel(s: &App, p: &Pal) -> El {
     let body = col().key("steps-body").w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0);
     let Some((sid, mid)) = s.steps.clone() else {
-        return body.child(text("Pick a run's summary line, or press C-a s for the latest.").font(BODY).color(p.muted));
+        return body.child(text("Pick a run's summary line to see its steps.").font(BODY).color(p.muted));
     };
     let Some(t) = s.transcript(&sid) else {
         return body.child(text("Loading…").font(BODY).color(p.muted));
@@ -426,18 +426,23 @@ fn step_row(s: &App, p: &Pal, st: &Step, last: bool) -> El {
     }
     let mut content = col().key(format!("step-{}", st.key)).grow(1.0).min_w(0.0).pb(6.0).child(head);
     if has_more {
+        let width = (s.cfg.panel_width - 64.0).max(160.0);
         let mut more = col().w_full().gap(6.0);
         if let Some(d) = &st.detail {
-            let style = if matches!(st.kind, Kind::Command | Kind::Tool | Kind::Agent) { CODE } else { opencode_ui::widgets::BODY };
-            more = more.child(block(p, d, style, 24));
+            more = more.child(match st.kind {
+                Kind::Command => block(p, &fenced(d, "bash", usize::MAX), width),
+                Kind::Tool | Kind::Agent => block(p, &fenced(d, "json", 40), width),
+                _ => col().w_full().min_w(0.0).child(session_view::style::markdown_tinted::<App>(p, d, 1.0, false, p.muted, width)),
+            });
         }
         if let Some(o) = &st.output {
-            more = more.child(block(p, o, CODE, 30));
+            more = more.child(block(p, &fenced(o, output_lang(st), 60), width));
         }
         content = content.child(
             col()
                 .key(format!("step-more-{}", st.key))
                 .w_full()
+                .min_w(0.0)
                 .animated_height_auto(open, rune::Spring::new(0.25, 0.0))
                 .child(more),
         );
@@ -445,7 +450,32 @@ fn step_row(s: &App, p: &Pal, st: &Step, last: bool) -> El {
     row().key(format!("step-row-{}", st.key)).w_full().gap(10.0).child(rail).child(content)
 }
 
-fn block(p: &Pal, body: &str, style: rune::TextStyle, max: usize) -> El {
+fn output_lang(st: &Step) -> &'static str {
+    let ext = st.object.as_deref().and_then(|o| o.rsplit_once('.')).map(|(_, e)| e);
+    match (st.kind, ext) {
+        (Kind::Read | Kind::Edit, Some(e)) => match e {
+            "rs" => "rust",
+            "ts" | "tsx" => "typescript",
+            "js" | "jsx" | "mjs" => "javascript",
+            "py" => "python",
+            "nix" => "nix",
+            "go" => "go",
+            "md" => "markdown",
+            "toml" => "toml",
+            "json" => "json",
+            "yaml" | "yml" => "yaml",
+            "sh" | "bash" | "zsh" => "bash",
+            "lua" => "lua",
+            "css" => "css",
+            "html" => "html",
+            _ => "",
+        },
+        (Kind::Agent, _) => "markdown",
+        _ => "",
+    }
+}
+
+fn fenced(body: &str, lang: &str, max: usize) -> String {
     let mut lines: Vec<&str> = body.lines().collect();
     let cut = lines.len() > max;
     lines.truncate(max);
@@ -453,11 +483,13 @@ fn block(p: &Pal, body: &str, style: rune::TextStyle, max: usize) -> El {
     if cut {
         shown.push_str("\n…");
     }
-    col()
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(p.code_bg)
-        .child(text(shown).font(style).color(p.muted).selectable(true))
+    let mut fence = "```".to_owned();
+    while shown.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}{lang}\n{shown}\n{fence}")
+}
+
+fn block(p: &Pal, md: &str, width: f32) -> El {
+    col().w_full().min_w(0.0).child(session_view::style::markdown_tinted::<App>(p, md, 1.0, false, p.muted, width))
 }

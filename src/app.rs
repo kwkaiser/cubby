@@ -108,6 +108,9 @@ pub struct App {
     pub providers: crate::connect::State,
     pub ws_prompt: Option<crate::workspace::Prompt>,
     pub terms: crate::term::Terminals,
+    pub finder: Option<crate::finder::Finder>,
+    pub help: bool,
+    pub rename: Option<crate::keys::Rename>,
 }
 
 impl App {
@@ -179,6 +182,9 @@ impl App {
             providers,
             ws_prompt: None,
             terms: Default::default(),
+            finder: None,
+            help: false,
+            rename: None,
             cfg,
         }
     }
@@ -609,7 +615,7 @@ impl ComposerHost for App {
         session_view::dock::bare(self)
     }
     fn composer_toolbar_items(&self, p: &Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
-        opencode_pickers::view::triggers(self, p)
+        vec![rune::row().key("toolbar-items").grow(1.0).shrink().min_w(0.0).h(28.0).gap(2.0).center_y().children(opencode_pickers::view::triggers(self, p))]
     }
     fn composer_toolbar_trailing(&self, p: &Pal, _scope: &str) -> Vec<rune::El> {
         crate::bridge::mode_badge(self, p).into_iter().collect()

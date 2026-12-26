@@ -274,6 +274,9 @@ impl SlashHost for App {
             cmd("wyrda.archive", "archive", "Archive session", "Archive this session; restore it from the archived list"),
             cmd("wyrda.archived", "archived", "Show archived", "Toggle the archived sessions and workspaces list"),
             cmd("wyrda.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),
+            cmd("wyrda.tasks", "tasks", "Find task", "Search tmt tasks and their repos, with a preview"),
+            cmd("wyrda.task-new", "task-new", "New task", "Create a tmt task: pick a base, a topic and repos"),
+            cmd("wyrda.task-done", "task-done", "Close task", "Run tmt done on the task this workspace is in"),
         ];
         for id in &self.providers.shortcuts {
             let provider = id.trim_start_matches(crate::connect::PREFIX);
@@ -300,6 +303,9 @@ impl SlashHost for App {
             },
             "wyrda.archived" => self.toggle_archived(tx),
             "wyrda.connect" => self.open_connect(None, tx),
+            "wyrda.tasks" => self.open_tasks(tx),
+            "wyrda.task-new" => self.open_task_create(tx),
+            "wyrda.task-done" => self.open_task_close(tx),
             other if self.run_connect_command(other, tx) => {}
             _ => {}
         }

@@ -3222,6 +3222,7 @@ dependencies = [
  "opencode-pickers",
  "opencode-plugin-runtime",
  "opencode-plugin-spec",
+ "opencode-search",
  "opencode-ui",
  "rune",
  "rune-kit-core",

@@ -68,7 +68,7 @@ impl App {
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        self.status = Some(format!("Archived “{title}” · C-a a shows archived"));
+        self.status = Some(format!("Archived “{title}”"));
         tx.animated();
     }
 
@@ -91,7 +91,7 @@ impl App {
     pub fn restore_workspace(&mut self, dir: &str, tx: &mut Tx) {
         self.archived_workspaces.retain(|d| d != dir);
         if !self.workspaces.iter().any(|w| w.dir == dir) {
-            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true });
+            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true, name: None });
         }
         self.save_workspaces();
         tx.animated();
@@ -282,14 +282,6 @@ pub fn rows(s: &App, p: &Pal) -> Vec<El> {
         out.push(text(msg).key("archive-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
     }
     out
-}
-
-pub fn nav_hint(s: &App) -> &'static str {
-    match (s.archive.shown, s.cfg.remove) {
-        (true, _) => "ARCHIVED  j/k move · u restore · ⏎ open · DD delete · a back · esc",
-        (false, Remove::Archive) => "NAV  j/k move · h/l fold · ⏎ open · n new · dd archive · DD delete · x archive workspace · a archived · esc",
-        (false, Remove::Delete) => "NAV  j/k move · h/l fold · ⏎ open · n new · dd delete · x archive workspace · a archived · esc",
-    }
 }
 
 pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {

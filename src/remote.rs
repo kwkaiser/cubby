@@ -122,7 +122,7 @@ fn redeem(link: String, waker: Option<rune::Waker>) -> Receiver<Result<Paired, S
     ui::background("wyrda-redeem", waker, async move {
             let parsed = opencode_kit::pairing::parse(&link).ok_or("That isn't a pairing link. It looks like https://host/auth/connect/<code>.")?;
             let token = opencode_kit::pairing::redeem(&parsed).await.map_err(|e| {
-                if e.contains("expired") { "That link has expired or was already used. Make a new one with C-a p (or `opencode pair`) on the other machine.".to_owned() } else { e }
+                if e.contains("expired") { "That link has expired or was already used. Make a new pairing link on the other machine.".to_owned() } else { e }
             })?;
             let server = Server::new(&parsed.server).with_password(&token);
             let info = server.get("/api/info").await.unwrap_or(Value::Null);
@@ -533,5 +533,5 @@ fn servers_card(s: &App, p: &Pal, d: &ServersDialog) -> El {
     if let Some(e) = &d.error {
         c = c.child(text(e.clone()).font(LABEL).color(p.danger).wrap());
     }
-    c.child(text("⏎ connects or redeems · ctrl-d forgets · switching restarts wyrda · C-a p pairs this server").font(LABEL).color(p.faint).wrap())
+    c.child(text("Switching servers restarts wyrda.").font(LABEL).color(p.faint).wrap())
 }

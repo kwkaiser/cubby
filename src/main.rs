@@ -3,6 +3,8 @@ mod archive;
 mod bridge;
 mod config;
 mod connect;
+mod finder;
+mod keys;
 mod dock;
 mod events;
 mod remote;
@@ -50,6 +52,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
     changed |= connect::poll(s, tx);
+    changed |= finder::poll(s, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= session_view::poll(s, now, tx);
@@ -100,6 +103,27 @@ fn fixture(s: &mut App) {
     s.active = Some(FIXTURE.into());
 }
 
+fn steps_scene(s: &mut App) {
+    let now = s.now_ms();
+    let thought = "**Planning the rebuild**\n\nThe user wants the build artifacts gone and a fresh build. Before deleting anything I should check what lives under `target/` and whether any of it is checked in, because a stray `rm -rf` on a tracked directory would be destructive and hard to undo. ".repeat(4)
+        + "\n\n- list `target/`\n- run `cargo clean -p wyrda`\n- rebuild with `cargo build`\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```";
+    let page = serde_json::json!({"data": [
+        {"id": "msg_u1", "type": "user", "time": {"created": now - 60_000}, "text": "Delete the build artifacts and rebuild."},
+        {"id": "msg_a1", "type": "assistant", "time": {"created": now - 58_000, "completed": now - 20_000}, "content": [
+            {"type": "reasoning", "text": thought, "time": {"created": now - 58_000, "completed": now - 50_000}},
+            {"type": "tool", "id": "t1", "name": "bash", "time": {"ran": now - 49_000}, "state": {"status": "completed", "input": {"command": "ls target && cargo clean -p wyrda --release 2>&1 | tail -n 5", "description": "Clean"}, "content": [{"type": "text", "text": "debug\nrelease\n     Removed 1204 files, 2.1GiB total"}]}},
+            {"type": "tool", "id": "t2", "name": "read", "time": {"ran": now - 40_000}, "state": {"status": "completed", "input": {"filePath": format!("{}/src/main.rs", s.directory)}, "content": [{"type": "text", "text": "use rune::Runtime;\n\nfn main() {\n    let spec = 42;\n}"}]}},
+            {"type": "text", "text": "Cleaned and rebuilt."},
+        ]},
+    ]});
+    let messages = opencode_kit::model::parse_messages(&page);
+    s.transcripts.insert(FIXTURE.into(), opencode_kit::model::Transcript::new(FIXTURE.into(), messages));
+    s.active = Some(FIXTURE.into());
+    s.steps = Some((FIXTURE.into(), None));
+    s.panel = Some(app::Panel::Steps);
+    s.steps_open.extend(["msg_a1:0".to_owned(), "msg_a1:1".to_owned(), "msg_a1:2".to_owned()]);
+}
+
 fn permission(s: &mut App) {
     fixture(s);
     let p = opencode_kit::model::parse_permission(&serde_json::json!({
@@ -129,15 +153,26 @@ fn status(s: &mut App) {
 
 type Scene = (&'static str, fn(&mut App));
 
-const SCENES: &[Scene] = &[("status", status), ("empty", |_| {}), ("fixture", fixture), ("permission", permission), ("permission-menu", |s| {
+const SCENES: &[Scene] = &[("status", status), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("permission", permission), ("permission-menu", |s| {
     permission(s);
     s.perm_menu = Some("per_1".into());
 })];
 
+static FONTS: &[&[u8]] = &[
+    rune_theme_opencode::FONTS[0],
+    rune_theme_opencode::FONTS[1],
+    rune_theme_opencode::FONTS[2],
+    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Italic.ttf"),
+];
+
+static ICON_FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/OpenMono-Icons.ttf")];
+
 fn main() {
     let spec = AppSpec {
         scenes: SCENES,
-        fonts: rune_theme_opencode::FONTS,
+        fonts: FONTS,
         families: ("Inter", "OpenMono"),
         setup: Some(setup),
         poll: Some(poll),
@@ -146,6 +181,7 @@ fn main() {
         ..AppSpec::new("wyrda", (1280.0, 820.0), App::init, view::view)
     };
     Runtime::new(spec)
+        .lazy_pua_fonts(ICON_FONTS)
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)
         .settle_ready(std::time::Duration::from_secs(30), App::settled)

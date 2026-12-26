@@ -11,6 +11,7 @@ pub struct Workspace {
     pub dir: String,
     pub open: bool,
     pub pinned: bool,
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +42,8 @@ struct StoredWorkspace {
     dir: String,
     #[serde(default)]
     open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 fn state_path() -> Option<PathBuf> {
@@ -55,11 +58,19 @@ pub fn load() -> (Vec<Workspace>, Option<String>, Vec<String>) {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| toml::from_str(&s).ok())
         .unwrap_or_default();
-    let list = stored.workspace.into_iter().map(|w| Workspace { dir: w.dir, open: w.open, pinned: true }).collect();
+    let list = stored.workspace.into_iter().map(|w| Workspace { dir: w.dir, open: w.open, pinned: true, name: w.name }).collect();
     (list, stored.current, stored.archived)
 }
 
+pub fn base_name(dir: &str) -> String {
+    Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_owned())
+}
+
 impl App {
+    pub fn workspace_name(&self, dir: &str) -> String {
+        self.workspaces.iter().find(|w| w.dir == dir).and_then(|w| w.name.clone()).unwrap_or_else(|| base_name(dir))
+    }
+
     pub fn save_workspaces(&self) {
         if self.headless {
             return;
@@ -71,7 +82,7 @@ impl App {
                 .workspaces
                 .iter()
                 .filter(|w| w.pinned)
-                .map(|w| StoredWorkspace { dir: w.dir.clone(), open: w.open })
+                .map(|w| StoredWorkspace { dir: w.dir.clone(), open: w.open, name: w.name.clone() })
                 .collect(),
             archived: self.archived_workspaces.clone(),
         };
@@ -85,7 +96,7 @@ impl App {
 
     pub fn sync_workspaces(&mut self) {
         if !self.workspaces.iter().any(|w| w.dir == self.directory) {
-            self.workspaces.insert(0, Workspace { dir: self.directory.clone(), open: true, pinned: true });
+            self.workspaces.insert(0, Workspace { dir: self.directory.clone(), open: true, pinned: true, name: None });
         }
         let mut seen: Vec<String> = Vec::new();
         for s in &self.sessions {
@@ -99,7 +110,7 @@ impl App {
             }
             seen.push(dir.to_owned());
         }
-        self.workspaces.extend(seen.into_iter().map(|dir| Workspace { dir, open: false, pinned: false }));
+        self.workspaces.extend(seen.into_iter().map(|dir| Workspace { dir, open: false, pinned: false, name: None }));
     }
 
     pub fn workspace_sessions<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = &'a opencode_kit::model::SessionInfo> + 'a {
@@ -151,7 +162,7 @@ impl App {
             let next = self.workspaces.get(at.min(self.workspaces.len().saturating_sub(1)));
             self.nav = next.map(|w| Item::Workspace(w.dir.clone()));
         }
-        self.status = Some(format!("Archived {}; its sessions are kept · C-a a shows archived", crate::app::short_dir(dir)));
+        self.status = Some(format!("Archived {}; its sessions are kept", crate::app::short_dir(dir)));
         if self.directory == dir {
             match self.workspaces.get(at.min(self.workspaces.len().saturating_sub(1))).map(|w| w.dir.clone()) {
                 Some(next) => self.enter_workspace(&next, tx),
@@ -170,7 +181,7 @@ impl App {
         self.archived_workspaces.retain(|d| d != dir);
         self.directory = dir.to_owned();
         if !self.workspaces.iter().any(|w| w.dir == dir) {
-            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true });
+            self.workspaces.push(Workspace { dir: dir.to_owned(), open: true, pinned: true, name: None });
         }
         self.set_workspace_open(dir, true);
         self.new_session(tx);
@@ -318,6 +329,9 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. }) {
         return false;
     }
+    if s.rename_choose(ev, tx) {
+        return true;
+    }
     if s.leader.is_some() {
         s.leader = None;
         if leader_pressed(ev) {
@@ -332,6 +346,10 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leader = Some(f64::NAN);
         tx.wake_after(std::time::Duration::from_secs_f64(s.cfg.leader_timeout.max(0.05)));
         tx.instant();
+        return true;
+    }
+    if s.help && ev.key == Key::Escape {
+        s.close_help(tx);
         return true;
     }
     if s.pair.is_some() && ev.key == Key::Escape {
@@ -386,11 +404,16 @@ fn leader_command(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
             }
         }
         "i" => s.open_connect(None, tx),
+        "g" => s.open_tasks(tx),
+        "G" => s.open_task_create(tx),
+        "X" => s.open_task_close(tx),
         "x" => {
             let dir = s.directory.clone();
             s.archive_workspace(&dir, tx);
         }
         "a" => s.toggle_archived(tx),
+        "r" => s.open_rename(tx),
+        "?" => s.toggle_help(tx),
         d if d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) => {
             let n: u8 = d.parse().unwrap_or(1);
             crate::term::goto_tab(s, if n == 0 { 10 } else { n }, tx);
