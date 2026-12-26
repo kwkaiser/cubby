@@ -413,6 +413,10 @@ impl App {
             p.marked.retain(|t| *t != tag);
             p.inherited.retain(|t| *t != tag);
             self.tags.undefine(&tag);
+            if self.filter.contains(&tag) {
+                self.filter.retain(|t| *t != tag);
+                self.want_children();
+            }
             self.save_tags();
             self.status = Some(format!("Deleted {} {shown}", kind.noun()));
             let target = self.tag_picker.as_ref().and_then(|p| p.target.clone());

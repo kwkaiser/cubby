@@ -670,6 +670,9 @@ impl PickerHost for App {
     fn pickers_mut(&mut self) -> &mut Pickers {
         &mut self.pickers
     }
+    fn picker_agent_enabled(&self) -> bool {
+        false
+    }
     fn picker_scope(&self) -> String {
         self.active.clone().unwrap_or_else(|| DRAFT.to_owned())
     }

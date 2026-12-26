@@ -610,6 +610,11 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_help(tx);
         return true;
     }
+    if s.plugin_dialog.is_some() && ev.key == Key::Escape {
+        s.dismiss_plugin_dialog(tx);
+        tx.animated();
+        return true;
+    }
     if s.pair.is_some() && ev.key == Key::Escape {
         s.close_remote(tx);
         return true;
