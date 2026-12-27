@@ -82,7 +82,7 @@ rustPlatform.buildRustPackage {
 
   env.GHOSTTY_VT_LIB = "${libghostty-vt.dev}/lib/libghostty-vt.a";
 
-  postUnpack = ''
+  prePatch = ''
     ln -s ${opencodeSrc}/packages/desktop/{apps,plugins} "$(dirname "$cargoDepsCopy")/"
 
     if ! grep -qF 'GHOSTTY_COMMIT: &str = "${ghostty.rev}"' "$cargoDepsCopy"/terminal-*/build_support.rs; then
