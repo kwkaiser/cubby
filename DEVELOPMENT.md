@@ -131,7 +131,8 @@ sidebar = "e"
 down = ["j", "down", "ctrl+n"]
 ```
 
-The flake exports a Home Manager module (`homeModules.default`) that writes this file:
+The flake exports a Home Manager module (`homeModules.default`) that installs wyrda and writes this
+file. Only `enable` is required; `package = null` skips the install and just writes configuration:
 
 ```nix
 programs.wyrda = {
@@ -143,6 +144,12 @@ programs.wyrda = {
 ```
 
 ## Build and test
+
+`nix build` produces the packaged release binary (`nix/wyrda.nix`). When bumping the pinned opencode
+or Rune revision, update the matching `outputHashes` there, and point the `ghostty` flake input at the
+`GHOSTTY_COMMIT` in opencode's `terminal` crate; the build fails if they disagree.
+
+For development:
 
 ```sh
 direnv allow      # or: nix develop
