@@ -1,35 +1,37 @@
 {
-  description = "wyrda dev shell";
+  description = "wyrda, a desktop client for opencode";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    ghostty = {
+      url = "github:ghostty-org/ghostty/83fb95624b0439ee660c2679b43b38c8b63769cd";
+      flake = false;
+    };
+  };
 
   outputs =
-    { self, nixpkgs, ... }:
+    { self, nixpkgs, ghostty, ... }:
     let
       lib = nixpkgs.lib;
-      eachSystem = lib.genAttrs lib.systems.flakeExposed;
+      eachSystem = lib.genAttrs [
+        "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
       pkgsFor = system: nixpkgs.legacyPackages.${system};
     in
     {
+      packages = eachSystem (system: {
+        wyrda = (pkgsFor system).callPackage ./nix/wyrda.nix { inherit ghostty; };
+        default = self.packages.${system}.wyrda;
+      });
+
       devShells = eachSystem (
         system:
         let
           pkgs = pkgsFor system;
-          runtimeLibs = with pkgs; [
-            wayland
-            libxkbcommon
-            vulkan-loader
-            libGL
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            libxcb
-            fontconfig
-            freetype
-            dbus
-            udev
-          ];
+          inherit (self.packages.${system}.wyrda) runtimeLibs;
         in
         {
           default = pkgs.mkShell {
@@ -53,7 +55,7 @@
         }
       );
 
-      homeModules.default = import ./nix/hm-module.nix;
+      homeModules.default = import ./nix/hm-module.nix self;
       homeManagerModules.default = self.homeModules.default;
     };
 }

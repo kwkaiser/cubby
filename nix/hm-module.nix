@@ -1,3 +1,4 @@
+self:
 { config, lib, pkgs, ... }:
 
 let
@@ -32,7 +33,8 @@ in
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = null;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.wyrda;
+      defaultText = lib.literalExpression "wyrda.packages.\${pkgs.stdenv.hostPlatform.system}.wyrda";
       description = "The wyrda package to install; null only writes configuration.";
     };
 
