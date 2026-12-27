@@ -1,32 +1,56 @@
-const plugin = require("@opencode/plugin");
-const m = require("./motions");
+import plugin from "@opencode/plugin";
+import * as m from "./motions";
 
-module.exports = plugin.defineWindow((ctx) => {
+type Mode = "insert" | "normal" | "visual" | "vline";
+type Operator = "d" | "c" | "y";
+type Pending = "f" | "F" | "t" | "T" | "r";
+type Motion = { to: number; kind: "excl" | "incl" | "line" };
+type Edit = { text: string; cursor: number };
+type Options = { showInsert?: boolean; startInNormal?: boolean };
+type State = {
+    mode: Mode;
+    cursor: number;
+    vstart: number;
+    count: string;
+    op: Operator | null;
+    pending: Pending | null;
+    gPrefix: boolean;
+    reg: { text: string; linewise: boolean };
+    undo: Edit[];
+    redo: Edit[];
+};
+
+export default plugin.defineWindow<Options>((ctx) => {
     const Composer = ctx.GetService("Composer");
     const options = ctx.options || {};
 
-    const st = {
+    const st: State = {
         mode: "insert",
         cursor: 0,
         vstart: 0,
         count: "",
         op: null,
         pending: null,
+        gPrefix: false,
         reg: { text: "", linewise: false },
         undo: [],
         redo: [],
     };
 
-    function label(mode) {
+    function label(mode: Mode): string | null {
         if (mode === "normal") return "NORMAL";
         if (mode === "visual") return "VISUAL";
         if (mode === "vline") return "V-LINE";
         return options.showInsert ? "INSERT" : null;
     }
 
-    function setMode(mode) {
+    function setMode(mode: Mode) {
         st.mode = mode;
         Composer.SetMode(label(mode));
+    }
+
+    function inserting(): boolean {
+        return st.mode === "insert";
     }
 
     function text() {
@@ -66,13 +90,13 @@ module.exports = plugin.defineWindow((ctx) => {
         st.redo = [];
     }
 
-    function write(next, cursor) {
+    function write(next: string, cursor: number) {
         snapshot();
         Composer.SetText(next);
         st.cursor = cursor;
     }
 
-    function visualRange(t) {
+    function visualRange(t: string): [number, number] {
         let a = Math.min(st.vstart, st.cursor);
         let b = Math.max(st.vstart, st.cursor) + 1;
         if (st.mode === "vline") {
@@ -88,14 +112,14 @@ module.exports = plugin.defineWindow((ctx) => {
         return Number.isFinite(n) && n > 0 ? n : 1;
     }
 
-    function enterInsert(at) {
+    function enterInsert(at: number) {
         snapshot();
         st.cursor = at;
         setMode("insert");
         show();
     }
 
-    function motion(t, c, key, n) {
+    function motion(t: string, c: number, key: string, n: number): Motion | null {
         let i = c;
         switch (key) {
             case "h":
@@ -137,7 +161,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function applyOperator(op, t, c, mv) {
+    function applyOperator(op: Operator, t: string, c: number, mv: Motion) {
         let a = Math.min(c, mv.to);
         let b = Math.max(c, mv.to);
         let linewise = mv.kind === "line";
@@ -150,7 +174,7 @@ module.exports = plugin.defineWindow((ctx) => {
         operate(op, t, a, b, linewise);
     }
 
-    function operate(op, t, a, b, linewise) {
+    function operate(op: Operator, t: string, a: number, b: number, linewise: boolean) {
         st.reg = { text: t.slice(a, b), linewise };
         if (op === "y") {
             st.cursor = m.clampNormal(t, a);
@@ -172,7 +196,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function put(before) {
+    function put(before: boolean) {
         const t = text();
         const r = st.reg;
         if (!r.text) return;
@@ -194,7 +218,7 @@ module.exports = plugin.defineWindow((ctx) => {
         write(next, at + r.text.length - 1);
     }
 
-    function normal(ev) {
+    function normal(ev: ComposerKeyEvent): boolean {
         const t = text();
         const key = ev.key;
         if (ev.ctrl && key === "r") {
@@ -234,11 +258,9 @@ module.exports = plugin.defineWindow((ctx) => {
             return true;
         }
         if (key === "g") {
-            if (st.pending === "g") return true;
-            st.pending = null;
             st.gPrefix = !st.gPrefix;
             if (!st.gPrefix) {
-                const mv = { to: 0, kind: "line" };
+                const mv: Motion = { to: 0, kind: "line" };
                 if (st.op) {
                     const op = st.op;
                     st.op = null;
@@ -374,7 +396,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function visual(ev) {
+    function visual(ev: ComposerKeyEvent): boolean {
         const t = text();
         const key = ev.key;
         if (ev.meta || ev.ctrl) return false;
@@ -422,7 +444,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         sync();
         const handled = st.mode === "normal" ? normal(ev) : visual(ev);
-        if (st.mode !== "insert" || handled) show();
+        if (!inserting() || handled) show();
         return handled;
     });
 

@@ -10,8 +10,8 @@ use rune_psychoscript::bridge::{DirectArgs, HostCtx, Val};
 use rune_psychoscript::{Data, JsResult, Script, ScriptOptions, Sources};
 use serde_json::{Value, json};
 
-const HOST_JS: &str = include_str!("host.js");
-const HOST_FILE: &str = "__wyrda_host.js";
+const HOST_JS: &str = include_str!("host.ts");
+const HOST_FILE: &str = "__wyrda_host.ts";
 
 const CONTEXT: &[(&str, &str)] = &[
     ("analyze.js", include_str!("../../plugins/context/analyze.js")),
@@ -27,11 +27,11 @@ const CONTEXT: &[(&str, &str)] = &[
     ("tab_charts.js", include_str!("../../plugins/context/tab_charts.js")),
     ("tab_ledger.js", include_str!("../../plugins/context/tab_ledger.js")),
     ("tab_shared.js", include_str!("../../plugins/context/tab_shared.js")),
-    ("tool_defs.js", include_str!("../../plugins/context/tool_defs.js")),
+    ("tool_defs.ts", include_str!("../../plugins/context/tool_defs.ts")),
 ];
 const VIM: &[(&str, &str)] = &[
-    ("init.js", include_str!("../../plugins/vim/init.js")),
-    ("motions.js", include_str!("../../plugins/vim/motions.js")),
+    ("init.ts", include_str!("../../plugins/vim/init.ts")),
+    ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
 ];
 
 const CONTEXT_CATALOG: &str = include_str!("../../plugins/context/locales/en.json");
@@ -322,7 +322,7 @@ impl Plugins {
         }
         if !off("vim") {
             let sources = VIM.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
-            self.list.push(load("vim".into(), None, sources, "init.js".into(), json!({}), self.shared.clone()));
+            self.list.push(load("vim".into(), None, sources, "init.ts".into(), json!({}), self.shared.clone()));
         }
         if let Some(root) = user_dir()
             && let Ok(read) = std::fs::read_dir(&root)

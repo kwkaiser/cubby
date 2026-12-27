@@ -45,6 +45,7 @@
                 clang
                 nasm
                 zig
+                typescript
               ]
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ darwin.cctools ]
               ++ lib.optionals stdenv.hostPlatform.isLinux (runtimeLibs ++ [ mold openssl ]);

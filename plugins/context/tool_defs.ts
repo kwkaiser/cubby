@@ -1,22 +1,38 @@
-const ui = require("@opencode/ui");
-const views = require("./raw_modal_views");
+import ui from "@opencode/ui";
+import * as views from "./raw_modal_views";
+
+type Schema = Record<string, any>;
+type ToolDef = {
+    name: string;
+    description?: unknown;
+    inputSchema?: Schema;
+    input_schema?: Schema;
+    parameters?: Schema;
+    outputSchema?: Schema;
+    output_schema?: Schema;
+};
+type Tab = "description" | "input" | "output";
+type PartState = { status: string; text?: string; toolDefs?: ToolDef[] | null };
+type RawModal = { toolDefSel?: number; toolDefTab?: Tab };
+type Env = { state: { rawModal: unknown } };
+type Shared = { bump(env: Env): void };
 
 const HEADER_RE = /^=== (.+?)(?: \(~\d+ tok\))? ===$/;
 
-function asDefs(value) {
+function asDefs(value: unknown): ToolDef[] {
     const list = Array.isArray(value) ? value : [value];
     return list.filter((t) => t && typeof t === "object" && typeof t.name === "string");
 }
 
-function parse(text) {
+export function parse(text: unknown): ToolDef[] | null {
     const raw = String(text || "").trim();
     if (!raw) return null;
     try {
         const defs = asDefs(JSON.parse(raw));
         if (defs.length > 0) return defs;
     } catch (_e) {}
-    const out = [];
-    let cur = null;
+    const out: { name: string; body: string[] }[] = [];
+    let cur: { name: string; body: string[] } | null = null;
     for (const line of raw.split("\n")) {
         const m = HEADER_RE.exec(line);
         if (m) {
@@ -37,16 +53,16 @@ function parse(text) {
     return defs.length > 0 ? defs : null;
 }
 
-function resolve(ps) {
+export function resolve(ps: PartState | null | undefined): ToolDef[] | null {
     if (!ps || ps.status !== "ready") return null;
     if (ps.toolDefs !== undefined) return ps.toolDefs;
     ps.toolDefs = parse(ps.text);
     return ps.toolDefs;
 }
 
-function typeOf(s) {
+function typeOf(s: any): string {
     if (!s || typeof s !== "object") return "";
-    if (Array.isArray(s.enum)) return s.enum.map((v) => JSON.stringify(v)).join(" | ");
+    if (Array.isArray(s.enum)) return s.enum.map((v: unknown) => JSON.stringify(v)).join(" | ");
     if (s.const !== undefined) return JSON.stringify(s.const);
     const alts = s.anyOf || s.oneOf;
     if (Array.isArray(alts)) return alts.map(typeOf).filter(Boolean).join(" | ");
@@ -55,7 +71,7 @@ function typeOf(s) {
     return t;
 }
 
-function schemaView(schema, emptyText) {
+function schemaView(schema: Schema | undefined, emptyText: string): UiNode[] {
     if (!schema || typeof schema !== "object") {
         return [ui.text(emptyText, { size: 12.5, color: "text-faint" })];
     }
@@ -85,13 +101,13 @@ function schemaView(schema, emptyText) {
     return parts;
 }
 
-const TABS = [
+const TABS: [Tab, string][] = [
     ["description", "Description"],
     ["input", "Input schema"],
     ["output", "Output schema"],
 ];
 
-function render(env, view, S, rm, defs) {
+export function render(env: Env, view: View, S: Shared, rm: RawModal, defs: ToolDef[]) {
     const sel = Math.min(rm.toolDefSel || 0, defs.length - 1);
     const tab = rm.toolDefTab || "description";
     const t = defs[sel];
@@ -137,7 +153,7 @@ function render(env, view, S, rm, defs) {
         },
         [ui.text(label, { size: 12, weight: tab === id ? "medium" : "regular", color: tab === id ? "text-chrome" : "text-muted", noWrap: true })]
     )));
-    let content;
+    let content: UiNode[];
     if (tab === "input") {
         content = schemaView(t.inputSchema || t.parameters || t.input_schema, "This tool takes no input");
     } else if (tab === "output") {
@@ -160,5 +176,3 @@ function render(env, view, S, rm, defs) {
         pane,
     ]);
 }
-
-module.exports = { parse, resolve, render };

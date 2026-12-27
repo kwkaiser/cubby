@@ -1,17 +1,23 @@
-const ui = require("@rune/ui");
-const signals = require("@rune/signal");
-const native = require("@wyrda/native");
-const half = require(native.entry());
+import plugin from "@opencode/plugin";
+import signals from "@rune/signal";
+import ui from "@rune/ui";
+import native from "@wyrda/native";
 
-const panels = new Map();
-const dialogs = new Map();
-const popovers = new Map();
-const commands = new Map();
-const keyHandlers = [];
-let hot = null;
-let catalog = null;
+type Setup = { __setup(ctx: unknown): void };
+type Text = string | (() => string);
 
-function contribution(map, spec) {
+const entry: Setup & { default?: Setup } = require(native.entry());
+const half = entry.default ?? entry;
+
+const panels = new Map<string, PanelSpec>();
+const dialogs = new Map<string, DialogSpec<any>>();
+const popovers = new Map<string, PopoverSpec<any>>();
+const commands = new Map<string, CommandSpec>();
+const keyHandlers: ComposerKeyHandler[] = [];
+let hot: { save: () => any; load: (saved: any) => void } | null = null;
+let catalog: Record<string, any> | null = null;
+
+function contribution<T extends { id: string }>(map: Map<string, T>, spec: T): Contribution {
     map.set(spec.id, spec);
     native.contributed();
     return {
@@ -27,28 +33,28 @@ function contribution(map, spec) {
     };
 }
 
-function inert() {
+function inert(): Contribution {
     return { Withdraw() {}, Refresh() {} };
 }
 
-function lazySignal() {
-    return signals.new();
+function lazySignal<T extends unknown[] = any[]>(): ScriptSignal<T> {
+    return signals.new<T>();
 }
 
 function state() {
     return native.state();
 }
 
-function interpolate(text, args) {
+function interpolate(text: string, args?: Record<string, any>): string {
     if (!args) return text;
-    return text.replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (_m, name) => (args[name] == null ? "" : String(args[name])));
+    return text.replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (_m, name: string) => (args[name] == null ? "" : String(args[name])));
 }
 
-function plural(count) {
+function plural(count: number): PluralCategory {
     return count === 1 ? "one" : "other";
 }
 
-function groupDigits(value, fraction) {
+function groupDigits(value: number, fraction: number | null): string {
     const fixed = fraction == null ? String(value) : value.toFixed(fraction);
     const neg = fixed.startsWith("-");
     const body = neg ? fixed.slice(1) : fixed;
@@ -57,9 +63,9 @@ function groupDigits(value, fraction) {
     return (neg ? "-" : "") + grouped + (frac ? "." + frac : "");
 }
 
-function formatNumber(value, format) {
+function formatNumber(value: number, format?: NumberFormat): string {
     if (!Number.isFinite(value)) return String(value);
-    const f = format || {};
+    const f: NumberFormat = format || {};
     let v = value;
     let suffix = "";
     if (f.style === "percent") {
@@ -68,7 +74,7 @@ function formatNumber(value, format) {
     }
     if (f.notation === "compact") {
         const abs = Math.abs(v);
-        const units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+        const units: [number, string][] = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
         for (const [n, u] of units) {
             if (abs >= n) {
                 const scaled = v / n;
@@ -77,20 +83,12 @@ function formatNumber(value, format) {
             }
         }
     }
-    const max = f.maximumFractionDigits;
-    const min = f.minimumFractionDigits;
-    let fraction = null;
+    const max = f.maxFraction;
+    let fraction: number | null = null;
     if (max != null) {
-        fraction = max;
-        let s = v.toFixed(max);
-        if (min == null || min < max) {
-            s = String(Number(s));
-            const dot = s.indexOf(".");
-            const have = dot < 0 ? 0 : s.length - dot - 1;
-            fraction = Math.max(min || 0, have);
-        }
-    } else if (min != null) {
-        fraction = min;
+        const s = String(Number(v.toFixed(max)));
+        const dot = s.indexOf(".");
+        fraction = dot < 0 ? 0 : s.length - dot - 1;
     } else if (!Number.isInteger(v)) {
         fraction = Math.min(3, String(v).split(".")[1].length);
     }
@@ -112,7 +110,7 @@ const I18n = {
         return catalog[key] != null;
     },
     Locale() {
-        return { id: "en", name: "English", direction: "ltr" };
+        return { id: "en", tag: "en", name: "English", direction: "ltr" };
     },
     Direction() {
         return "ltr";
@@ -135,16 +133,19 @@ const I18n = {
         return items.slice(0, -1).join(", ") + ", and " + items[items.length - 1];
     },
     Changed: lazySignal(),
-};
+} satisfies Partial<I18nService>;
 
-const Sessions = {
+const Sessions: Pick<SessionsService, "Get" | "List" | "Routed" | "Open" | "SetOwner"> & {
+    Changed: ScriptSignal<[Session]>;
+    RoutedChanged: ScriptSignal<[Session | undefined]>;
+} = {
     Get(id) {
         return state().sessions[id] || null;
     },
     List() {
         return Object.values(state().sessions);
     },
-    Routed() {
+    Routed(): Session | null {
         const s = state();
         return s.routed ? s.sessions[s.routed] || null : null;
     },
@@ -160,23 +161,23 @@ const Sessions = {
 const Models = {
     Get(providerId, modelId) {
         const m = state().models[providerId + "/" + modelId];
-        return m || { providerName: null, modelName: null, contextLimit: null, outputLimit: null, paid: null };
+        return m || {};
     },
     List() {
-        return Object.values(state().models).map((m) => ({ providerId: m.providerId, modelId: m.modelId, name: m.modelName }));
+        return Object.values(state().models).map((m) => ({ providerId: m.providerId, modelId: m.modelId, name: m.modelName ?? m.modelId, free: false, paid: m.paid === true }));
     },
     SetBadges() {},
     SetGoUsage() {},
     Changed: lazySignal(),
-};
+} satisfies Partial<ModelsService>;
 
 const Server = {
-    RequestAsync(method, path, body, options) {
+    RequestAsync<T = any>(method: HttpMethod, path: string, body?: any, options?: ServerRequestOptions) {
         const timeout = options && options.timeout ? options.timeout : 15;
-        return native.request(method, path, body == null ? null : body, timeout);
+        return native.request<T>(method, path, body == null ? null : body, timeout);
     },
     Resource() {
-        return { loading: true, json: null, items: null, error: null };
+        return { status: "loading", generation: 0 };
     },
     Invalidate() {},
     OnEvent() {
@@ -198,7 +199,7 @@ const Server = {
         return true;
     },
     Connected: lazySignal(),
-};
+} satisfies Partial<ServerService>;
 
 const Theme = {
     Current() {
@@ -219,24 +220,28 @@ const Theme = {
     },
     SetScheme() {},
     Changed: lazySignal(),
-};
+} satisfies Partial<ThemeService>;
 
-function toast(variant) {
-    return (title, description) => {
+function toastHandle(): ToastHandle {
+    return { Dismiss() {}, Update() {} };
+}
+
+function toast(variant: ToastVariant) {
+    return (title: string, description?: string) => {
         native.act("toast", { variant, title, description: description || null });
-        return { Dismiss() {} };
+        return toastHandle();
     };
 }
 
 const Toast = {
     Show(spec) {
         native.act("toast", { variant: spec.variant || "default", title: spec.title || "", description: spec.description || null });
-        return { Dismiss() {} };
+        return toastHandle();
     },
     Info: toast("default"),
     Success: toast("success"),
     Error: toast("error"),
-};
+} satisfies Partial<ToastService>;
 
 const Layout = {
     OpenPanel(id) {
@@ -280,7 +285,7 @@ const Layout = {
         return false;
     },
     Focus() {},
-};
+} satisfies Partial<LayoutService>;
 
 const Popover = {
     Open(spec) {
@@ -295,7 +300,7 @@ const Popover = {
     IsOpen(id) {
         return state().popover === native.id() + ":" + id;
     },
-};
+} satisfies Partial<PopoverService>;
 
 const Dialog = {
     Open(id, data) {
@@ -310,7 +315,7 @@ const Dialog = {
     AnyOpen() {
         return state().dialog != null;
     },
-};
+} satisfies Partial<DialogService>;
 
 const Commands = {
     Run(id, input) {
@@ -325,7 +330,7 @@ const Commands = {
     Keybind() {
         return null;
     },
-};
+} satisfies Partial<CommandsService>;
 
 const System = {
     CopyText(text) {
@@ -350,11 +355,11 @@ const System = {
     RandomId() {
         return Math.random().toString(36).slice(2) + Date.now().toString(36);
     },
-};
+} satisfies Partial<SystemService>;
 
 const Images = {
     Load() {
-        return null;
+        return null as unknown as ImageId;
     },
     LoadWorkspace() {
         return null;
@@ -375,9 +380,14 @@ const Images = {
         return null;
     },
     Release() {},
-};
+} satisfies Partial<ImagesService>;
 
-const composerSignals = { TextChanged: lazySignal(), FocusChanged: lazySignal(), Submitted: lazySignal(), PickerChanged: lazySignal() };
+const composerSignals = {
+    TextChanged: lazySignal<[string]>(),
+    FocusChanged: lazySignal<[boolean]>(),
+    Submitted: lazySignal<[ComposerSubmittedEvent]>(),
+    PickerChanged: lazySignal<[ComposerPicker | undefined]>(),
+};
 
 function composer() {
     return state().composer;
@@ -405,7 +415,7 @@ const Composer = {
     },
     Selection() {
         const c = composer();
-        return { anchor: c.anchor, focus: c.focus };
+        return { anchor: c.anchor, focus: c.focus, start: Math.min(c.anchor, c.focus), stop: Math.max(c.anchor, c.focus) };
     },
     SetSelection(anchor, focus) {
         native.act("setSelection", { anchor, focus });
@@ -453,41 +463,41 @@ const Composer = {
         };
     },
     SetMode(mode) {
-        native.act("mode", { mode: mode == null ? null : String(mode) });
+        native.act("mode", { mode: mode });
     },
     Send() {
         native.act("send", {});
     },
     ...composerSignals,
-};
+} satisfies Partial<ComposerService>;
 
 const services = { I18n, Sessions, Models, Server, Theme, Toast, Layout, Popover, Dialog, Commands, System, Images, Composer };
 
 const ctx = {
     id: native.id(),
     half: "window",
-    contract: require("@opencode/plugin").contract,
+    contract: plugin.contract,
     options: native.options(),
     services,
-    GetService(name) {
-        const svc = services[name];
+    GetService(name: string) {
+        const svc = (services as Record<string, unknown>)[name];
         if (!svc) throw new Error(`wyrda does not provide the ${name} service yet`);
         return svc;
     },
     CreateSignal() {
         return signals.new();
     },
-    CreateEditor(initial) {
+    CreateEditor(initial?: string) {
         let text = initial || "";
-        return { Text: () => text, SetText: (t) => { text = t; } };
+        return { Text: () => text, SetText: (t: string) => { text = t; } };
     },
-    BindHotState(save, load) {
+    BindHotState(save: () => any, load: (saved: any) => void) {
         hot = { save, load };
     },
-    AddPanel: (spec) => contribution(panels, spec),
-    AddDialog: (spec) => contribution(dialogs, spec),
-    AddPopover: (spec) => contribution(popovers, spec),
-    AddCommand: (spec) => contribution(commands, spec),
+    AddPanel: (spec: PanelSpec) => contribution(panels, spec),
+    AddDialog: (spec: DialogSpec<any>) => contribution(dialogs, spec),
+    AddPopover: (spec: PopoverSpec<any>) => contribution(popovers, spec),
+    AddCommand: (spec: CommandSpec) => contribution(commands, spec),
     Disposing: signals.new(),
     FocusChanged: signals.new(),
 };
@@ -496,19 +506,24 @@ for (const name of [
     "AddSetting", "AddSettingsPage", "AddMenuItem", "AddLinkHandler", "AddTitlebarItem", "AddComposerPill",
     "AddCodeBlock", "AddCodeBlockAction", "AddSlot", "AddTheme", "AddFileViewer", "AddMcpTool", "AddWindow",
     "AddMentionProvider",
-]) {
-    ctx[name] = inert;
+] satisfies (keyof WindowContext)[]) {
+    (ctx as Record<string, unknown>)[name] = inert;
 }
 
 half.__setup(ctx);
 
-function text(value) {
+function text(value: Text): string {
     return typeof value === "function" ? value() : value;
 }
 
 const empty = () => ui.col({}, []);
 
-module.exports = {
+function openId(key: string | null): string | null {
+    const prefix = native.id() + ":";
+    return key?.startsWith(prefix) ? key.slice(prefix.length) : null;
+}
+
+export default {
     panels() {
         return [...panels.values()].map((p) => ({ id: p.id, title: String(text(p.title) || p.id) }));
     },
@@ -520,11 +535,11 @@ module.exports = {
             description: c.description ? String(text(c.description)) : "",
         }));
     },
-    runCommand(id, input) {
+    runCommand(id: string, input?: string | null) {
         const c = commands.get(id);
         if (c && typeof c.run === "function") c.run(input || undefined);
     },
-    key(ev) {
+    key(ev: ComposerKeyEvent) {
         for (let i = keyHandlers.length - 1; i >= 0; i--) {
             if (keyHandlers[i](ev)) return true;
         }
@@ -533,43 +548,43 @@ module.exports = {
     hasKeys() {
         return keyHandlers.length > 0;
     },
-    textChanged(value) {
+    textChanged(value: string) {
         composerSignals.TextChanged.Fire(value);
     },
-    sessionChanged(id) {
+    sessionChanged(id: string) {
         const s = Sessions.Get(id);
         if (s) Sessions.Changed.Fire(s);
     },
     routedChanged() {
         Sessions.RoutedChanged.Fire(Sessions.Routed() || undefined);
     },
-    panel(view) {
+    panel(view: View) {
         const s = state();
-        const spec = panels.get(s.panel);
-        return spec ? spec.render(view, { sessionId: s.routed, width: s.panelWidth, placement: "side" }) : empty();
+        const spec = s.panel ? panels.get(s.panel) : null;
+        return spec ? spec.render(view, { sessionId: s.routed, width: s.panelWidth, placement: "side" } as PanelProps) : empty();
     },
-    dialog(view) {
+    dialog(view: View) {
         const s = state();
-        const id = s.dialog && s.dialog.startsWith(native.id() + ":") ? s.dialog.slice(native.id().length + 1) : null;
+        const id = openId(s.dialog);
         const spec = id ? dialogs.get(id) : null;
-        return spec ? spec.render(view, s.dialogData || {}) : empty();
+        return spec ? spec.render(view, { data: s.dialogData ?? undefined }) : empty();
     },
     dismissDialog() {
         const s = state();
-        const id = s.dialog && s.dialog.startsWith(native.id() + ":") ? s.dialog.slice(native.id().length + 1) : null;
+        const id = openId(s.dialog);
         const spec = id ? dialogs.get(id) : null;
         if (spec && typeof spec.onDismiss === "function") spec.onDismiss();
     },
-    popover(view) {
+    popover(view: View) {
         const s = state();
-        const id = s.popover && s.popover.startsWith(native.id() + ":") ? s.popover.slice(native.id().length + 1) : null;
+        const id = openId(s.popover);
         const spec = id ? popovers.get(id) : null;
-        return spec ? spec.render(view, s.popoverData || {}) : empty();
+        return spec ? spec.render(view, { data: s.popoverData ?? undefined }) : empty();
     },
     saveHotState() {
         return hot ? hot.save() : null;
     },
-    loadHotState(saved) {
+    loadHotState(saved: unknown) {
         if (hot && saved != null) hot.load(saved);
     },
 };

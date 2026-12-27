@@ -1,41 +1,41 @@
-function isWord(c) {
+function isWord(c: string): boolean {
     return /[A-Za-z0-9_]/.test(c);
 }
 
-function isSpace(c) {
+function isSpace(c: string): boolean {
     return c === " " || c === "\t" || c === "\n";
 }
 
-function kind(c, big) {
+function kind(c: string | undefined, big: boolean): number {
     if (c === undefined || isSpace(c)) return 0;
     if (big) return 1;
     return isWord(c) ? 1 : 2;
 }
 
-function lineStart(t, i) {
+export function lineStart(t: string, i: number): number {
     const n = t.lastIndexOf("\n", i - 1);
     return n < 0 ? 0 : n + 1;
 }
 
-function lineEnd(t, i) {
+export function lineEnd(t: string, i: number): number {
     const n = t.indexOf("\n", i);
     return n < 0 ? t.length : n;
 }
 
-function lastChar(t, i) {
+export function lastChar(t: string, i: number): number {
     const s = lineStart(t, i);
     const e = lineEnd(t, i);
     return e > s ? e - 1 : s;
 }
 
-function clampNormal(t, i) {
+export function clampNormal(t: string, i: number): number {
     if (i <= 0) return 0;
     if (i >= t.length) return Math.max(0, lastChar(t, t.length));
     if (t[i] === "\n" && i > lineStart(t, i)) return i - 1;
     return i;
 }
 
-function nextWord(t, i, big) {
+export function nextWord(t: string, i: number, big: boolean): number {
     const k = kind(t[i], big);
     let j = i;
     if (k !== 0) while (j < t.length && kind(t[j], big) === k) j++;
@@ -43,7 +43,7 @@ function nextWord(t, i, big) {
     return j;
 }
 
-function prevWord(t, i, big) {
+export function prevWord(t: string, i: number, big: boolean): number {
     let j = i - 1;
     while (j > 0 && isSpace(t[j])) j--;
     const k = kind(t[j], big);
@@ -51,7 +51,7 @@ function prevWord(t, i, big) {
     return Math.max(0, j);
 }
 
-function wordEnd(t, i, big) {
+export function wordEnd(t: string, i: number, big: boolean): number {
     let j = i + 1;
     while (j < t.length && isSpace(t[j])) j++;
     const k = kind(t[j], big);
@@ -59,14 +59,14 @@ function wordEnd(t, i, big) {
     return Math.min(j, Math.max(0, t.length - 1));
 }
 
-function firstNonBlank(t, i) {
+export function firstNonBlank(t: string, i: number): number {
     let j = lineStart(t, i);
     const e = lineEnd(t, i);
     while (j < e && (t[j] === " " || t[j] === "\t")) j++;
     return j;
 }
 
-function vertical(t, i, delta) {
+export function vertical(t: string, i: number, delta: number): number {
     const col = i - lineStart(t, i);
     let s = lineStart(t, i);
     if (delta > 0) {
@@ -85,7 +85,7 @@ function vertical(t, i, delta) {
     return Math.min(s + col, e > s ? e - 1 : s);
 }
 
-function findChar(t, i, ch, forward, till) {
+export function findChar(t: string, i: number, ch: string, forward: boolean, till: boolean): number {
     if (forward) {
         const e = lineEnd(t, i);
         const j = t.indexOf(ch, i + 1);
@@ -97,5 +97,3 @@ function findChar(t, i, ch, forward, till) {
     if (j < s) return i;
     return till ? j + 1 : j;
 }
-
-module.exports = { lineStart, lineEnd, lastChar, clampNormal, nextWord, prevWord, wordEnd, firstNonBlank, vertical, findChar };

@@ -81,10 +81,11 @@ Pinned in `Cargo.toml`; bump both together, because OpenCode Desktop pins its ow
 - **rune** `anomalyco/rune` @ `591bc516d500b169855c176a50eab40f38c11dec`
 
 Beyond the crates, a few assets are copied from OpenCode Desktop at that revision: the context
-plugin (`plugins/context/`), which Desktop loads from disk, and the OpenMono fonts
-(`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
-(`tool_defs.js`) and markdown / highlighted-code rendering in the raw context reader
-(`raw_modal.js`). Re-apply them when bumping the pinned revision.
+plugin (`plugins/context/`), which Desktop loads from disk, its plugin type declarations
+(`plugins/types/opencode.d.ts`), and the OpenMono fonts (`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
+(`tool_defs.ts`) and markdown / highlighted-code rendering in the raw context reader
+(`raw_modal.js`). Re-apply them when bumping the pinned revision. The copied files stay JavaScript so
+they can be compared with upstream; wyrda's own scripts are TypeScript.
 
 ## What wyrda adds
 
@@ -156,6 +157,11 @@ lockfile so dependency versions match theirs.
 Changes are checked with Rune's headless mode, which renders a screenshot or element tree from
 built-in scenes (`--scene`) or against the live server (`--live`), with scripted input
 (`--script`). `cargo clippy --all-targets` should stay clean.
+
+The plugin host (`src/plugins/host.ts`) and wyrda's own plugin code are TypeScript. Rune strips the
+types when it loads a script, so there is no build step, but `cargo build` does not check them: run
+`tsc` as well. wyrda's additions to the plugin contract are declared in `plugins/types/wyrda.d.ts`.
+`enum`, `namespace` and constructor parameter properties are not supported.
 
 ## Open directions
 
