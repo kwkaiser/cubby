@@ -5,6 +5,7 @@
 , fetchgit
 , pkg-config
 , patchelf
+, zstd
 , wayland
 , libxkbcommon
 , vulkan-loader
@@ -78,12 +79,14 @@ rustPlatform.buildRustPackage {
   };
 
   nativeBuildInputs = [ pkg-config ] ++ lib.optionals stdenv.hostPlatform.isLinux [ patchelf ];
-  buildInputs = runtimeLibs;
+  buildInputs = [ zstd ] ++ runtimeLibs;
 
   env.GHOSTTY_VT_LIB = "${libghostty-vt.dev}/lib/libghostty-vt.a";
 
   prePatch = ''
     ln -s ${opencodeSrc}/packages/desktop/{apps,plugins} "$(dirname "$cargoDepsCopy")/"
+    mkdir "$cargoDepsCopy/opencode-kit"
+    ln -s ../opencode-kit-0.0.1/src "$cargoDepsCopy/opencode-kit/src"
 
     if ! grep -qF 'GHOSTTY_COMMIT: &str = "${ghostty.rev}"' "$cargoDepsCopy"/terminal-*/build_support.rs; then
       echo "the ghostty flake input does not match the commit pinned by opencode's terminal crate:" >&2
