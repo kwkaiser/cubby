@@ -3,8 +3,8 @@ use std::sync::mpsc::Receiver;
 use opencode_kit::client::Write;
 use opencode_kit::model::{OptTimestamp, SessionCold, SessionInfo};
 use opencode_ui::widgets::LABEL;
-use rune::{Cursor, El, Tx, el, icon, row, text};
-use rune_theme_opencode::icons::{ARCHIVE, EYE, OUTLINE_EYE_SLASH, RESET, TRASH};
+use rune::{Cursor, El, Tx, icon, row, text};
+use rune_theme_opencode::icons::{ARCHIVE, EYE, OUTLINE_EYE_SLASH};
 use session_view::palette::Pal;
 
 use crate::app::App;
@@ -159,6 +159,45 @@ impl App {
         tx.animated();
     }
 
+    pub fn workspace_hidden(&self, name: &str) -> bool {
+        self.known_ids().iter().all(|id| self.is_archived(id) || self.workspace_of(id) != name)
+            && self.tags.sessions.values().flatten().any(|t| *t == crate::tags::swept(name))
+    }
+
+    pub fn toggle_workspace_archived(&mut self, name: &str, tx: &mut Tx) {
+        if name.is_empty() {
+            self.status = Some("Unfiled sessions can't be hidden as a workspace".into());
+            return;
+        }
+        let marker = crate::tags::swept(name);
+        let live: Vec<String> = self.known_ids().into_iter().filter(|id| !self.is_archived(id) && self.workspace_of(id) == name).collect();
+        if live.is_empty() {
+            let swept: Vec<String> = self.tags.sessions.iter().filter(|(_, l)| l.contains(&marker)).map(|(id, _)| id.clone()).collect();
+            for id in &swept {
+                self.restore_one(id);
+                self.tags.drop_key(id, crate::tags::SWEPT);
+            }
+            self.status = Some(match swept.len() {
+                0 => format!("Nothing in {name} was hidden with the workspace"),
+                n => format!("Restored {name} ({n} sessions)"),
+            });
+        } else {
+            for id in &live {
+                self.archive_one(id);
+                self.tags.put(id, marker.clone());
+            }
+            self.status = Some(format!("Hid {name} ({} sessions)", live.len()));
+        }
+        self.save_tags();
+        self.confirm_delete = None;
+        if let Some(cur) = self.nav.clone()
+            && !self.nav_items().contains(&cur)
+        {
+            self.nav = Some(self.current_item());
+        }
+        tx.animated();
+    }
+
     pub fn toggle_session_archived(&mut self, id: &str, tx: &mut Tx) {
         if self.is_archived(id) { self.restore_session(id, tx) } else { self.archive_session(id, tx) }
     }
@@ -180,52 +219,20 @@ pub fn poll(s: &mut App) -> bool {
     }
 }
 
-fn button(p: &Pal, key: String, label: &'static str, glyph: &'static rune::Icon, on: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    el().key(key)
+pub fn confirm_chip(p: &Pal, id: &str) -> El {
+    let id = id.to_owned();
+    row()
+        .key(format!("confirm-{id}"))
         .role("button")
-        .label(label)
-        .size(22.0, 22.0)
-        .center()
+        .label("Confirm delete")
+        .px(8.0)
+        .h(22.0)
+        .center_y()
         .radius(5.0)
-        .hover_fill(p.pressed)
+        .fill(p.danger)
         .cursor(Cursor::Pointer)
-        .on_press(on)
-        .child(icon(glyph, 14.0).color(p.icon_faint))
-}
-
-pub fn remove_button(s: &App, p: &Pal, id: &str) -> El {
-    let id = id.to_owned();
-    if s.cfg.remove == Remove::Delete {
-        return delete_button(s, p, &id);
-    }
-    button(p, format!("archive-{id}"), "Archive session", &ARCHIVE, move |s, tx| s.archive_session(&id, tx))
-}
-
-pub fn restore_button(p: &Pal, id: &str) -> El {
-    let id = id.to_owned();
-    button(p, format!("restore-{id}"), "Restore session", &RESET, move |s, tx| s.restore_session(&id, tx))
-}
-
-pub fn delete_button(s: &App, p: &Pal, id: &str) -> El {
-    let id = id.to_owned();
-    if s.confirm_delete.as_deref() == Some(id.as_str()) {
-        return row()
-            .key(format!("confirm-{id}"))
-            .role("button")
-            .label("Confirm delete")
-            .px(8.0)
-            .h(22.0)
-            .center_y()
-            .radius(5.0)
-            .fill(p.danger)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut App, tx: &mut Tx| s.delete_session(&id, tx))
-            .child(text("Delete").font(LABEL).color(p.bg_base));
-    }
-    button(p, format!("delete-{id}"), "Delete session permanently", &TRASH, move |s, tx| {
-        s.confirm_delete = Some(id.clone());
-        tx.instant();
-    })
+        .on_press(move |s: &mut App, tx: &mut Tx| s.delete_session(&id, tx))
+        .child(text("Delete").font(LABEL).color(p.bg_base))
 }
 
 pub fn toggle(s: &App, p: &Pal) -> El {

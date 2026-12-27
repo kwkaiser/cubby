@@ -163,9 +163,35 @@ fn status(s: &mut App) {
     s.tags.open.insert("ses_a".into());
 }
 
+fn crowded(s: &mut App) {
+    let dir = s.directory.clone();
+    let now = s.now_ms();
+    s.tags = tags::Tags::default();
+    s.tags.define(&tags::workspace("swarm"));
+    s.tags.define(&tags::workspace("quiet"));
+    for i in 0..5 {
+        let id = format!("ses_{i}");
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": id, "title": format!("Orchestrator {i}"), "cost": 1.25 * f64::from(i + 1), "location": {"directory": dir}, "time": {"created": now, "updated": now - i64::from(i)},
+        })));
+        s.tags.put(&id, tags::workspace("swarm"));
+        s.tags.open.insert(id.clone());
+        for j in 0..40 {
+            s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+                "id": format!("{id}_{j}"), "parentID": id, "title": format!("Subagent {i}.{j}"), "cost": 0.05, "location": {"directory": dir}, "time": {"created": now, "updated": now - i64::from(j)},
+            })));
+        }
+    }
+    s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+        "id": "ses_q", "title": "Lone session", "cost": 0.004, "location": {"directory": dir}, "time": {"created": now, "updated": now},
+    })));
+    s.tags.put("ses_q", tags::workspace("quiet"));
+    s.active = Some("ses_2".into());
+}
+
 type Scene = (&'static str, fn(&mut App));
 
-const SCENES: &[Scene] = &[("status", status), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("permission", permission), ("permission-menu", |s| {
+const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("permission", permission), ("permission-menu", |s| {
     permission(s);
     s.perm_menu = Some("per_1".into());
 })];

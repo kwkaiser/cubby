@@ -17,6 +17,7 @@ use crate::workspace::Item;
 pub const WORKSPACE: &str = "workspace";
 pub const PARENT: &str = "parent";
 pub const ARCHIVED: &str = "archived";
+pub const SWEPT: &str = "swept";
 const ROW_H: f32 = 28.0;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -47,8 +48,12 @@ pub fn workspace(name: &str) -> String {
     format!("{WORKSPACE}={name}")
 }
 
+pub fn swept(name: &str) -> String {
+    format!("{SWEPT}={name}")
+}
+
 pub fn hidden(tag: &str) -> bool {
-    key(tag) == PARENT
+    matches!(key(tag), PARENT | SWEPT)
 }
 
 pub fn validate(raw: &str) -> Result<String, String> {
@@ -152,10 +157,14 @@ impl Tags {
                 *t = new.to_owned();
             }
         }
-        if key(old) == WORKSPACE
-            && self.folded.remove(value(old).unwrap_or(""))
-        {
-            self.folded.insert(value(new).unwrap_or("").to_owned());
+        if key(old) == WORKSPACE {
+            let (from, to) = (swept(value(old).unwrap_or("")), swept(value(new).unwrap_or("")));
+            for t in self.sessions.values_mut().flatten().filter(|t| **t == from) {
+                t.clone_from(&to);
+            }
+            if self.folded.remove(value(old).unwrap_or("")) {
+                self.folded.insert(value(new).unwrap_or("").to_owned());
+            }
         }
     }
 

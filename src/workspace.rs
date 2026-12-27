@@ -630,9 +630,34 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.nav.is_some() {
         tx.animated();
-        return nav_key(s, ev, tx);
+        let before = s.nav.clone();
+        let handled = nav_key(s, ev, tx);
+        if s.nav != before
+            && let Some(Item::Session(id)) = s.nav.clone()
+        {
+            s.open_session(&id, tx);
+            s.edit.focused = false;
+        }
+        reveal_nav(s, tx);
+        return handled;
     }
     false
+}
+
+fn reveal_nav(s: &App, tx: &mut Tx) {
+    let Some(item) = s.nav.clone() else { return };
+    let mut chain = vec![item.clone()];
+    if let Item::Session(id) = &item {
+        chain.extend(s.ancestors(id).into_iter().map(Item::Session));
+        chain.push(Item::Workspace(s.workspace_of(id)));
+    }
+    tx.scroll_into_view(match &item {
+        Item::Workspace(name) => format!("ws-{name}"),
+        Item::Session(id) => format!("session-{id}"),
+    });
+    for it in chain.iter().skip(1) {
+        tx.scroll_into_view(crate::view::window_key(it));
+    }
 }
 
 fn leader_command(s: &mut App, id: &str, tx: &mut Tx) {
@@ -667,6 +692,11 @@ fn leader_command(s: &mut App, id: &str, tx: &mut Tx) {
         }
         "tags" => s.open_tag_picker("", tx),
         "toggle-archived" => s.toggle_archived(tx),
+        "archive" if matches!(s.nav, Some(Item::Workspace(_))) => {
+            if let Some(Item::Workspace(w)) = s.nav.clone() {
+                s.toggle_workspace_archived(&w, tx);
+            }
+        }
         "archive" => match s.tag_target() {
             Some(id) => {
                 let next = s.neighbor(&id);
@@ -800,7 +830,19 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             leave_nav(s, tx);
         }
         "remove" => {
-            if let Item::Session(id) = &cur {
+            if let Item::Workspace(w) = &cur {
+                let w = w.clone();
+                let token = crate::tags::workspace(&w);
+                if s.workspace_hidden(&w) {
+                    s.status = Some(format!("Already hidden: {} restores it", s.keys.label(Scope::Nav, "restore")));
+                } else if s.confirm_remove.as_deref() == Some(token.as_str()) {
+                    s.confirm_remove = None;
+                    s.toggle_workspace_archived(&w, tx);
+                } else {
+                    s.status = Some(format!("Press {} again to hide {w}", s.keys.label(Scope::Nav, "remove")));
+                    s.confirm_remove = Some(token);
+                }
+            } else if let Item::Session(id) = &cur {
                 let id = id.clone();
                 if s.is_archived(&id) && s.cfg.remove == crate::config::Remove::Archive {
                     s.status = Some(format!("Already archived: {} restores it", s.keys.label(Scope::Nav, "restore")));
@@ -817,7 +859,12 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         "restore" => {
-            if let Item::Session(id) = &cur
+            if let Item::Workspace(w) = &cur
+                && s.workspace_hidden(w)
+            {
+                let w = w.clone();
+                s.toggle_workspace_archived(&w, tx);
+            } else if let Item::Session(id) = &cur
                 && s.is_archived(id)
             {
                 let id = id.clone();

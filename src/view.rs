@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use opencode_kit::model::SessionInfo;
 use opencode_ui::widgets::{BODY, BODY_MED, LABEL};
-use rune::{Cursor, Cx, El, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
-use rune_theme_opencode::icons::{BRAIN, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FORK, NEW_SESSION, SPEECH_BUBBLE, TERMINAL, WORKSPACE};
+use rune::{Cursor, Cx, El, Live, ScrollPos, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
+use rune_theme_opencode::icons::{BRAIN, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FORK, SPEECH_BUBBLE, TERMINAL, WORKSPACE};
 use session_view::TimelineHost;
 use session_view::composer::dock;
 use session_view::palette::Pal;
@@ -380,28 +382,166 @@ fn empty(s: &App, p: &Pal) -> El {
         .children(s.draft_workspace.clone().map(|w| text(w).font(LABEL).color(p.faint)))
 }
 
-fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
-    let mut rows: Vec<El> = Vec::new();
-    for n in s.tree() {
-        match &n.item {
-            Item::Workspace(name) => {
-                rows.push(workspace_row(s, p, name, &n, rm));
-                if n.open && n.kids == 0 {
-                    rows.push(text("No sessions yet").key(format!("empty-{name}")).font(LABEL).color(p.faint).pl(36.0).h(ROW_H));
-                }
-            }
-            Item::Session(id) => {
-                if let Some(info) = s.session(id) {
-                    rows.push(session_row(s, p, info, &n, rm));
-                }
+struct Branch {
+    at: usize,
+    own: usize,
+    size: usize,
+    kids: Vec<Branch>,
+}
+
+impl Branch {
+    fn kids_size(&self) -> usize {
+        self.size - self.own
+    }
+}
+
+const MIN_WINDOW: usize = 3;
+const ROW_GAP: f32 = 1.0;
+const RAIL: f32 = 3.0;
+
+fn branches(nodes: &[Node], i: &mut usize, depth: usize) -> Vec<Branch> {
+    let mut out = Vec::new();
+    while *i < nodes.len() && nodes[*i].depth == depth {
+        let at = *i;
+        *i += 1;
+        let kids = branches(nodes, i, depth + 1);
+        let n = &nodes[at];
+        let own = 1 + usize::from(matches!(n.item, Item::Workspace(_)) && n.open && n.kids == 0);
+        let size = own + kids.iter().map(|k| k.size).sum::<usize>();
+        out.push(Branch { at, own, size, kids });
+    }
+    out
+}
+
+fn fill(group: &[Branch], budget: usize, caps: &mut HashMap<usize, (usize, usize)>) -> usize {
+    let full = group.iter().map(|b| b.size).sum::<usize>();
+    if full <= budget {
+        return full;
+    }
+    let own: usize = group.iter().map(|b| b.own).sum();
+    let mut demands: Vec<&Branch> = group.iter().filter(|b| !b.kids.is_empty()).collect();
+    demands.sort_by_key(|b| b.kids_size());
+    let mut left = budget.saturating_sub(own);
+    let mut n = demands.len();
+    let mut used = own;
+    for b in demands {
+        let want = b.kids_size();
+        let got = want.min(left / n);
+        left -= got;
+        n -= 1;
+        let window = got.max(MIN_WINDOW);
+        if window >= want {
+            used += want;
+            continue;
+        }
+        let inner = fill(&b.kids, window, caps);
+        if inner > window {
+            caps.insert(b.at, (window, inner));
+            used += window;
+        } else {
+            used += inner;
+        }
+    }
+    used
+}
+
+fn item_key(item: &Item) -> String {
+    match item {
+        Item::Workspace(name) => format!("ws-{name}"),
+        Item::Session(id) => format!("session-{id}"),
+    }
+}
+
+pub fn window_key(item: &Item) -> String {
+    format!("kids-{}", item_key(item))
+}
+
+fn render_branch(s: &App, p: &Pal, nodes: &[Node], b: &Branch, caps: &HashMap<usize, (usize, usize)>, rm: bool, out: &mut Vec<El>) {
+    let n = &nodes[b.at];
+    match &n.item {
+        Item::Workspace(name) => {
+            out.push(workspace_row(s, p, name, n, rm));
+            if n.open && n.kids == 0 {
+                out.push(text("No sessions yet").key(format!("empty-{name}")).font(LABEL).color(p.faint).pl(36.0).h(ROW_H));
             }
         }
+        Item::Session(id) => {
+            if let Some(info) = s.session(id) {
+                out.push(session_row(s, p, info, n, rm));
+            }
+        }
+    }
+    let Some(&(rows, content)) = caps.get(&b.at) else {
+        for k in &b.kids {
+            render_branch(s, p, nodes, k, caps, rm, out);
+        }
+        return;
+    };
+    let mut inner = Vec::new();
+    for k in &b.kids {
+        render_branch(s, p, nodes, k, caps, rm, &mut inner);
+    }
+    let span = |r: usize| r as f32 * (ROW_H + ROW_GAP) - ROW_GAP;
+    let height = span(rows);
+    let thumb = (height * rows as f32 / content as f32).max(ROW_H * 0.5);
+    let at = Live::new([0.0, 0.0]);
+    let follow = at.clone();
+    let key = window_key(&n.item);
+    out.push(
+        el().key(key.clone())
+            .w_full()
+            .h(height)
+            .motion(glide(rm))
+            .child(
+                col()
+                    .key(format!("{key}-scroll"))
+                    .w_full()
+                    .h_full()
+                    .scroll(rune::ScrollSpec::default())
+                    .scroll_edge_fade(ROW_H * 0.6)
+                    .gap(ROW_GAP)
+                    .on_scroll_offset(move |pos: ScrollPos| {
+                        let k = if pos.max[1] > 0.0 { (pos.offset[1] / pos.max[1]).clamp(0.0, 1.0) } else { 0.0 };
+                        follow.set([0.0, k * (height - thumb)]);
+                    })
+                    .children(inner),
+            )
+            .child(
+                el().key(format!("{key}-rail"))
+                    .absolute(11.5 + 14.0 * n.depth as f32, 0.0)
+                    .w(RAIL)
+                    .h(height)
+                    .radius(RAIL / 2.0)
+                    .fill(p.row_active)
+                    .child(el().w(RAIL).h(thumb).radius(RAIL / 2.0).fill(p.muted).live_offset(&at)),
+            ),
+    );
+}
+
+fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
+    let nodes = s.tree();
+    let top = branches(&nodes, &mut 0, 0);
+    let budget = if s.sidebar_h > 0.0 { ((s.sidebar_h + ROW_GAP) / (ROW_H + ROW_GAP)).floor() as usize } else { usize::MAX };
+    let mut caps = HashMap::new();
+    let _ = fill(&top, budget, &mut caps);
+    let mut rows: Vec<El> = Vec::new();
+    for b in &top {
+        render_branch(s, p, &nodes, b, &caps, rm, &mut rows);
     }
     if rows.is_empty() {
         let msg = if s.sessions_loaded || s.link().is_none() { "No sessions yet" } else { "Loading sessions…" };
         rows.push(text(msg).key("sidebar-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
     }
-    let list = col().key("workspace-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).gap(1.0).motion(glide(rm)).children(rows);
+    let list = col()
+        .key("workspace-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .gap(ROW_GAP)
+        .motion(glide(rm))
+        .on_layout(|s: &mut App, r: [f32; 4]| s.sidebar_h = r[3])
+        .children(rows);
     let inner = col()
         .key("sidebar")
         .w(s.cfg.sidebar_width)
@@ -471,7 +611,7 @@ fn chevron(p: &Pal, key: String, item: Item, open: bool, shown: bool) -> El {
 fn workspace_row(s: &App, p: &Pal, name: &str, n: &Node, rm: bool) -> El {
     let current = s.current_workspace() == name;
     let label = workspace_label(name);
-    let (toggle, new) = (n.item.clone(), name.to_owned());
+    let toggle = n.item.clone();
     let open = n.open;
     let r = row()
         .key(format!("ws-{name}"))
@@ -500,22 +640,7 @@ fn workspace_row(s: &App, p: &Pal, name: &str, n: &Node, rm: bool) -> El {
         .child(text(label).font(LABEL).color(if current { p.text } else { p.muted }).max_lines(1).shrink().min_w(0.0))
         .child(text(if n.kids > 0 { n.kids.to_string() } else { String::new() }).font(LABEL).color(p.faint))
         .child(el().grow(1.0))
-        .children(cost_label(s.workspace_cost(name)).map(|c| text(c).key(format!("ws-cost-{name}")).font(LABEL).color(p.faint).max_lines(1)))
-        .child(
-            el().key(format!("ws-new-{name}"))
-                .role("button")
-                .label("New session")
-                .size(22.0, 22.0)
-                .center()
-                .radius(5.0)
-                .hover_fill(p.pressed)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    s.new_session_in(&new, None, tx);
-                    tx.focus("prompt", tx.focus_visible());
-                })
-                .child(icon(&NEW_SESSION, 14.0).color(p.icon_faint)),
-        );
+        .children(cost_label(s.workspace_cost(name)).map(|c| text(c).key(format!("ws-cost-{name}")).font(LABEL).color(p.faint).max_lines(1)));
     nav_ring(s, p, &n.item, r)
 }
 
@@ -561,13 +686,60 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, n: &Node, rm: bool) -> El {
     if !chips.is_empty() {
         r = r.child(text(chips.join(" ")).key("tags").font(LABEL).color(p.faint).max_lines(1).shrink().min_w(0.0));
     }
-    let remove = if confirming {
-        crate::archive::delete_button(s, p, &id)
-    } else if archived {
-        crate::archive::restore_button(p, &id)
-    } else {
-        crate::archive::remove_button(s, p, &id)
-    };
-    let r = r.child(remove.transition(fade(rm)));
+    let r = r.children(confirming.then(|| crate::archive::confirm_chip(p, &id).transition(fade(rm))));
     nav_ring(s, p, &n.item, r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nodes(sessions: usize, subagents: usize) -> Vec<Node> {
+        let mut out = vec![Node { item: Item::Workspace("w".into()), depth: 0, open: true, kids: sessions }];
+        for i in 0..sessions {
+            out.push(Node { item: Item::Session(format!("s{i}")), depth: 1, open: true, kids: subagents });
+            for j in 0..subagents {
+                out.push(Node { item: Item::Session(format!("s{i}-{j}")), depth: 2, open: false, kids: 0 });
+            }
+        }
+        out
+    }
+
+    fn plan(n: &[Node], budget: usize) -> HashMap<usize, usize> {
+        let top = branches(n, &mut 0, 0);
+        let mut caps = HashMap::new();
+        let _ = fill(&top, budget, &mut caps);
+        caps.into_iter().map(|(k, (w, _))| (k, w)).collect()
+    }
+
+    #[test]
+    fn everything_fits_renders_flat() {
+        let n = nodes(3, 4);
+        assert!(plan(&n, 40).is_empty());
+    }
+
+    #[test]
+    fn deep_groups_get_windows() {
+        let n = nodes(5, 100);
+        let caps = plan(&n, 30);
+        assert!(!caps.contains_key(&0));
+        let windows: Vec<usize> = (0..5).map(|i| caps[&(1 + i * 101)]).collect();
+        assert_eq!(windows.iter().sum::<usize>(), 30 - 1 - 5);
+        assert!(windows.iter().all(|w| *w >= MIN_WINDOW));
+    }
+
+    #[test]
+    fn small_groups_keep_everything() {
+        let mut n = nodes(2, 2);
+        n.extend(nodes(1, 100).into_iter().skip(1).map(|mut x| {
+            if let Item::Session(id) = &mut x.item {
+                *id = format!("big-{id}");
+            }
+            x
+        }));
+        n[0].kids = 3;
+        let caps = plan(&n, 20);
+        assert!(!caps.contains_key(&1) && !caps.contains_key(&4));
+        assert_eq!(caps[&7], 20 - 1 - 3 - 4);
+    }
 }
