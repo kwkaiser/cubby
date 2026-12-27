@@ -140,6 +140,14 @@ fn picker_layer(s: &App, p: &Pal) -> Vec<El> {
     ]
 }
 
+pub fn cost_label(cost: f64) -> Option<String> {
+    match cost {
+        c if c.is_nan() || c <= 0.0 => None,
+        c if c < 0.01 => Some("<$0.01".to_owned()),
+        c => Some(format!("${c:.2}")),
+    }
+}
+
 fn header(s: &App, p: &Pal) -> El {
     let status: Option<El> = match &s.conn {
         Conn::Connecting(_) => Some(text("Connecting to opencode…").font(LABEL).color(p.muted)),
@@ -174,6 +182,9 @@ fn header(s: &App, p: &Pal) -> El {
         .center_y()
         .child(tab_strip(s, p))
         .child(el().grow(1.0))
+        .children(s.active.as_deref().and_then(|id| s.session(id)).and_then(|i| cost_label(i.cost)).map(|c| {
+            text(c).key("session-cost").font(LABEL).color(p.muted).max_lines(1)
+        }))
         .children(nav)
         .children(remote)
         .children(leader)
@@ -489,6 +500,7 @@ fn workspace_row(s: &App, p: &Pal, name: &str, n: &Node, rm: bool) -> El {
         .child(text(label).font(LABEL).color(if current { p.text } else { p.muted }).max_lines(1).shrink().min_w(0.0))
         .child(text(if n.kids > 0 { n.kids.to_string() } else { String::new() }).font(LABEL).color(p.faint))
         .child(el().grow(1.0))
+        .children(cost_label(s.workspace_cost(name)).map(|c| text(c).key(format!("ws-cost-{name}")).font(LABEL).color(p.faint).max_lines(1)))
         .child(
             el().key(format!("ws-new-{name}"))
                 .role("button")

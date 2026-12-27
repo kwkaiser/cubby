@@ -201,9 +201,10 @@ impl App {
             names.push(String::new());
         }
         let mut out = Vec::new();
+        let drafting = self.active.is_none().then(|| self.draft_workspace.clone().unwrap_or_default());
         for name in names {
             let list = groups.remove(&name).unwrap_or_default();
-            if filtering && list.is_empty() {
+            if list.is_empty() && (filtering || !self.archive.shown && drafting.as_ref() != Some(&name)) {
                 continue;
             }
             let open = filtering || !self.tags.folded.contains(&name);
@@ -592,17 +593,17 @@ fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-pub fn cancel_strokes(s: &mut App, tx: &mut Tx) {
-    s.strokes.clear();
-    tx.animated();
-}
-
 pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. }) {
         return false;
     }
     if s.leader.is_some() || !s.strokes.is_empty() {
         return leader_key(s, ev, tx);
+    }
+    if let Some(id) = ["zoom-in", "zoom-out", "zoom-reset"].into_iter().find(|id| s.keys.hit(Scope::Global, id, ev)) {
+        s.zoom(id);
+        tx.animated();
+        return true;
     }
     if s.keys.hit(Scope::Global, "leader", ev) {
         s.leader = Some(f64::NAN);

@@ -238,19 +238,6 @@ fn help_card(s: &App, p: &Pal) -> El {
         .child(row().gap(28.0).child(left).child(right).child(third))
 }
 
-fn pending_card(s: &App, p: &Pal) -> El {
-    let title = format!("{} {}", s.keys.label(Scope::Global, "leader"), s.keys.typed_label(Scope::Leader, &s.strokes));
-    let next = s.keys.continuations(Scope::Leader, &s.strokes);
-    col()
-        .key("pending-body")
-        .w(320.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(12.0)
-        .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
-        .child(col().w_full().gap(2.0).children(next.iter().map(|(k, w)| binding(p, k, w))))
-}
-
 fn rename_card(p: &Pal, r: &Rename) -> El {
     let body = col().key("rename-body").w(420.0).px(16.0).py(14.0).gap(12.0);
     let title = match &r.target {
@@ -277,9 +264,6 @@ pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
     }
     if s.help {
         out.extend(crate::ui::dialog("help", p, help_card(s, p), Some(72.0), App::close_help));
-    }
-    if !s.strokes.is_empty() {
-        out.extend(crate::ui::dialog("pending", p, pending_card(s, p), Some(120.0), crate::workspace::cancel_strokes));
     }
     out
 }

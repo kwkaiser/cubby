@@ -319,6 +319,28 @@ impl App {
         ids.into_iter().filter(|id| self.workspace_of(id) == name).filter_map(|id| self.agent_state(id)).max()
     }
 
+    pub fn workspace_cost(&self, name: &str) -> f64 {
+        let mut seen = std::collections::HashSet::new();
+        self.sessions
+            .iter()
+            .chain(self.children.values().flatten())
+            .chain(&self.archive.sessions)
+            .filter(|i| seen.insert(&*i.id))
+            .filter(|i| self.workspace_of(&i.id) == name)
+            .map(|i| i.cost)
+            .sum()
+    }
+
+    pub fn zoom(&mut self, id: &str) {
+        let z = match id {
+            "zoom-in" => self.cfg.zoom + 0.1,
+            "zoom-out" => self.cfg.zoom - 0.1,
+            _ => 1.0,
+        };
+        self.cfg.zoom = (z * 10.0).round().clamp(5.0, 30.0) / 10.0;
+        self.status = Some(format!("Zoom {:.0}%", self.cfg.zoom * 100.0));
+    }
+
     pub fn note_dark(&self, dark: bool) {
         self.dark_seen.set(dark);
     }

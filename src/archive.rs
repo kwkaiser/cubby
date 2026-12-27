@@ -4,7 +4,7 @@ use opencode_kit::client::Write;
 use opencode_kit::model::{OptTimestamp, SessionCold, SessionInfo};
 use opencode_ui::widgets::LABEL;
 use rune::{Cursor, El, Tx, el, icon, row, text};
-use rune_theme_opencode::icons::{ARCHIVE, RESET, TRASH};
+use rune_theme_opencode::icons::{ARCHIVE, EYE, OUTLINE_EYE_SLASH, RESET, TRASH};
 use session_view::palette::Pal;
 
 use crate::app::App;
@@ -246,6 +246,7 @@ pub fn toggle(s: &App, p: &Pal) -> El {
         .on_press(|s: &mut App, tx: &mut Tx| s.toggle_archived(tx))
         .child(icon(&ARCHIVE, 13.0).color(if on { p.icon } else { p.icon_faint }))
         .child(text("Archived").font(LABEL).color(if on { p.text } else { p.faint }))
+        .child(icon(if on { &EYE } else { &OUTLINE_EYE_SLASH }, 13.0).color(if on { p.icon } else { p.icon_faint }))
 }
 
 pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {

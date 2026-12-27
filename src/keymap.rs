@@ -61,13 +61,16 @@ pub const ACTIONS: &[Action] = &[
     act(Global, "leader", &["ctrl+a"], "leader"),
     act(Global, "new-session", &["mod+n"], "new session"),
     act(Global, "review", &["mod+shift+r"], "review panel"),
+    act(Global, "zoom-in", &["mod+=", "mod+plus"], "zoom in"),
+    act(Global, "zoom-out", &["mod+minus"], "zoom out"),
+    act(Global, "zoom-reset", &["mod+0"], "reset zoom"),
     act(Leader, "navigate", &["w"], "navigation mode"),
     act(Leader, "new-session", &["n"], "new session"),
     act(Leader, "workspace", &["c"], "workspace"),
     act(Leader, "new-session-in-directory", &["C"], "new session in directory"),
     act(Leader, "tags", &["t"], "tags"),
-    act(Leader, "toggle-archived", &["h"], "show / hide archived"),
-    act(Leader, "archive", &["H"], "archive / restore session"),
+    act(Leader, "archive", &["h"], "archive / restore session"),
+    act(Leader, "toggle-archived", &["H"], "show / hide archived"),
     act(Leader, "delete", &["x"], "delete session (twice)"),
     act(Leader, "tab-1", &["1"], "chat tab"),
     act(Leader, "tab-2", &["2"], "terminal tab 2"),
@@ -271,19 +274,6 @@ impl Keymap {
         self.candidates(scope, typed).first().map(|(_, s)| label_seq(&s[..typed.len()])).unwrap_or_default()
     }
 
-    pub fn continuations(&self, scope: Scope, typed: &[KeyEvent]) -> Vec<(String, &'static str)> {
-        let mut out: Vec<(String, &'static str)> = Vec::new();
-        for (a, s) in self.candidates(scope, typed) {
-            let Some(next) = s.get(typed.len()) else { continue };
-            let what = if s.len() == typed.len() + 1 { a.what } else { "…" };
-            let key = label(next);
-            if !out.iter().any(|(k, _)| *k == key) {
-                out.push((key, what));
-            }
-        }
-        out
-    }
-
     pub fn label(&self, scope: Scope, id: &str) -> String {
         self.seqs(scope, id).first().map(|s| label_seq(s)).unwrap_or_default()
     }
@@ -405,8 +395,6 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("t", false)]), Walk::Done("tag-filter")));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("z", false)]), Walk::Miss));
-        let next = k.continuations(Scope::Leader, &[text("r", false)]);
-        assert_eq!(next, vec![("w".to_owned(), "rename tab"), ("s".to_owned(), "rename workspace")]);
     }
 
     #[test]
