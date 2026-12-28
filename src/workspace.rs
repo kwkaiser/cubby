@@ -409,8 +409,7 @@ impl App {
     }
 
     pub fn new_session_in(&mut self, workspace: &str, dir: Option<String>, tx: &mut Tx) {
-        self.new_session(tx);
-        self.draft_workspace = Some(workspace.to_owned()).filter(|w| !w.is_empty());
+        self.start_new_session(Some(workspace.to_owned()), tx);
         if let Some(dir) = dir {
             self.set_directory(dir);
         }
@@ -602,6 +601,12 @@ fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.strokes.clear();
             tx.instant();
             crate::term::send_leader(s, ev, tx)
+        }
+        Walk::Done("dictate") => {
+            s.strokes.clear();
+            tx.animated();
+            crate::dictation::leader(s, ev, tx);
+            true
         }
         Walk::Done(id) => {
             s.strokes.clear();

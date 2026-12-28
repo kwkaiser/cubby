@@ -59,6 +59,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(picker_layer(s, p));
     layers.extend(crate::dock::menu(s, p));
     layers.extend(crate::bridge::dialog(s, p));
+    layers.extend(opencode_feature_terminal_surface::paste::dialog(s, p, cx));
     layers.extend(workspace_prompt(s, p));
     layers.extend(crate::remote::overlays(s, p));
     layers.extend(crate::connect::overlays(s, p, cx));

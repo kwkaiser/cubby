@@ -90,6 +90,7 @@ pub struct App {
     pub plugin_dialog: Option<(String, serde_json::Value)>,
     pub composer_mode: Option<String>,
     pub dictation: opencode_feature_dictation::Dictation,
+    pub leader_dictate: bool,
     pub blurred: bool,
     pub dark: bool,
     pub dark_seen: std::cell::Cell<bool>,
@@ -177,6 +178,7 @@ impl App {
             plugin_dialog: None,
             composer_mode: None,
             dictation: Default::default(),
+            leader_dictate: false,
             blurred: false,
             dark: true,
             dark_seen: std::cell::Cell::new(true),
@@ -285,7 +287,9 @@ impl App {
     }
 
     fn draft_key(&self) -> String {
-        self.active.clone().unwrap_or_else(|| DRAFT_KEY.to_owned())
+        self.active
+            .clone()
+            .unwrap_or_else(|| format!("{DRAFT_KEY}{}", self.draft_workspace.as_deref().unwrap_or("")))
     }
 
     pub(crate) fn park_draft(&mut self) {
@@ -398,15 +402,18 @@ impl App {
             Some(crate::workspace::Item::Session(id)) => Some(self.workspace_of(&id)),
             None => self.active.clone().filter(|id| self.session(id).is_some()).map(|id| self.workspace_of(&id)),
         };
-        if let Some(ws) = ws {
-            self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
-        }
+        self.start_new_session(ws, tx);
+    }
+
+    pub(crate) fn start_new_session(&mut self, workspace: Option<String>, tx: &mut Tx) {
         crate::dictation::cancel(self);
         self.park_draft();
-        self.drafts.remove(DRAFT_KEY);
+        if let Some(ws) = workspace {
+            self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
+        }
         self.active = None;
         self.confirm_delete = None;
-        self.edit = TextEdit::new("");
+        self.edit = self.drafts.remove(&self.draft_key()).unwrap_or_default();
         self.edit.focused = true;
         opencode_feature_composer_input::suggestions::suggest_drop(self);
         tx.instant();
@@ -490,6 +497,7 @@ impl App {
         crate::suggest::command(self, &mut prompt);
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);
+        let draft_key = self.active.is_none().then(|| self.draft_key());
         let session = match self.active.clone() {
             Some(session) => {
                 self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
@@ -509,7 +517,9 @@ impl App {
         }
         self.busy.insert(session.clone());
         self.drafts.remove(&session);
-        self.drafts.remove(DRAFT_KEY);
+        if let Some(key) = draft_key {
+            self.drafts.remove(&key);
+        }
         let focused = self.edit.focused;
         self.edit = TextEdit::new("");
         self.edit.focused = focused;
@@ -857,6 +867,34 @@ mod tests {
         type_text(&mut s, "draft for a");
         let mut tx = Tx::default();
         s.new_session(&mut tx);
+        assert_eq!(s.active, None);
+        assert_eq!(s.edit.text, "");
+        s.open_session("ses_a", &mut tx);
+        assert_eq!(s.edit.text, "draft for a");
+    }
+
+    #[test]
+    fn new_session_drafts_are_kept_per_workspace() {
+        let mut s = app(&["ses_a"]);
+        let mut tx = Tx::default();
+        s.new_session_in("one", None, &mut tx);
+        type_text(&mut s, "draft for one");
+        s.new_session_in("two", None, &mut tx);
+        assert_eq!(s.edit.text, "");
+        type_text(&mut s, "draft for two");
+        s.new_session_in("one", None, &mut tx);
+        assert_eq!(s.edit.text, "draft for one");
+        s.new_session_in("two", None, &mut tx);
+        assert_eq!(s.edit.text, "draft for two");
+    }
+
+    #[test]
+    fn new_session_in_workspace_keeps_the_active_session_draft() {
+        let mut s = app(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        type_text(&mut s, "draft for a");
+        let mut tx = Tx::default();
+        s.new_session_in("work", None, &mut tx);
         assert_eq!(s.active, None);
         assert_eq!(s.edit.text, "");
         s.open_session("ses_a", &mut tx);

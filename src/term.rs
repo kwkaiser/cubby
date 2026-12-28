@@ -314,6 +314,9 @@ impl TerminalSurfaceHost for App {
     fn focus_side_pane(&mut self, _tab: Option<(&str, &str)>) {
         self.edit.focused = false;
     }
+    fn read_clipboard_for_paste(&mut self, ws_key: String, tab_id: String, tx: &mut Tx) {
+        ts::input::read_clipboard_into_terminal::<App>(ws_key, tab_id, tx);
+    }
     fn keeping_keyboard(&mut self, f: &mut dyn FnMut(&mut dyn TerminalSurfaceHost)) {
         f(self);
     }
