@@ -5,6 +5,69 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskWorktree {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskContext {
+    pub dir: String,
+    pub topic: String,
+    pub base: String,
+    pub branch: String,
+    pub worktrees: Vec<TaskWorktree>,
+}
+
+impl TaskContext {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "dir": self.dir,
+            "topic": self.topic,
+            "base": self.base,
+            "branch": self.branch,
+            "worktrees": self.worktrees.iter().map(|w| serde_json::json!({
+                "name": w.name,
+                "path": w.path,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn read_meta(task: &Path) -> (String, String, String) {
+    let text = fs::read_to_string(task.join(".tmt")).unwrap_or_default();
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let topic = value("topic");
+    let base = value("base");
+    let branch = value("branch");
+    (topic, base, branch)
+}
+
+pub fn task_for_dir(dir: &str) -> Option<TaskContext> {
+    let path = Path::new(dir);
+    if !path.exists() {
+        return None;
+    }
+    let task = task_containing(path)?;
+    let (topic, base, branch) = read_meta(&task);
+    let mut worktrees: Vec<TaskWorktree> = worktrees_in(&task)
+        .into_iter()
+        .map(|path| TaskWorktree {
+            name: path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
+            path: path.to_string_lossy().into_owned(),
+        })
+        .collect();
+    worktrees.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    Some(TaskContext { dir: task.to_string_lossy().into_owned(), topic, base, branch, worktrees })
+}
+
 pub fn recent_worktree(s: &App) -> Option<String> {
     let dir = s
         .active
@@ -38,7 +101,7 @@ fn worktree_for_session_dir(dir: &str) -> Option<String> {
     Some(worktree.to_string_lossy().into_owned())
 }
 
-fn task_containing(path: &Path) -> Option<PathBuf> {
+pub(crate) fn task_containing(path: &Path) -> Option<PathBuf> {
     let mut cur = if path.is_dir() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
     loop {
         if cur.join(".tmt").is_file() {
@@ -54,7 +117,7 @@ fn is_git_worktree(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
-fn worktrees_in(task: &Path) -> Vec<PathBuf> {
+pub(crate) fn worktrees_in(task: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if is_git_worktree(task) {
         out.push(task.to_path_buf());
@@ -317,6 +380,25 @@ mod tests {
             pick_worktree(&task_for_session(&root, &base_a).unwrap(), Some(&base_a)).as_deref(),
             Some(mine_wt.as_path())
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_context_lists_sorted_worktrees() {
+        let root = temp_root();
+        let task_dir = task(&root, "personal", "personal-review", "2026-12-28T00:00:00Z");
+        fs::write(task_dir.join(".tmt"), "topic=personal-review\nbase=/tmp/personal\nbranch=u/kwkaiser/review-1\n").unwrap();
+        let z = worktree(&task_dir, "zeta");
+        let a = worktree(&task_dir, "alpha");
+        fs::create_dir_all(task_dir.join("linked")).unwrap();
+        fs::create_dir_all(z.join("nested")).unwrap();
+        let ctx = task_for_dir(&z.join("nested").to_string_lossy()).unwrap();
+        assert_eq!(ctx.topic, "personal-review");
+        assert_eq!(ctx.branch, "u/kwkaiser/review-1");
+        let names: Vec<&str> = ctx.worktrees.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "zeta"]);
+        assert_eq!(ctx.worktrees[0].path, a.to_string_lossy());
+        assert_eq!(ctx.worktrees[1].path, z.to_string_lossy());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -36,8 +36,54 @@ interface CubbyComposerState {
     agent: string | null;
 }
 
+interface CubbyTaskWorktree {
+    name: string;
+    path: string;
+}
+
+interface CubbyTask {
+    dir: string;
+    topic: string;
+    base: string;
+    branch: string;
+    worktrees: CubbyTaskWorktree[];
+}
+
+interface CubbyReviewWorktree {
+    path: string;
+    ok: boolean;
+    error: string | null;
+    branch: string | null;
+    patch: string;
+}
+
+interface CubbyReview {
+    mode: string;
+    worktrees: CubbyReviewWorktree[];
+}
+
+interface CubbyReadFile {
+    ok: boolean;
+    text: string | null;
+    error: string | null;
+}
+
+interface CubbyDefinitionMatch {
+    worktree: string;
+    path: string;
+    line: number;
+    col: number;
+    text: string;
+    score: number;
+}
+
+interface CubbyDefinitions {
+    matches: CubbyDefinitionMatch[];
+}
+
 interface CubbyState {
     routed: string | null;
+    task: CubbyTask | null;
     sessions: Record<string, Session>;
     models: Record<string, ModelInfo & { providerId: string; modelId: string }>;
     dark: boolean;
@@ -74,6 +120,10 @@ interface CubbyActions {
     focus: Record<string, never>;
     mode: { mode: string | null };
     send: Record<string, never>;
+    pluginField: { text: string; focus?: boolean };
+    pluginFieldBlur: Record<string, never>;
+    blurComposer: Record<string, never>;
+    refreshTask: Record<string, never>;
 }
 
 interface CubbyNative {
@@ -87,6 +137,17 @@ interface CubbyNative {
     act<K extends keyof CubbyActions>(kind: K, data: CubbyActions[K]): void;
     patchComposer(patch: Partial<CubbyComposerState>): void;
     request<T>(method: string, path: string, body: unknown, timeout: number): Promise<ServerResponse<T>>;
+    review(dirs: string[], mode: string): Promise<CubbyReview>;
+    readFile(dir: string, path: string): Promise<CubbyReadFile>;
+    definitions(dirs: string[], word: string): Promise<CubbyDefinitions>;
+}
+
+interface UiFieldProps {
+    onKey?: UiHandler;
+}
+
+interface CubbyWindowExtras {
+    OnPanelKey(handler: ComposerKeyHandler): Contribution;
 }
 
 declare module "@cubby/native" {

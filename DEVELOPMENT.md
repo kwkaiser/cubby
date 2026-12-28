@@ -117,6 +117,12 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   archives or restores it); `C-a H` shows or hides archived sessions inline in the sidebar.
 - **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys, which
   the vim-mode plugin uses.
+- **Task Review plugin**: the built-in `task-review` plugin reviews changes across every git
+  worktree in the active session's tmt task (working tree or branch vs the default branch), with
+  inline line/range comments, Neovim-style modal keys (`j`/`k`, `gg`/`G`, `v`, `c`, `d`, `gd`,
+  `<leader>rc`/`rd`/`rC`/`rr`/`rl`/`rh`, `q`, `Q`, `R`, `<C-o>`/`<M-i>`), optional split layout,
+  and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
+  async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`

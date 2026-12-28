@@ -125,6 +125,27 @@ impl App {
         (!agent.is_empty()).then_some(agent)
     }
 
+    fn current_task(&self) -> Value {
+        let directory = self
+            .active
+            .as_deref()
+            .and_then(|id| self.session(id))
+            .map(|i| i.directory.to_string())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| self.directory.clone());
+        {
+            let cache = self.plugin_task.borrow();
+            if let Some((cached, task)) = cache.as_ref()
+                && *cached == directory
+            {
+                return task.clone();
+            }
+        }
+        let task = crate::tmt::task_for_dir(&directory).map(|t| t.to_json()).unwrap_or(Value::Null);
+        *self.plugin_task.borrow_mut() = Some((directory, task.clone()));
+        task
+    }
+
     fn plugin_state(&self, dark: bool) -> (Value, u64) {
         let mut sessions = Map::new();
         let mut models = Map::new();
@@ -145,6 +166,7 @@ impl App {
         let panel_key = self.panel_key();
         let theme = self.cfg.theme.clone().unwrap_or_else(|| crate::theme::DEFAULT.to_owned());
         let live = self.link().is_some();
+        let task = self.current_task();
         (
             &self.active,
             &panel_key,
@@ -155,10 +177,12 @@ impl App {
             self.pickers.catalog.models.len(),
             self.edit.text.len(),
             self.edit.focus,
+            &task,
         )
             .hash(&mut h);
         let state = json!({
             "routed": self.active,
+            "task": task,
             "sessions": sessions,
             "models": models,
             "dark": dark,
@@ -201,6 +225,9 @@ impl App {
         if toggle || self.panel != Some(panel) {
             self.toggle_panel(panel, tx);
         }
+        if self.panel == Some(panel) {
+            self.edit.focused = false;
+        }
     }
 
     pub fn apply_plugin_actions(&mut self, tx: &mut Tx) -> bool {
@@ -214,7 +241,10 @@ impl App {
                 "toast" => self.status = s("title").map(|t| match s("description") { Some(d) => format!("{t}: {d}"), None => t }),
                 "openPanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), false, tx),
                 "togglePanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), true, tx),
-                "closePanel" => self.panel = None,
+                "closePanel" => {
+                    self.panel = None;
+                    self.plugin_field.focused = false;
+                }
                 "openDialog" => self.plugin_dialog = Some((format!("{}:{}", a.plugin, s("id").unwrap_or_default()), a.data.get("data").cloned().unwrap_or(Value::Null))),
                 "closeDialog" => self.plugin_dialog = None,
                 "newSession" => self.new_session(tx),
@@ -248,6 +278,16 @@ impl App {
                 }
                 "focus" => self.edit.focused = true,
                 "mode" => self.composer_mode = s("mode").filter(|m| !m.is_empty()),
+                "pluginField" => {
+                    let text = s("text").unwrap_or_default();
+                    let focus = a.data.get("focus").and_then(Value::as_bool).unwrap_or(true);
+                    self.plugin_field = rune::TextEdit::new(&text);
+                    self.plugin_field.focused = focus;
+                    self.plugin_field.set_caret(text.len());
+                }
+                "pluginFieldBlur" => self.plugin_field.focused = false,
+                "blurComposer" => self.edit.focused = false,
+                "refreshTask" => *self.plugin_task.borrow_mut() = None,
                 "send" => {
                     use session_view::composer::ComposerHost as _;
                     self.composer_send(tx);
@@ -277,13 +317,7 @@ impl App {
         }
     }
 
-    pub fn plugin_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.plugins.any_keys() {
-            return false;
-        }
-        if self.suggest.state.is_open() && matches!(ev.key, Key::Escape | Key::Enter | Key::Up | Key::Down | Key::Tab) {
-            return false;
-        }
+    fn key_event_data(ev: &KeyEvent) -> Option<Data> {
         let name = match &ev.key {
             Key::Text(t) => t.clone(),
             Key::Command(c) => c.to_string(),
@@ -300,22 +334,51 @@ impl App {
             Key::PageDown => "PageDown".into(),
             Key::Escape => "Escape".into(),
             Key::Tab => "Tab".into(),
-            _ => return false,
+            _ => return None,
         };
-        self.plugins.patch_composer(self.composer_json());
-        let event = Data::from_json(&json!({
+        Some(Data::from_json(&json!({
             "key": name,
             "shift": ev.mods.shift,
             "ctrl": ev.mods.ctrl,
             "alt": ev.mods.alt,
             "meta": ev.mods.logo || ev.mods.cmd && !ev.mods.ctrl,
-        }));
+        })))
+    }
+
+    pub fn plugin_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.plugins.any_keys() {
+            return false;
+        }
+        if self.suggest.state.is_open() && matches!(ev.key, Key::Escape | Key::Enter | Key::Up | Key::Down | Key::Tab) {
+            return false;
+        }
+        let Some(event) = Self::key_event_data(ev) else { return false };
+        self.plugins.patch_composer(self.composer_json());
         let handled = self.plugins.key(event);
         self.apply_plugin_actions(tx);
         if handled {
             tx.instant();
         }
         handled
+    }
+
+    pub fn plugin_panel_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if matches!(ev.key, Key::Modifier { .. }) || !self.plugins.any_panel_keys() {
+            return false;
+        }
+        let Some(key) = self.panel_key() else { return false };
+        let Some((plugin, _)) = key.split_once(':') else { return false };
+        let Some(event) = Self::key_event_data(ev) else { return false };
+        let handled = self.plugins.panel_key(plugin, event);
+        self.apply_plugin_actions(tx);
+        if handled {
+            tx.instant();
+        }
+        handled
+    }
+
+    pub fn panel_is_plugin(&self) -> bool {
+        matches!(self.panel, Some(Panel::Plugin(_, _)))
     }
 
     pub fn plugin_slash_commands(&self) -> Vec<BuiltinSlashCommand> {
@@ -369,7 +432,10 @@ fn themed(script: &rune_psychoscript::Script, name: &str, dark: bool) -> El {
 
 pub fn plugin_panel(s: &App, pi: u16) -> El {
     match s.plugins.list.get(pi as usize) {
-        Some(p) => col().key(format!("plugin-panel-{}", p.id)).w_full().grow(1.0).min_h(0.0).child(themed(&p.script, "panel", s.dark_seen.get())),
+        Some(p) => {
+            let body = crate::plugins::nodes::with_field_snapshot(s.plugin_field.clone(), || themed(&p.script, "panel", s.dark_seen.get()));
+            col().key(format!("plugin-panel-{}", p.id)).w_full().grow(1.0).min_h(0.0).child(body)
+        }
         None => el(),
     }
 }

@@ -90,6 +90,8 @@ pub struct App {
     pub plugins: crate::plugins::Plugins,
     pub plugin_dialog: Option<(String, serde_json::Value)>,
     pub composer_mode: Option<String>,
+    pub plugin_field: TextEdit,
+    pub plugin_task: std::cell::RefCell<Option<(String, serde_json::Value)>>,
     pub dictation: opencode_feature_dictation::Dictation,
     pub leader_dictate: bool,
     pub blurred: bool,
@@ -186,6 +188,8 @@ impl App {
             plugins: Default::default(),
             plugin_dialog: None,
             composer_mode: None,
+            plugin_field: TextEdit::new(""),
+            plugin_task: std::cell::RefCell::new(None),
             dictation: Default::default(),
             leader_dictate: false,
             blurred: false,
@@ -239,6 +243,7 @@ impl App {
                 let si = panels.iter().position(|p| p.id == panel).unwrap_or(0);
                 if si < panels.len() {
                     self.panel = Some(Panel::Plugin(pi as u16, si as u16));
+                    self.edit.focused = false;
                 }
             }
         }
@@ -336,7 +341,7 @@ impl App {
             self.read(Request::Session(id.to_owned()));
         }
         self.load_pending(id);
-        self.edit.focused = !self.terms.shown.contains_key(id);
+        self.edit.focused = !self.terms.shown.contains_key(id) && !matches!(self.panel, Some(Panel::Plugin(_, _)));
         if self.panel == Some(Panel::Review) {
             crate::review::open(self, tx);
         }
@@ -412,6 +417,9 @@ impl App {
         }
         if self.panel == Some(Panel::Review) {
             crate::review::open(self, tx);
+        }
+        if matches!(self.panel, Some(Panel::Plugin(_, _))) {
+            self.edit.focused = false;
         }
         tx.animated();
     }

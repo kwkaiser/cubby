@@ -1,0 +1,6 @@
+id = "task-review"
+name = "Task Review"
+version = "0.1.0"
+contract = "1.15"
+description = "Task-aware diff review with inline comments, Neovim-style keys, and jump to definition"
+entry = "init.ts"

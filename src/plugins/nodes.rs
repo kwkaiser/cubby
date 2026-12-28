@@ -1,10 +1,22 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, TextStyle, Tx, col};
+use rune::{El, Key, KeyEvent, TextEdit, TextStyle, Tx, col};
 use rune_psychoscript::{Data, NodeArgs};
 use session_view::palette::Pal;
 
 use crate::app::App;
+
+thread_local! {
+    static FIELD_SNAPSHOT: RefCell<Option<TextEdit>> = const { RefCell::new(None) };
+}
+
+pub fn with_field_snapshot<R>(edit: TextEdit, f: impl FnOnce() -> R) -> R {
+    FIELD_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(edit));
+    let out = f();
+    FIELD_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
+    out
+}
 
 fn pal(a: &NodeArgs) -> Pal {
     *session_view::palette::pal(a.dark())
@@ -58,6 +70,72 @@ pub fn markdown(a: &mut NodeArgs) -> Result<El, String> {
         return Ok(session_view::style::markdown_plugin::<App>(&p, &source, streaming, style, &[], selectable, true, Some(on_link)));
     }
     Ok(render(&p, &source, ink, width, font, selectable, streaming))
+}
+
+fn handed_key(name: &str, ev: &KeyEvent) -> bool {
+    let text_match = |want: &str| match &ev.key {
+        Key::Text(t) => t.eq_ignore_ascii_case(want),
+        Key::Command(c) => c.to_string().eq_ignore_ascii_case(want),
+        _ => false,
+    };
+    match name {
+        "Escape" | "Esc" => ev.key == Key::Escape && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd,
+        "Enter" | "Return" => ev.key == Key::Enter && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift,
+        "Mod+Enter" => ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt,
+        "Ctrl+Enter" => ev.key == Key::Enter && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt,
+        "Alt+Enter" => ev.key == Key::Enter && ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl,
+        "Mod+S" => (ev.mods.cmd || ev.key == Key::Command('s')) && text_match("s"),
+        _ => false,
+    }
+}
+
+pub fn field(a: &mut NodeArgs) -> Result<El, String> {
+    let p = pal(a);
+    let edit = FIELD_SNAPSHOT.with(|slot| slot.borrow().clone()).unwrap_or_default();
+    let font = if a.flag("mono") {
+        TextStyle::new(13.0, 440.0).mono().lh(20.0)
+    } else {
+        TextStyle::new(13.0, 440.0).lh(18.0)
+    };
+    let multiline = a.flag("multiline");
+    let read_only = a.flag("readOnly");
+    let mut input = session_view::style::field(&edit, font)
+        .key("plugin-field")
+        .label("Comment editor")
+        .placeholder(a.string("placeholder").unwrap_or_default().to_owned(), p.faint)
+        .selection_style(p.field_selection)
+        .color(p.text)
+        .read_only(read_only)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    if multiline {
+        input = input.return_inserts_newline(true).line_home_end(true);
+    }
+    let keys: Vec<String> = match a.data("keys") {
+        Some(Data::List(list)) => list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    };
+    let on_submit = a.press_later("onSubmit");
+    let on_key = a.press_later("onKey");
+    if !read_only {
+        input = input.on_edit(|app: &mut App| &mut app.plugin_field);
+        if let Some(press) = on_submit.clone() {
+            input = input.on_submit(move |app: &mut App, tx: &mut Tx| {
+                let text = app.plugin_field.text.clone();
+                press.run(app, tx, vec![("text", Data::String(text))]);
+            });
+        }
+        if !keys.is_empty() && let Some(press) = on_key {
+            input = input.on_input_key(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+                let Some(name) = keys.iter().find(|name| handed_key(name, ev)) else { return false };
+                let text = app.plugin_field.text.clone();
+                press.run(app, tx, vec![("keyName", Data::String(name.clone())), ("text", Data::String(text))]);
+                true
+            });
+        }
+    }
+    Ok(input)
 }
 
 pub fn code(a: &mut NodeArgs) -> Result<El, String> {

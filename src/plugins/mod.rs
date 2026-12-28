@@ -1,4 +1,4 @@
-mod nodes;
+pub(crate) mod nodes;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ const VIM: &[(&str, &str)] = &[
     ("init.ts", include_str!("../../plugins/vim/init.ts")),
     ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
 ];
+const TASK_REVIEW: &[(&str, &str)] = &[("init.ts", include_str!("../../plugins/task-review/init.ts"))];
 
 const CONTEXT_CATALOG: &str = include_str!("../../plugins/context/locales/en.json");
 
@@ -89,6 +90,7 @@ pub struct Plugin {
     pub panels: Vec<PanelInfo>,
     pub commands: Vec<CommandInfo>,
     pub keys: bool,
+    pub panel_keys: bool,
 }
 
 pub struct Plugins {
@@ -170,6 +172,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                 close.cursor(rune::Cursor::Pointer).on_press(|s: &mut crate::app::App, tx: &mut rune::Tx| s.dismiss_plugin_dialog(tx))
             })
         }))
+        .node(opencode_plugin_runtime::ui_nodes::node("field", nodes::field))
         .node(opencode_plugin_runtime::ui_nodes::node("markdown", nodes::markdown))
         .node(opencode_plugin_runtime::ui_nodes::node("code", nodes::code));
     opts
@@ -275,8 +278,46 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                 });
                 Ok(())
             })?;
+            let review = host.async_function("review", move |ctx, args, done| {
+                let dirs = args
+                    .first()
+                    .and_then(|v| val_to_data(ctx, *v).ok())
+                    .and_then(|d| decode_data::<Vec<String>>(&d).ok())
+                    .unwrap_or_default();
+                let mode = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_else(|| "working".into());
+                std::thread::spawn(move || {
+                    let out = crate::task_review::diff(&dirs, &mode);
+                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
+                });
+                Ok(())
+            })?;
+            let read_file = host.async_function("readFile", move |ctx, args, done| {
+                let dir = args.first().and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+                let path = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+                std::thread::spawn(move || {
+                    let out = crate::task_review::read_file(&dir, &path);
+                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
+                });
+                Ok(())
+            })?;
+            let definitions = host.async_function("definitions", move |ctx, args, done| {
+                let dirs = args
+                    .first()
+                    .and_then(|v| val_to_data(ctx, *v).ok())
+                    .and_then(|d| decode_data::<Vec<String>>(&d).ok())
+                    .unwrap_or_default();
+                let word = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+                std::thread::spawn(move || {
+                    let out = crate::task_review::definitions(&dirs, &word);
+                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
+                });
+                Ok(())
+            })?;
             let ctx = host.ctx();
             ctx.obj_set_str(obj, "request", req);
+            ctx.obj_set_str(obj, "review", review);
+            ctx.obj_set_str(obj, "readFile", read_file);
+            ctx.obj_set_str(obj, "definitions", definitions);
             host.register_module("@cubby/native", obj);
             Ok(())
         })
@@ -286,7 +327,7 @@ fn load(id: String, dir: Option<PathBuf>, mut sources: Sources, entry: String, c
     sources.insert(HOST_FILE, HOST_JS);
     let sources = sources.entry(HOST_FILE);
     let script = Script::with_options(&id, sources, options(id.clone(), entry, catalog, shared));
-    Plugin { id, dir, script, panels: Vec::new(), commands: Vec::new(), keys: false }
+    Plugin { id, dir, script, panels: Vec::new(), commands: Vec::new(), keys: false, panel_keys: false }
 }
 
 fn read_catalog(dir: &Path) -> Value {
@@ -323,6 +364,10 @@ impl Plugins {
         if !off("vim") {
             let sources = VIM.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
             self.list.push(load("vim".into(), None, sources, "init.ts".into(), json!({}), self.shared.clone()));
+        }
+        if !off("task-review") {
+            let sources = TASK_REVIEW.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
+            self.list.push(load("task-review".into(), None, sources, "init.ts".into(), json!({}), self.shared.clone()));
         }
         if let Some(root) = user_dir()
             && let Ok(read) = std::fs::read_dir(&root)
@@ -362,6 +407,7 @@ impl Plugins {
                 p.commands = decode_data(&d).unwrap_or_default();
             }
             p.keys = p.script.query("hasKeys", []).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
+            p.panel_keys = p.script.query("hasPanelKeys", []).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
         }
     }
 
@@ -423,6 +469,19 @@ impl Plugins {
 
     pub fn any_keys(&self) -> bool {
         self.list.iter().any(|p| p.keys)
+    }
+
+    pub fn panel_key(&mut self, plugin: &str, ev: Data) -> bool {
+        let Some(p) = self.list.iter().find(|p| p.id == plugin && p.panel_keys) else { return false };
+        let handled = p.script.query("panelKey", [ev]).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
+        if std::mem::take(&mut self.shared.borrow_mut().contributed) {
+            self.refresh();
+        }
+        handled
+    }
+
+    pub fn any_panel_keys(&self) -> bool {
+        self.list.iter().any(|p| p.panel_keys)
     }
 
     pub fn text_changed(&self, text: &str) {
