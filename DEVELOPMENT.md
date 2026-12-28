@@ -62,6 +62,7 @@ unchanged.
                     │
       view ─ sidebar · tabs · transcript · composer · side panel · dialogs
         ├ session-view, opencode-pickers, opencode-ui      chat, composer, pickers
+        ├ opencode-feature-find                            in-session find
         ├ opencode-feature-review / -terminal-surface       review panel, terminal tabs
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-feature-dictation                        voice dictation through Hex
@@ -127,6 +128,11 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
   async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
+- **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
+  and count bar, bound like Neovim search (`/` when not typing in the composer, `n`/`N` for next
+  and previous, `enter` to stop editing; `C-a f s` always opens it, matching `<leader>fs` live
+  grep). The keys are configurable under `[keys.find]`, and the leader binding is `find`
+  (`C-a f s`).
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
@@ -138,13 +144,13 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 `~/.config/cubby/plugins/<id>/`.
 
 Keybindings live under `[keys.<section>]` in the same file, by action id: `global`, `leader`,
-`nav`, `dialog`, `picker` and `filter`. A value is a key spec or a list of alternatives, in Rune's
-chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
+`nav`, `dialog`, `picker`, `filter` and `find`. A value is a key spec or a list of alternatives,
+in Rune's chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
 space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
 `cubby --print-keys` prints every action with its defaults, and the table itself is
 `ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
 are reported in the status line. `nav` actions work on the flat session list; `picker` binds tag
-editing, and `filter` binds the sidebar tag filter.
+editing, `filter` binds the sidebar tag filter, and `find` binds the in-session find bar.
 
 ```toml
 [keys.global]

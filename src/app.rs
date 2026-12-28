@@ -87,6 +87,8 @@ pub struct App {
     pub perm_menu: Option<String>,
     pub panel: Option<Panel>,
     pub review: opencode_feature_review::ReviewPane,
+    pub find: opencode_feature_find::Find,
+    pub find_was_open: bool,
     pub themes: crate::theme::Themes,
     pub plugins: crate::plugins::Plugins,
     pub plugin_dialog: Option<(String, serde_json::Value)>,
@@ -187,6 +189,8 @@ impl App {
             perm_menu: None,
             panel: (arg("--panel").as_deref() == Some("review")).then_some(Panel::Review),
             review: Default::default(),
+            find: Default::default(),
+            find_was_open: false,
             themes: Default::default(),
             plugins: Default::default(),
             plugin_dialog: None,
@@ -239,6 +243,7 @@ impl App {
         self.waker = Some(waker.clone());
         self.view.setup(waker.clone(), self.headless);
         self.review.set_waker(waker.clone());
+        opencode_feature_find::setup(self, waker.clone());
         self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
         if let Some(want) = arg("--panel").filter(|w| w != "review") {
             let (plugin, panel) = want.split_once(':').unwrap_or((want.as_str(), ""));
@@ -747,6 +752,18 @@ impl TimelineHost for App {
     }
     fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let _ = tx.open_url_redacted(url);
+    }
+    fn find_row_version(&self, row_key: &str) -> u64 {
+        self.find.row_version(row_key)
+    }
+    fn find_text_highlights(&self, p: &Pal, row_key: &str) -> Vec<rune::TextHighlight> {
+        self.find.text_highlights(p, row_key)
+    }
+    fn find_markdown_highlights(&self, p: &Pal, row_key: &str) -> Vec<(&[std::ops::Range<usize>], rune_kit::Highlight)> {
+        self.find.markdown_highlights(p, row_key)
+    }
+    fn find_row_hits(&self, row_key: &str) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
+        self.find.row_hits(row_key)
     }
     session_view::delegate_view_state!(view);
 }

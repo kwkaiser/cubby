@@ -71,6 +71,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .children(resize_handle(s));
     let mut layers = vec![shell];
     layers.extend(session_view::overlays(s, p, cx));
+    layers.extend(crate::find::preview_overlay(s, p));
     layers.extend(crate::suggest::overlays(s, p, cx));
     layers.extend(crate::dictation::overlay(s, p));
     layers.extend(picker_layer(s, p));
@@ -209,6 +210,7 @@ fn header(s: &App, p: &Pal) -> El {
         .center_y()
         .child(tab_strip(s, p))
         .child(el().grow(1.0))
+        .children(crate::find::bar(s, p))
         .children(s.active.as_deref().and_then(|id| s.session(id)).and_then(|i| cost_label(i.cost)).map(|c| {
             text(c).key("session-cost").font(LABEL).color(p.muted).max_lines(1)
         }))

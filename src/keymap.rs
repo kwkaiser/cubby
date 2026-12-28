@@ -12,10 +12,11 @@ pub enum Scope {
     Dialog,
     Picker,
     Filter,
+    Find,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 6] = [Scope::Global, Scope::Leader, Scope::Nav, Scope::Dialog, Scope::Picker, Scope::Filter];
+    pub const ALL: [Scope; 7] = [Scope::Global, Scope::Leader, Scope::Nav, Scope::Dialog, Scope::Picker, Scope::Filter, Scope::Find];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -25,6 +26,7 @@ impl Scope {
             Scope::Dialog => "dialog",
             Scope::Picker => "picker",
             Scope::Filter => "filter",
+            Scope::Find => "find",
         }
     }
 
@@ -36,6 +38,7 @@ impl Scope {
             Scope::Dialog => "Dialogs",
             Scope::Picker => "Tags",
             Scope::Filter => "Sidebar filter",
+            Scope::Find => "Find in session",
         }
     }
 
@@ -55,7 +58,7 @@ const fn act(scope: Scope, id: &'static str, keys: &'static [&'static str], what
     Action { scope, id, keys, what }
 }
 
-use Scope::{Dialog, Filter, Global, Leader, Nav, Picker};
+use Scope::{Dialog, Filter, Find, Global, Leader, Nav, Picker};
 
 pub const ACTIONS: &[Action] = &[
     act(Global, "leader", &["ctrl+a"], "leader"),
@@ -86,6 +89,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "close-tab", &["q"], "close terminal tab"),
     act(Leader, "rename-tab", &["r w"], "rename tab"),
     act(Leader, "steps", &["s"], "steps panel"),
+    act(Leader, "find", &["f s"], "find in session"),
     act(Leader, "cycle-detail", &["d"], "cycle timeline detail"),
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),
     act(Leader, "tag-filter", &["b t"], "sidebar tag filter"),
@@ -120,6 +124,11 @@ pub const ACTIONS: &[Action] = &[
     act(Filter, "toggle", &["tab"], "toggle tag"),
     act(Filter, "clear", &["ctrl+c"], "clear filter"),
     act(Filter, "close", &["escape", "enter"], "close"),
+    act(Find, "open", &["/"], "focus search"),
+    act(Find, "commit", &["enter"], "finish editing search"),
+    act(Find, "next", &["n"], "next match"),
+    act(Find, "previous", &["N"], "previous match"),
+    act(Find, "close", &["escape"], "close search"),
 ];
 
 #[derive(Clone, Debug, Deserialize)]

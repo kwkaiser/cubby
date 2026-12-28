@@ -10,6 +10,7 @@ mod keys;
 mod dock;
 mod events;
 mod filter;
+mod find;
 mod remote;
 mod review;
 mod plugins;
@@ -59,6 +60,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= term::poll(s, tx);
     changed |= workspace::poll_leader(s, tx);
     changed |= steps::poll(s, tx);
+    changed |= find::poll(s, tx);
     changed |= view::poll_drawer(s, tx);
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
@@ -75,7 +77,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && s.plugin_panel_key(ev, tx) {
         return true;
     }
-    workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || dictation::key(s, ev, tx) || term::key(s, ev, tx)
+    find::capture(s, ev, tx) || workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || dictation::key(s, ev, tx) || term::key(s, ev, tx)
 }
 
 fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {

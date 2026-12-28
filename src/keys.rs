@@ -189,7 +189,8 @@ fn help_card(s: &App, p: &Pal) -> El {
         .w(340.0)
         .gap(18.0)
         .child(group(p, Scope::Nav.title(), rows(s, Scope::Nav)))
-        .child(group(p, Scope::Global.title(), rows(s, Scope::Global)));
+        .child(group(p, Scope::Global.title(), rows(s, Scope::Global)))
+        .child(group(p, Scope::Find.title(), rows(s, Scope::Find)));
     let third = col()
         .w(340.0)
         .gap(18.0)

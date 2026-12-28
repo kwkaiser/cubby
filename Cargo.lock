@@ -173,6 +173,7 @@ dependencies = [
  "opencode-feature-composer-input",
  "opencode-feature-connect",
  "opencode-feature-dictation",
+ "opencode-feature-find",
  "opencode-feature-review",
  "opencode-feature-terminal-surface",
  "opencode-kernel",
@@ -841,6 +842,22 @@ dependencies = [
  "opencode-kernel",
  "opencode-ui",
  "rune",
+]
+
+[[package]]
+name = "opencode-feature-find"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/opencode?rev=d31628b0d7cfbd9cb68dad2ad7cdec9c70736371#d31628b0d7cfbd9cb68dad2ad7cdec9c70736371"
+dependencies = [
+ "memchr",
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-search",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "session-view",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ let
     dialog = "Keys shared by dialogs and lists: moving, confirming, closing.";
     picker = "Keys in the tag and workspace pickers.";
     filter = "Keys in the sidebar tag filter.";
+    find = "Keys in the in-session find bar.";
   };
 
   scopeOption =
