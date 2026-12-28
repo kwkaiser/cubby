@@ -26,7 +26,10 @@ let
     };
 
   keys = lib.filterAttrs (_: v: v != { }) cfg.keys;
-  settings = lib.recursiveUpdate cfg.settings (lib.optionalAttrs (keys != { }) { inherit keys; });
+  explicit = lib.filterAttrs (_: v: v != null) {
+    inherit (cfg) server password opencode;
+  };
+  settings = lib.recursiveUpdate cfg.settings (lib.optionalAttrs (keys != { }) { inherit keys; } // explicit);
 in
 {
   imports = [ ./dictation.nix ];
@@ -39,6 +42,33 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.cubby;
       defaultText = lib.literalExpression "cubby.packages.\${pkgs.stdenv.hostPlatform.system}.cubby";
       description = "The cubby package to install; null only writes configuration.";
+    };
+
+    server = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "http://192.168.1.10:4096";
+      description = ''
+        URL of an existing OpenCode server to connect to. When null, cubby
+        reuses its own local OpenCode server or starts one when none is
+        running.
+      '';
+    };
+
+    password = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Password for the OpenCode server configured with `server`.";
+    };
+
+    opencode = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "opencode";
+      description = ''
+        Executable cubby runs with `serve` when starting its own local OpenCode
+        server. Defaults to `opencode` on `PATH` when null.
+      '';
     };
 
     settings = lib.mkOption {

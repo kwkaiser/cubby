@@ -148,6 +148,12 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 (tags, paired servers) lives in TOML under `~/.local/state/cubby/`. User plugins load from
 `~/.config/cubby/plugins/<id>/`.
 
+By default cubby runs its own local OpenCode server: it reuses the one recorded in
+`~/.local/state/cubby/opencode.toml` if it is still answering, otherwise it starts
+`<opencode> serve --hostname 127.0.0.1 --port 0` and saves the address and password there.
+Set `server` (and `password` when needed) to connect to an existing OpenCode server instead;
+`opencode` selects the executable used for the local server.
+
 Keybindings live under `[keys.<section>]` in the same file, by action id: `global`, `leader`,
 `nav`, `dialog`, `picker`, `filter` and `find`. A value is a key spec or a list of alternatives,
 in Rune's chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
@@ -179,6 +185,8 @@ file. Only `enable` is required; `package = null` skips the install and just wri
 ```nix
 programs.cubby = {
   enable = true;
+  server = "http://192.168.1.10:4096";
+  password = "...";
   settings.remove = "delete";
   keys.global.leader = "ctrl+b";
   keys.nav.down = [ "j" "down" "ctrl+n" ];
