@@ -65,6 +65,7 @@ pub struct App {
     pub sessions_epoch: u64,
     pub active: Option<String>,
     pub transcripts: HashMap<String, Transcript>,
+    pub transcript_revs: HashMap<String, u64>,
     pub busy: HashSet<String>,
     pub unseen: HashSet<String>,
     pub edit: TextEdit,
@@ -101,6 +102,8 @@ pub struct App {
     pub sidebar_dragging: bool,
     pub steps: Option<(String, Option<String>)>,
     pub steps_open: HashSet<String>,
+    pub steps_closing: HashMap<String, f64>,
+    pub steps_cache: std::cell::RefCell<Option<crate::steps::StepsCache>>,
     pub steps_stamp: u64,
     pub detail_preset: Option<usize>,
     pub remote: crate::remote::Store,
@@ -158,6 +161,7 @@ impl App {
             sessions_epoch: 0,
             active: None,
             transcripts: HashMap::new(),
+            transcript_revs: HashMap::new(),
             busy: HashSet::new(),
             unseen: HashSet::new(),
             edit,
@@ -194,6 +198,8 @@ impl App {
             sidebar_dragging: false,
             steps: None,
             steps_open: HashSet::new(),
+            steps_closing: HashMap::new(),
+            steps_cache: std::cell::RefCell::new(None),
             steps_stamp: 0,
             detail_preset: None,
             remote: crate::remote::Store::load(),
@@ -388,8 +394,22 @@ impl App {
         self.dark_seen.set(dark);
     }
 
+    pub fn note_transcript_changed(&mut self, session: &str) {
+        let rev = self.transcript_revs.entry(session.to_owned()).or_default();
+        *rev = rev.wrapping_add(1);
+    }
+
+    pub fn transcript_rev(&self, session: &str) -> u64 {
+        self.transcript_revs.get(session).copied().unwrap_or(0)
+    }
+
     pub fn toggle_panel(&mut self, panel: Panel, tx: &mut Tx) {
+        let was_steps = self.panel == Some(Panel::Steps);
         self.panel = if self.panel == Some(panel) { None } else { Some(panel) };
+        let now_steps = self.panel == Some(Panel::Steps);
+        if was_steps || now_steps || panel == Panel::Steps {
+            self.steps_stamp = self.steps_stamp.wrapping_add(1);
+        }
         if self.panel == Some(Panel::Review) {
             crate::review::open(self, tx);
         }
@@ -492,6 +512,7 @@ impl App {
                 let session = opencode_kit::client::session_id();
                 self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
                 self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
+                self.note_transcript_changed(&session);
                 self.active = Some(session.clone());
                 crate::autotag::start(self, &session, &first_message, preferred_provider.as_deref());
                 session
@@ -499,6 +520,7 @@ impl App {
         };
         if let Some(t) = self.transcripts.get_mut(&session) {
             t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
+            self.note_transcript_changed(&session);
         }
         self.busy.insert(session.clone());
         self.drafts.remove(&session);

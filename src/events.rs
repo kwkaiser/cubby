@@ -29,7 +29,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 
 fn with_transcript(s: &mut App, session: &str, f: impl FnOnce(&mut Transcript, i64) -> bool) -> bool {
     let now = s.now_ms();
-    s.transcripts.get_mut(session).is_some_and(|t| f(t, now))
+    let changed = s.transcripts.get_mut(session).is_some_and(|t| f(t, now));
+    if changed {
+        s.note_transcript_changed(session);
+    }
+    changed
 }
 
 fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
@@ -158,6 +162,7 @@ fn messages_loaded(s: &mut App, session: String, messages: Vec<opencode_kit::mod
     let t = Transcript::new(session.clone(), messages);
     let voice = transcript_voice(&t);
     s.transcripts.insert(session.clone(), t);
+    s.note_transcript_changed(&session);
     if voice { mark_voice(s, &session) } else { false }
 }
 

@@ -101,7 +101,7 @@ fn drawer(s: &App, p: &Pal, rm: bool) -> Option<El> {
     let inner = shown.map(|shown| {
         let body = match shown {
             Panel::Review => crate::review::panel(s, p),
-            Panel::Steps => crate::steps::panel(s, p),
+            Panel::Steps => crate::steps::panel(s, p, rm),
             Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
         };
         col()

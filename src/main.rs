@@ -55,6 +55,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= review::poll(s, tx);
     changed |= term::poll(s, tx);
     changed |= workspace::poll_leader(s, tx);
+    changed |= steps::poll(s, tx);
     changed |= view::poll_drawer(s, tx);
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
