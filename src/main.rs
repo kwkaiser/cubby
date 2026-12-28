@@ -502,4 +502,112 @@ mod tests {
         s.open_tag_picker("", &mut tx);
         assert!(!on_key_capture(&mut s, &escape(), &mut tx));
     }
+
+    fn tree_keys(el: &rune::El, out: &mut Vec<String>) {
+        if let Some(k) = el.key_ref() {
+            out.push(k.to_owned());
+        }
+        for c in &el.children {
+            tree_keys(c, out);
+        }
+    }
+
+    fn render_tree(s: &mut App, pi: u16, tx: &mut Tx) -> Vec<String> {
+        s.sync_plugins(tx);
+        let el = crate::bridge::plugin_panel(s, pi);
+        let mut keys = Vec::new();
+        tree_keys(&el, &mut keys);
+        keys
+    }
+
+    #[test]
+    fn task_review_file_tree_navigates_and_collapses_directories() {
+        let root = std::env::temp_dir().join(format!("cubby-task-review-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let task = root.join("task");
+        let repo = task.join("repo");
+        std::fs::create_dir_all(repo.join("src").join("nested")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(task.join(".tmt"), "topic=t\nbase=main\nbranch=u/me/t-1\n").unwrap();
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        std::fs::write(repo.join("docs").join("c.md"), "doc\n").unwrap();
+        std::fs::write(repo.join("src").join("a.ts"), "nestedSymbol();\n").unwrap();
+        std::fs::write(repo.join("src").join("nested").join("b.ts"), "export const nestedSymbol = 2;\n").unwrap();
+
+        let mut s = app();
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_a",
+            "title": "A",
+            "location": { "directory": repo.to_string_lossy() },
+            "time": { "created": 1, "updated": 100 },
+        })));
+        s.active = Some("ses_a".into());
+        s.directory = repo.to_string_lossy().into_owned();
+        let panel = task_review_panel(&mut s);
+        let pi = match panel {
+            Panel::Plugin(pi, _) => pi,
+            _ => unreachable!(),
+        };
+        s.panel = Some(panel);
+        s.edit.focused = false;
+        let mut tx = Tx::default();
+        let mut keys = render_tree(&mut s, pi, &mut tx);
+        for _ in 0..200 {
+            if keys.iter().any(|k| k.starts_with("file-")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            keys = render_tree(&mut s, pi, &mut tx);
+        }
+        assert!(keys.iter().any(|k| k.contains("dir-") && k.contains("docs")), "{keys:?}");
+        assert!(keys.iter().any(|k| k.contains("file-") && k.contains("root.txt")), "{keys:?}");
+        assert!(keys.iter().any(|k| k.contains("file-") && k.contains("src/nested/b.ts")), "{keys:?}");
+
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Tab, mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("g".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("g".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        keys = render_tree(&mut s, pi, &mut tx);
+        assert!(keys.iter().any(|k| k.contains("dir-") && k.contains("docs")), "{keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("file-") && k.contains("docs/c.md")), "{keys:?}");
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        keys = render_tree(&mut s, pi, &mut tx);
+        assert!(keys.iter().any(|k| k.contains("file-") && k.contains("docs/c.md")), "{keys:?}");
+
+        for _ in 0..3 {
+            assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("j".into()), mods: Mods::NONE }, &mut tx));
+        }
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        keys = render_tree(&mut s, pi, &mut tx);
+        assert!(!keys.iter().any(|k| k.contains("file-") && k.contains("src/nested/b.ts")), "{keys:?}");
+        assert!(keys.iter().any(|k| k.contains("file-") && k.contains("src/a.ts")), "{keys:?}");
+
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("j".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        keys = render_tree(&mut s, pi, &mut tx);
+        assert!(keys.iter().any(|k| k == "task-review-file-header"), "{keys:?}");
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("g".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("d".into()), mods: Mods::NONE }, &mut tx));
+        for _ in 0..200 {
+            keys = render_tree(&mut s, pi, &mut tx);
+            if keys.iter().any(|k| k.contains("file-") && k.contains("src/nested/b.ts")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(keys.iter().any(|k| k.contains("file-") && k.contains("src/nested/b.ts")), "{keys:?}");
+
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Tab, mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Text("G".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.plugin_panel_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        keys = render_tree(&mut s, pi, &mut tx);
+        assert!(keys.iter().any(|k| k == "task-review-file-header"), "{keys:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

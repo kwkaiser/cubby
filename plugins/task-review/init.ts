@@ -15,6 +15,7 @@ const LINE_H = 24;
 const FILE_ROW_H = 28;
 const HUNK_H = 24;
 const FILE_HEADER_H = 36;
+const TREE_INDENT = 12;
 
 type Side = "old" | "new";
 type LineKind = "context" | "add" | "del";
@@ -75,9 +76,19 @@ interface Selection {
     visual: number | null;
 }
 
-interface FileEntry {
+interface TreeRow {
+    kind: "dir" | "file";
     worktree: string;
     path: string;
+    name: string;
+    depth: number;
+}
+
+interface DirNode {
+    name: string;
+    path: string;
+    dirs: Map<string, DirNode>;
+    files: ReviewFile[];
 }
 
 interface Editing {
@@ -111,6 +122,7 @@ interface State {
     fileCursor: number;
     worktrees: ReviewWorktree[];
     collapsed: Set<string>;
+    dirCollapsed: Set<string>;
     selected: { worktree: string; path: string } | null;
     line: number;
     col: number;
@@ -137,6 +149,7 @@ const st: State = {
     fileCursor: 0,
     worktrees: [],
     collapsed: new Set<string>(),
+    dirCollapsed: new Set<string>(),
     selected: null,
     line: 0,
     col: 0,
@@ -265,6 +278,38 @@ function toggleCollapsed(path: string): void {
     clampFileCursor();
 }
 
+function dirKey(worktree: string, dir: string): string {
+    return `${worktree}\u0000${dir}`;
+}
+
+function isDirCollapsed(worktree: string, dir: string): boolean {
+    return st.dirCollapsed.has(dirKey(worktree, dir));
+}
+
+function expandAncestors(worktree: string, path: string): void {
+    const parts = path.split("/");
+    let dir = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+        dir = dir ? `${dir}/${parts[i]}` : parts[i];
+        st.dirCollapsed.delete(dirKey(worktree, dir));
+    }
+}
+
+function toggleDir(worktree: string, dir: string): void {
+    const key = dirKey(worktree, dir);
+    const before = treeRows();
+    const prev = before.length > 0 ? before[Math.max(0, Math.min(st.fileCursor, before.length - 1))] : null;
+    const collapse = !st.dirCollapsed.has(key);
+    if (collapse) st.dirCollapsed.add(key);
+    else st.dirCollapsed.delete(key);
+    if (collapse && prev && prev.worktree === worktree && prev.path.startsWith(dir + "/")) {
+        const rows = treeRows();
+        const index = rows.findIndex((row) => row.kind === "dir" && row.worktree === worktree && row.path === dir);
+        if (index >= 0) st.fileCursor = index;
+    }
+    clampFileCursor();
+}
+
 function currentFile(): ReviewFile | null {
     if (!st.selected) return null;
     const wt = findWorktree(st.selected.worktree);
@@ -278,29 +323,80 @@ function currentLine(): DiffLine | null {
     return file.lines[Math.max(0, Math.min(st.line, file.lines.length - 1))] || null;
 }
 
-function fileEntries(): FileEntry[] {
-    const out: FileEntry[] = [];
+function baseName(path: string): string {
+    const idx = path.lastIndexOf("/");
+    return idx >= 0 ? path.slice(idx + 1) : path;
+}
+
+function compareNames(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function buildDirTree(files: ReviewFile[]): DirNode {
+    const root: DirNode = { name: "", path: "", dirs: new Map(), files: [] };
+    for (const file of files) {
+        const parts = file.path.split("/").filter((part) => part.length > 0);
+        if (parts.length === 0) continue;
+        let node = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+            const name = parts[i];
+            let child = node.dirs.get(name);
+            if (!child) {
+                child = { name, path: parts.slice(0, i + 1).join("/"), dirs: new Map(), files: [] };
+                node.dirs.set(name, child);
+            }
+            node = child;
+        }
+        node.files.push(file);
+    }
+    return root;
+}
+
+function sortedDirs(node: DirNode): DirNode[] {
+    return [...node.dirs.values()].sort((a, b) => compareNames(a.name, b.name));
+}
+
+function sortedFiles(node: DirNode): ReviewFile[] {
+    return [...node.files].sort((a, b) => compareNames(baseName(a.path), baseName(b.path)));
+}
+
+function appendTreeRows(rows: TreeRow[], worktree: string, node: DirNode, depth: number): void {
+    for (const dir of sortedDirs(node)) {
+        rows.push({ kind: "dir", worktree, path: dir.path, name: dir.name, depth });
+        if (!isDirCollapsed(worktree, dir.path)) appendTreeRows(rows, worktree, dir, depth + 1);
+    }
+    for (const file of sortedFiles(node)) {
+        rows.push({ kind: "file", worktree, path: file.path, name: baseName(file.path), depth });
+    }
+}
+
+function treeRows(): TreeRow[] {
+    const rows: TreeRow[] = [];
     for (const wt of st.worktrees) {
         if (!wt.ok || st.collapsed.has(wt.path)) continue;
-        for (const file of wt.files) out.push({ worktree: wt.path, path: file.path });
+        appendTreeRows(rows, wt.path, buildDirTree(wt.files), 0);
     }
-    return out;
+    return rows;
 }
 
 function clampFileCursor(): void {
-    const entries = fileEntries();
-    if (entries.length === 0) st.fileCursor = 0;
-    else st.fileCursor = Math.max(0, Math.min(st.fileCursor, entries.length - 1));
+    const rows = treeRows();
+    if (rows.length === 0) st.fileCursor = 0;
+    else st.fileCursor = Math.max(0, Math.min(st.fileCursor, rows.length - 1));
 }
 
 function syncFileCursor(): void {
-    const entries = fileEntries();
-    if (entries.length === 0) {
+    if (st.selected) {
+        const wt = findWorktree(st.selected.worktree);
+        if (wt && wt.ok && !st.collapsed.has(wt.path)) expandAncestors(st.selected.worktree, st.selected.path);
+    }
+    const rows = treeRows();
+    if (rows.length === 0) {
         st.fileCursor = 0;
         return;
     }
     if (st.selected) {
-        const idx = entries.findIndex((e) => e.worktree === st.selected!.worktree && e.path === st.selected!.path);
+        const idx = rows.findIndex((row) => row.kind === "file" && row.worktree === st.selected!.worktree && row.path === st.selected!.path);
         if (idx >= 0) {
             st.fileCursor = idx;
             return;
@@ -309,14 +405,14 @@ function syncFileCursor(): void {
     clampFileCursor();
 }
 
-function restoreFileCursor(prev: FileEntry | null): void {
-    const entries = fileEntries();
-    if (entries.length === 0) {
+function restoreFileCursor(prev: TreeRow | null): void {
+    const rows = treeRows();
+    if (rows.length === 0) {
         st.fileCursor = 0;
         return;
     }
     if (prev) {
-        const idx = entries.findIndex((e) => e.worktree === prev.worktree && e.path === prev.path);
+        const idx = rows.findIndex((row) => row.kind === prev.kind && row.worktree === prev.worktree && row.path === prev.path);
         if (idx >= 0) {
             st.fileCursor = idx;
             return;
@@ -437,6 +533,14 @@ export default plugin.defineWindow((ctx) => {
                 return;
             }
         }
+        const visibleFile = treeRows().find((row) => row.kind === "file");
+        if (visibleFile) {
+            st.selected = { worktree: visibleFile.worktree, path: visibleFile.path };
+            st.line = 0;
+            st.col = 0;
+            st.visualAnchor = null;
+            return;
+        }
         const visible = st.worktrees.filter((wt) => !st.collapsed.has(wt.path) && wt.files.length > 0);
         const candidates = visible.length > 0 ? visible : st.worktrees.filter((wt) => wt.files.length > 0);
         for (const wt of candidates) {
@@ -444,6 +548,7 @@ export default plugin.defineWindow((ctx) => {
             st.line = 0;
             st.col = 0;
             st.visualAnchor = null;
+            expandAncestors(wt.path, wt.files[0].path);
             return;
         }
         st.selected = null;
@@ -451,12 +556,12 @@ export default plugin.defineWindow((ctx) => {
     }
 
     function moveFileCursor(delta: number): void {
-        const entries = fileEntries();
-        if (entries.length === 0) {
+        const rows = treeRows();
+        if (rows.length === 0) {
             st.fileCursor = 0;
             return;
         }
-        st.fileCursor = Math.max(0, Math.min(st.fileCursor + delta, entries.length - 1));
+        st.fileCursor = Math.max(0, Math.min(st.fileCursor + delta, rows.length - 1));
         native.act("blurComposer", {});
     }
 
@@ -483,20 +588,30 @@ export default plugin.defineWindow((ctx) => {
         st.visualAnchor = null;
         st.pending = "";
         st.focus = "files";
+        expandAncestors(worktree, path);
         syncFileCursor();
         native.act("blurComposer", {});
         fire();
     }
 
     function openFileAtCursor(): void {
-        const entries = fileEntries();
-        if (entries.length === 0) return;
-        const idx = Math.max(0, Math.min(st.fileCursor, entries.length - 1));
-        const entry = entries[idx];
+        const rows = treeRows();
+        if (rows.length === 0) return;
+        const idx = Math.max(0, Math.min(st.fileCursor, rows.length - 1));
+        const row = rows[idx];
         st.fileCursor = idx;
-        const same = st.selected !== null && st.selected.worktree === entry.worktree && st.selected.path === entry.path;
+        if (row.kind === "dir") {
+            toggleDir(row.worktree, row.path);
+            st.visualAnchor = null;
+            st.pending = "";
+            st.message = "";
+            native.act("blurComposer", {});
+            fire();
+            return;
+        }
+        const same = st.selected !== null && st.selected.worktree === row.worktree && st.selected.path === row.path;
         if (!same) {
-            st.selected = { worktree: entry.worktree, path: entry.path };
+            st.selected = { worktree: row.worktree, path: row.path };
             st.line = 0;
             st.col = 0;
         } else {
@@ -562,8 +677,8 @@ export default plugin.defineWindow((ctx) => {
         const prevLine = prevFile && prevFile.lines.length > 0 ? prevFile.lines[Math.max(0, Math.min(st.line, prevFile.lines.length - 1))] : null;
         const prevSide = prevLine ? lineSide(prevLine) : null;
         const prevNum = prevLine && prevSide ? lineNumber(prevLine, prevSide) : null;
-        const entriesBefore = fileEntries();
-        const prevCursor = entriesBefore.length > 0 ? entriesBefore[Math.max(0, Math.min(st.fileCursor, entriesBefore.length - 1))] : null;
+        const rowsBefore = treeRows();
+        const prevCursor = rowsBefore.length > 0 ? rowsBefore[Math.max(0, Math.min(st.fileCursor, rowsBefore.length - 1))] : null;
         const prevSelected = st.selected ? { ...st.selected } : null;
         st.worktrees = next;
         let kept = false;
@@ -728,6 +843,7 @@ export default plugin.defineWindow((ctx) => {
         const file = wt.files.find((f) => f.path === j.path);
         if (!file) return;
         st.collapsed.delete(j.worktree);
+        expandAncestors(j.worktree, j.path);
         st.selected = { worktree: j.worktree, path: j.path };
         let index = file.lines.findIndex((l) => (l.newNo ?? l.oldNo) === j.line);
         if (index < 0) index = Math.max(0, Math.min(j.line - 1, file.lines.length - 1));
@@ -1008,6 +1124,7 @@ export default plugin.defineWindow((ctx) => {
             index = Math.max(0, Math.min(match.line - 1, synthetic.lines.length - 1));
         }
         st.collapsed.delete(match.worktree);
+        expandAncestors(match.worktree, match.path);
         st.selected = { worktree: match.worktree, path: match.path };
         st.line = index;
         st.col = 0;
@@ -1210,8 +1327,8 @@ export default plugin.defineWindow((ctx) => {
                 return true;
             }
             if (key === "G" || (key === "g" && shifted)) {
-                const entries = fileEntries();
-                st.fileCursor = Math.max(0, entries.length - 1);
+                const rows = treeRows();
+                st.fileCursor = Math.max(0, rows.length - 1);
                 fire();
                 return true;
             }
@@ -1868,12 +1985,140 @@ export default plugin.defineWindow((ctx) => {
         );
     }
 
+    function renderTreeNodes(view: View, wt: ReviewWorktree, node: DirNode, depth: number, indices: Map<string, number>): UiNode[] {
+        const out: UiNode[] = [];
+        for (const dir of sortedDirs(node)) {
+            const collapsed = isDirCollapsed(wt.path, dir.path);
+            const index = indices.get(`${wt.path}\u0000${dir.path}`);
+            const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
+            out.push(
+                ui.row(
+                    {
+                        key: `dir-${wt.path}-${dir.path}`,
+                        w: "full",
+                        h: FILE_ROW_H,
+                        pl: 6 + depth * TREE_INDENT,
+                        pr: 6,
+                        gap: 4,
+                        align: "center",
+                        radius: 6,
+                        fill: focused ? "accent-subtle" : undefined,
+                        role: "button",
+                        label: `${collapsed ? "Expand" : "Collapse"} ${dir.name}`,
+                        hover: "surface-hover",
+                        hoverTransition: "instant",
+                        cursor: "pointer",
+                        onPress: view.Handler(() => {
+                            native.act("blurComposer", {});
+                            toggleDir(wt.path, dir.path);
+                            fire();
+                        }),
+                    },
+                    [
+                        ui.icon(collapsed ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }),
+                        ui.text(dir.name, {
+                            size: 13,
+                            weight: "medium",
+                            color: focused ? "text-strong" : "text-chrome",
+                            grow: 1,
+                            shrink: true,
+                            minW: 0,
+                            truncate: true,
+                        }),
+                    ],
+                ),
+            );
+            if (!collapsed) {
+                out.push(
+                    ui.col(
+                        {
+                            key: `dir-children-${wt.path}-${dir.path}`,
+                            w: "full",
+                            gap: 1,
+                            enter: "fade slide-down",
+                            exit: "fade slide-up",
+                        },
+                        renderTreeNodes(view, wt, dir, depth + 1, indices),
+                    ),
+                );
+            }
+        }
+        for (const file of sortedFiles(node)) {
+            const active = st.selected !== null && st.selected.worktree === wt.path && st.selected.path === file.path;
+            const index = indices.get(`${wt.path}\u0000${file.path}`);
+            const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
+            const count = st.comments.filter((c) => c.worktree === wt.path && c.path === file.path).length;
+            const statusLetter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
+            out.push(
+                ui.row(
+                    {
+                        key: `file-${wt.path}-${file.path}`,
+                        w: "full",
+                        h: FILE_ROW_H,
+                        pl: 6 + depth * TREE_INDENT,
+                        pr: 6,
+                        gap: 4,
+                        align: "center",
+                        radius: 6,
+                        fill: focused ? "accent-subtle" : active ? "surface-selected" : undefined,
+                        hover: "surface-hover",
+                        hoverTransition: "instant",
+                        cursor: "pointer",
+                        onPress: view.Handler(() => selectFile(wt.path, file.path)),
+                    },
+                    [
+                        ui.text(statusLetter, {
+                            size: 12,
+                            weight: "medium",
+                            color: file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak",
+                            w: 10,
+                            textAlign: "center",
+                        }),
+                        ui.text(baseName(file.path), {
+                            size: 13,
+                            color: active || focused ? "text-strong" : "text-chrome",
+                            grow: 1,
+                            shrink: true,
+                            minW: 0,
+                            truncate: true,
+                        }),
+                        ui.text(count > 0 ? `●${count}` : "", {
+                            w: 18,
+                            size: 12,
+                            color: "text-interactive",
+                            tabular: true,
+                            textAlign: "end",
+                            noWrap: true,
+                        }),
+                        ui.text(`+${file.additions}`, {
+                            w: 38,
+                            size: 12,
+                            color: "status-success",
+                            tabular: true,
+                            textAlign: "end",
+                            noWrap: true,
+                        }),
+                        ui.text(`-${file.deletions}`, {
+                            w: 38,
+                            size: 12,
+                            color: "status-danger",
+                            tabular: true,
+                            textAlign: "end",
+                            noWrap: true,
+                        }),
+                    ],
+                ),
+            );
+        }
+        return out;
+    }
+
     function renderSidebar(view: View, panelWidth: number, fullscreen: boolean): UiNode {
         const width = fullscreen
             ? Math.max(160, Math.min(300, Math.round(panelWidth * 0.22)))
             : Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
         const rows: UiNode[] = [];
-        const entries = fileEntries();
+        const entries = treeRows();
         const indices = new Map<string, number>();
         for (let i = 0; i < entries.length; i++) indices.set(`${entries[i].worktree}\u0000${entries[i].path}`, i);
         for (const wt of st.worktrees) {
@@ -1936,72 +2181,18 @@ export default plugin.defineWindow((ctx) => {
                 continue;
             }
             if (collapsed) continue;
-            for (const file of wt.files) {
-                const active = st.selected !== null && st.selected.worktree === wt.path && st.selected.path === file.path;
-                const index = indices.get(`${wt.path}\u0000${file.path}`);
-                const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
-                const count = st.comments.filter((c) => c.worktree === wt.path && c.path === file.path).length;
-                const statusLetter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
-                rows.push(
-                    ui.row(
-                        {
-                            key: `file-${wt.path}-${file.path}`,
-                            w: "full",
-                            h: FILE_ROW_H,
-                            px: 6,
-                            gap: 4,
-                            align: "center",
-                            radius: 6,
-                            fill: focused ? "accent-subtle" : active ? "surface-selected" : undefined,
-                            hover: "surface-hover",
-                            hoverTransition: "instant",
-                            cursor: "pointer",
-                            onPress: view.Handler(() => selectFile(wt.path, file.path)),
-                        },
-                        [
-                            ui.text(statusLetter, {
-                                size: 12,
-                                weight: "medium",
-                                color: file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak",
-                                w: 10,
-                                textAlign: "center",
-                            }),
-                            ui.text(file.path, {
-                                size: 13,
-                                color: active || focused ? "text-strong" : "text-chrome",
-                                grow: 1,
-                                shrink: true,
-                                minW: 0,
-                                truncate: true,
-                            }),
-                            ui.text(count > 0 ? `●${count}` : "", {
-                                w: 18,
-                                size: 12,
-                                color: "text-interactive",
-                                tabular: true,
-                                textAlign: "end",
-                                noWrap: true,
-                            }),
-                            ui.text(`+${file.additions}`, {
-                                w: 38,
-                                size: 12,
-                                color: "status-success",
-                                tabular: true,
-                                textAlign: "end",
-                                noWrap: true,
-                            }),
-                            ui.text(`-${file.deletions}`, {
-                                w: 38,
-                                size: 12,
-                                color: "status-danger",
-                                tabular: true,
-                                textAlign: "end",
-                                noWrap: true,
-                            }),
-                        ],
-                    ),
-                );
-            }
+            rows.push(
+                ui.col(
+                    {
+                        key: `wt-tree-${wt.path}`,
+                        w: "full",
+                        gap: 1,
+                        enter: "fade slide-down",
+                        exit: "fade slide-up",
+                    },
+                    renderTreeNodes(view, wt, buildDirTree(wt.files), 0, indices),
+                ),
+            );
         }
         return ui.frame(
             {
