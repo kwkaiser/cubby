@@ -12,6 +12,7 @@ mod dock;
 mod events;
 mod notices;
 mod mcp;
+mod mcp_json;
 mod filter;
 mod find;
 mod remote;
@@ -71,6 +72,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= search::poll(s, tx);
     changed |= connect::poll(s, tx);
     changed |= mcp::poll(s, tx);
+    changed |= mcp_json::poll(s);
     changed |= opencode_ui::popup::poll(s, tx);
     changed |= costs::poll(s, tx);
     changed |= dictation::poll(s, now, tx);

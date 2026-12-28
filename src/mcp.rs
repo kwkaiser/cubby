@@ -125,6 +125,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut refresh_catalogs = false;
     while let Ok(reply) = s.mcp.replies.1.try_recv() {
         refresh_catalogs |= matches!(&reply, McpReply::ToggleSettled { .. } | McpReply::SignInSynced { .. });
+        crate::mcp_json::observe_reply(s, &reply);
         mcp::apply_reply_on(s, &ServerKey::sidecar(), reply, tx);
         changed = true;
     }

@@ -1,0 +1,877 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use opencode_kit::integration::with_location_query;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::app::App;
+
+type Env = BTreeMap<String, String>;
+type Configs = BTreeMap<String, Value>;
+
+struct Reply {
+    dir: String,
+    old: Configs,
+    target: Configs,
+    error: Option<String>,
+}
+
+enum Op {
+    Put { name: String, config: Value },
+    Delete(String),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Overrides {
+    #[serde(default)]
+    disabled: Vec<String>,
+}
+
+pub struct State {
+    applied: HashMap<String, Configs>,
+    in_flight: HashSet<String>,
+    active: Option<String>,
+    live: bool,
+    next_scan: f64,
+    last_error: Option<String>,
+    disabled: BTreeSet<String>,
+    replies: (Sender<Reply>, Receiver<Reply>),
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            applied: HashMap::new(),
+            in_flight: HashSet::new(),
+            active: None,
+            live: false,
+            next_scan: 0.0,
+            last_error: None,
+            disabled: BTreeSet::new(),
+            replies: channel(),
+        }
+    }
+}
+
+impl State {
+    pub fn load() -> Self {
+        let mut state = Self::default();
+        if let Some(path) = state_path() {
+            state.load_from(&path);
+        }
+        state
+    }
+
+    fn load_from(&mut self, path: &Path) {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(file) = toml::from_str::<Overrides>(&text)
+        {
+            self.disabled = file.disabled.into_iter().collect();
+        }
+    }
+
+    fn save(&self) {
+        if let Some(path) = state_path() {
+            self.save_to(&path);
+        }
+    }
+
+    fn save_to(&self, path: &Path) {
+        let file = Overrides { disabled: self.disabled.iter().cloned().collect() };
+        let Ok(body) = toml::to_string_pretty(&file) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(path, body);
+    }
+
+    fn set_disabled(&mut self, name: &str, disabled: bool) {
+        let changed = if disabled { self.disabled.insert(name.to_owned()) } else { self.disabled.remove(name) };
+        if changed {
+            self.save();
+        }
+    }
+}
+
+fn state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("cubby/mcp.toml"))
+}
+
+fn override_from_reply(reply: &opencode_feature_mcp::McpReply) -> Option<(String, bool)> {
+    use opencode_feature_mcp::{McpReply, ToggleOutcome};
+    let McpReply::ToggleSettled { toggle, outcome: ToggleOutcome::Listed { list, .. } } = reply else { return None };
+    if toggle.sign_out {
+        return None;
+    }
+    let server = list.iter().find(|s| s.name == toggle.name)?;
+    let disabled = matches!(server.status, opencode_kit::integration::McpStatus::Disabled);
+    Some((toggle.name.clone(), disabled))
+}
+
+pub fn observe_reply(s: &mut App, reply: &opencode_feature_mcp::McpReply) {
+    if let Some((name, disabled)) = override_from_reply(reply) {
+        s.mcp_json.set_disabled(&name, disabled);
+    }
+}
+
+fn apply_overrides(configs: &mut Configs, disabled: &BTreeSet<String>) {
+    for (name, config) in configs.iter_mut() {
+        if disabled.contains(name)
+            && let Some(obj) = config.as_object_mut()
+        {
+            obj.insert("disabled".into(), json!(true));
+        }
+    }
+}
+
+fn reset(state: &mut State) {
+    state.applied.clear();
+    state.in_flight.clear();
+    state.active = None;
+    state.live = false;
+    state.next_scan = 0.0;
+}
+
+pub fn invalidate(s: &mut App) {
+    reset(&mut s.mcp_json);
+}
+
+pub fn location_shutdown(s: &mut App, dir: &str) {
+    s.mcp_json.applied.remove(dir);
+    if s.mcp_json.active.as_deref() == Some(dir) {
+        s.mcp_json.active = None;
+        s.mcp_json.next_scan = 0.0;
+    }
+}
+
+fn active_directory(s: &App) -> String {
+    s.active.as_deref().and_then(|id| s.session_dir(id)).unwrap_or_else(|| s.directory.clone())
+}
+
+pub fn poll(s: &mut App) -> bool {
+    let mut changed = false;
+    while let Ok(reply) = s.mcp_json.replies.1.try_recv() {
+        s.mcp_json.in_flight.remove(&reply.dir);
+        if let Some(error) = reply.error {
+            if s.mcp_json.applied.get(&reply.dir) == Some(&reply.target) {
+                s.mcp_json.applied.insert(reply.dir.clone(), reply.old);
+            }
+            s.mcp_json.next_scan = s.mcp_json.next_scan.max(s.clock + 2.0);
+            if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
+                s.status = Some(format!("MCP .mcp.json: {error}"));
+                s.mcp_json.last_error = Some(error);
+                changed = true;
+            }
+        }
+    }
+
+    let link = s.link().map(|l| (l.server.clone(), l.server.is_local()));
+    let Some((server, local)) = link else {
+        if s.mcp_json.live {
+            reset(&mut s.mcp_json);
+        }
+        return changed;
+    };
+    if !local {
+        if s.mcp_json.live {
+            reset(&mut s.mcp_json);
+        }
+        return changed;
+    }
+    if !s.mcp_json.live {
+        reset(&mut s.mcp_json);
+        s.mcp_json.live = true;
+    }
+
+    let dir = active_directory(s);
+    if dir.is_empty() {
+        return changed;
+    }
+    let switched = s.mcp_json.active.as_deref() != Some(dir.as_str());
+    if !switched && s.clock < s.mcp_json.next_scan {
+        return changed;
+    }
+    s.mcp_json.active = Some(dir.clone());
+    s.mcp_json.next_scan = s.clock + 1.0;
+    if s.mcp_json.in_flight.contains(&dir) {
+        return changed;
+    }
+
+    let mut target = match load_directory(&dir) {
+        Ok(target) => target,
+        Err(error) => {
+            if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
+                s.status = Some(format!("MCP .mcp.json: {error}"));
+                s.mcp_json.last_error = Some(error);
+                changed = true;
+            }
+            return changed;
+        }
+    };
+    apply_overrides(&mut target, &s.mcp_json.disabled);
+    s.mcp_json.last_error = None;
+    let old = s.mcp_json.applied.get(&dir).cloned().unwrap_or_default();
+    if old == target {
+        return changed;
+    }
+    let ops = diff(&old, &target);
+    s.mcp_json.applied.insert(dir.clone(), target.clone());
+    if ops.is_empty() {
+        return changed;
+    }
+    s.mcp_json.in_flight.insert(dir.clone());
+    let replies = s.mcp_json.replies.0.clone();
+    let waker = s.waker.clone();
+    let job_dir = dir.clone();
+    let job_old = old;
+    let job_target = target;
+    let _ = opencode_kit::async_task::spawn_async("cubby-mcp-json", async move {
+        let mut error = None;
+        for op in ops {
+            match op {
+                Op::Delete(name) => {
+                    let path = mcp_path(&name, &job_dir);
+                    let _ = server.call_within("DELETE", &path, None, Duration::from_secs(15)).await;
+                }
+                Op::Put { name, config } => {
+                    let path = mcp_path(&name, &job_dir);
+                    let body = json!({ "config": config });
+                    if let Err(e) = server.call_within("PUT", &path, Some(body), Duration::from_secs(30)).await {
+                        error = Some(format!("{name}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = replies.send(Reply { dir: job_dir, old: job_old, target: job_target, error });
+        if let Some(w) = waker {
+            w();
+        }
+    });
+    changed
+}
+
+fn mcp_path(name: &str, dir: &str) -> String {
+    let path = format!("/api/experimental/mcp/{}", encode_component(name));
+    with_location_query(&path, Some(dir))
+}
+
+fn encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn diff(old: &Configs, target: &Configs) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for name in old.keys() {
+        if !target.contains_key(name) {
+            ops.push(Op::Delete(name.clone()));
+        }
+    }
+    for (name, config) in target {
+        if old.get(name) != Some(config) {
+            ops.push(Op::Put { name: name.clone(), config: config.clone() });
+        }
+    }
+    ops
+}
+
+fn load_directory(dir: &str) -> Result<Configs, String> {
+    let base = std::env::vars().collect();
+    load_directory_with_env(dir, &base)
+}
+
+fn load_directory_with_env(dir: &str, base: &Env) -> Result<Configs, String> {
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        return Ok(Configs::new());
+    }
+    let mut chain = Vec::new();
+    let mut current = Some(root.to_path_buf());
+    while let Some(path) = current {
+        chain.push(path.clone());
+        current = path.parent().map(Path::to_path_buf);
+    }
+    chain.reverse();
+    let mut env = base.clone();
+    let mut file_env = Env::new();
+    let mut configs = Configs::new();
+    for dir in chain {
+        for name in [".env", ".env.mcp"] {
+            if let Ok(text) = fs::read_to_string(dir.join(name)) {
+                for (key, value) in parse_dotenv(&text, &mut env) {
+                    file_env.insert(key, value);
+                }
+            }
+        }
+        if dir.join(".mcp.json").is_file() {
+            let entries = parse_mcp_file(&dir, &env, &file_env)?;
+            configs.extend(entries);
+        }
+    }
+    Ok(configs)
+}
+
+fn parse_mcp_file(dir: &Path, env: &Env, file_env: &Env) -> Result<Configs, String> {
+    let path = dir.join(".mcp.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{}: missing mcpServers", path.display()))?;
+    let mut out = Configs::new();
+    for (name, raw) in servers {
+        if name.is_empty() {
+            continue;
+        }
+        let config = convert_server(raw, env, file_env, dir).map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+        if let Some(config) = config {
+            out.insert(name.clone(), config);
+        }
+    }
+    Ok(out)
+}
+
+fn convert_server(raw: &Value, env: &Env, file_env: &Env, dir: &Path) -> Result<Option<Value>, String> {
+    let obj = raw.as_object().ok_or("server config must be an object")?;
+    let mut cfg = Map::new();
+    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        cfg.insert("type".into(), json!("remote"));
+        cfg.insert("url".into(), json!(expand(url, env)));
+        if let Some(headers) = obj.get("headers") {
+            let headers = headers.as_object().ok_or("headers must be an object")?;
+            let mut out = Map::new();
+            for (key, value) in headers {
+                let value = value.as_str().ok_or("header values must be strings")?;
+                out.insert(key.clone(), json!(expand(value, env)));
+            }
+            cfg.insert("headers".into(), Value::Object(out));
+        }
+    } else {
+        let command = obj.get("command").and_then(Value::as_str).ok_or("missing command or url")?;
+        let mut parts = vec![json!(expand(command, env))];
+        if let Some(args) = obj.get("args") {
+            let args = args.as_array().ok_or("args must be an array")?;
+            for arg in args {
+                let arg = arg.as_str().ok_or("args must contain strings")?;
+                parts.push(json!(expand(arg, env)));
+            }
+        }
+        cfg.insert("type".into(), json!("local"));
+        cfg.insert("command".into(), Value::Array(parts));
+        let cwd = obj.get("cwd").and_then(Value::as_str).map(|s| expand(s, env)).unwrap_or_default();
+        let cwd = if cwd.is_empty() {
+            dir.to_path_buf()
+        } else {
+            let path = PathBuf::from(&cwd);
+            if path.is_absolute() { path } else { dir.join(path) }
+        };
+        cfg.insert("cwd".into(), json!(cwd.to_string_lossy()));
+        let mut environment = Map::new();
+        for (key, value) in file_env {
+            environment.insert(key.clone(), json!(value));
+        }
+        if let Some(extra) = obj.get("env") {
+            let extra = extra.as_object().ok_or("env must be an object")?;
+            for (key, value) in extra {
+                let value = value.as_str().ok_or("env values must be strings")?;
+                environment.insert(key.clone(), json!(expand(value, env)));
+            }
+        }
+        if !environment.is_empty() {
+            cfg.insert("environment".into(), Value::Object(environment));
+        }
+    }
+    if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
+        cfg.insert("disabled".into(), json!(disabled));
+    }
+    Ok(Some(Value::Object(cfg)))
+}
+
+fn parse_dotenv(text: &str, env: &mut Env) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let raw = lines[index];
+        index += 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            continue;
+        }
+        let mut value = value.trim_start();
+        let parsed = if let Some(rest) = value.strip_prefix('\'') {
+            let mut body = String::new();
+            let mut rest = rest;
+            loop {
+                if let Some(end) = rest.find('\'') {
+                    body.push_str(&rest[..end]);
+                    break;
+                }
+                body.push_str(rest);
+                if index >= lines.len() {
+                    break;
+                }
+                body.push('\n');
+                rest = lines[index];
+                index += 1;
+            }
+            body
+        } else if let Some(mut rest) = value.strip_prefix('"') {
+            let mut body = String::new();
+            loop {
+                let mut chars = rest.chars().peekable();
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('n') => body.push('\n'),
+                            Some('r') => body.push('\r'),
+                            Some('t') => body.push('\t'),
+                            Some('\\') => body.push('\\'),
+                            Some('"') => body.push('"'),
+                            Some('$') => {
+                                body.push('\\');
+                                body.push('$');
+                            }
+                            Some(other) => body.push(other),
+                            None => body.push('\\'),
+                        }
+                    } else if ch == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        body.push(ch);
+                    }
+                }
+                if closed || index >= lines.len() {
+                    break;
+                }
+                body.push('\n');
+                rest = lines[index];
+                index += 1;
+            }
+            expand_vars(&body, env, true)
+        } else {
+            value = value.trim();
+            let mut cut = value.len();
+            for (i, ch) in value.char_indices() {
+                if ch == '#' && (i == 0 || value[..i].ends_with(|c: char| c.is_whitespace())) {
+                    cut = i;
+                    break;
+                }
+            }
+            let body = value[..cut].trim_end();
+            expand_vars(body, env, true)
+        };
+        env.insert(key.to_owned(), parsed.clone());
+        out.push((key.to_owned(), parsed));
+    }
+    out
+}
+
+fn expand(input: &str, env: &Env) -> String {
+    expand_vars(input, env, false)
+}
+
+fn expand_vars(input: &str, env: &Env, bare: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(end) = closing_brace(input, i + 2) {
+                    let inner = &input[i + 2..end];
+                    if let Some(value) = eval_braced(inner, env) {
+                        out.push_str(&value);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            } else if bare && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                let mut end = i + 2;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                let name = &input[i + 1..end];
+                if let Some(value) = env.get(name) {
+                    out.push_str(value);
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn closing_brace(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn eval_braced(inner: &str, env: &Env) -> Option<String> {
+    if let Some((name, default)) = inner.split_once(":-") {
+        if !valid_name(name) {
+            return None;
+        }
+        return Some(match env.get(name) {
+            Some(value) if !value.is_empty() => value.clone(),
+            _ => expand(default, env),
+        });
+    }
+    if let Some((name, default)) = inner.split_once('-') {
+        if !valid_name(name) {
+            return None;
+        }
+        return Some(match env.get(name) {
+            Some(value) => value.clone(),
+            None => expand(default, env),
+        });
+    }
+    if !valid_name(inner) {
+        return None;
+    }
+    Some(env.get(inner).cloned().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubby-mcp-json-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> Env {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn substitutes_braced_variables_and_defaults() {
+        let env = env_map(&[("TOKEN", "secret"), ("EMPTY", "")]);
+        assert_eq!(expand("${TOKEN}", &env), "secret");
+        assert_eq!(expand("${MISSING}", &env), "");
+        assert_eq!(expand("${MISSING:-fallback}", &env), "fallback");
+        assert_eq!(expand("${EMPTY:-fallback}", &env), "fallback");
+        assert_eq!(expand("${EMPTY-fallback}", &env), "");
+        assert_eq!(expand("${MISSING-fallback}", &env), "fallback");
+        assert_eq!(expand("${TOKEN:-fallback}", &env), "secret");
+        assert_eq!(expand("${A:-${TOKEN}}", &env_map(&[("TOKEN", "secret")])), "secret");
+        assert_eq!(expand("\\${TOKEN}", &env), "${TOKEN}");
+        assert_eq!(expand("$TOKEN", &env), "$TOKEN");
+    }
+
+    #[test]
+    fn parses_dotenv_quotes_comments_and_references() {
+        let mut env = env_map(&[("BASE", "root")]);
+        let entries = parse_dotenv(
+            "export A=one\nB=\"two words\" # ignored\nC='${A} literal'\nD=${A}-${BASE} # comment\n# comment\nEMPTY=\nE=\"line\\nbreak\"\nF='single # hash'\nG=hash#tag\nH=\"escaped \\$BASE\"\n",
+            &mut env,
+        );
+        let map: Env = entries.into_iter().collect();
+        assert_eq!(map["A"], "one");
+        assert_eq!(map["B"], "two words");
+        assert_eq!(map["C"], "${A} literal");
+        assert_eq!(map["D"], "one-root");
+        assert_eq!(map["EMPTY"], "");
+        assert_eq!(map["E"], "line\nbreak");
+        assert_eq!(map["F"], "single # hash");
+        assert_eq!(map["G"], "hash#tag");
+        assert_eq!(map["H"], "escaped $BASE");
+        assert_eq!(env["A"], "one");
+        assert_eq!(env["BASE"], "root");
+    }
+
+    #[test]
+    fn loads_ancestor_configs_with_env_substitution() {
+        let root = temp_dir("ancestors");
+        let repo = root.join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join(".env"), "PARENT_ONLY=from-parent\nSHARED=parent\n").unwrap();
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"shared":{"url":"${PARENT_ONLY}"},"gone":{"url":"http://old"}}}"#,
+        )
+        .unwrap();
+        fs::write(repo.join(".env"), "SHARED=repo\n").unwrap();
+        fs::write(repo.join(".env.mcp"), "SECRET=\"s3cr3t\"\nFALLBACK=unused\n").unwrap();
+        fs::write(
+            repo.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "shared": {
+                        "type": "http",
+                        "url": "${SHARED_URL:-http://127.0.0.1:8080/api/mcp}",
+                        "headers": {"Authorization": "Bearer ${SECRET}", "X-Fallback": "${MISSING:-ok}"}
+                    },
+                    "local": {
+                        "command": "tool",
+                        "args": ["--token", "${SECRET}", "--shared", "${SHARED}"],
+                        "env": {"TOKEN": "${SECRET}", "PARENT": "${PARENT_ONLY}", "LITERAL": "${SHARED}"}
+                    },
+                    "custom": {
+                        "command": "run",
+                        "cwd": "inner",
+                        "args": ["${FALLBACK-fallback}"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let base = env_map(&[]);
+        let configs = load_directory_with_env(sub.to_str().unwrap(), &base).unwrap();
+        assert_eq!(configs.len(), 4);
+        assert_eq!(configs["gone"]["url"], "http://old");
+        assert_eq!(configs["shared"]["type"], "remote");
+        assert_eq!(configs["shared"]["url"], "http://127.0.0.1:8080/api/mcp");
+        assert_eq!(configs["shared"]["headers"]["Authorization"], "Bearer s3cr3t");
+        assert_eq!(configs["shared"]["headers"]["X-Fallback"], "ok");
+        assert_eq!(configs["local"]["type"], "local");
+        assert_eq!(configs["local"]["command"], json!(["tool", "--token", "s3cr3t", "--shared", "repo"]));
+        assert_eq!(configs["local"]["cwd"], json!(repo.to_string_lossy()));
+        assert_eq!(configs["local"]["environment"]["TOKEN"], "s3cr3t");
+        assert_eq!(configs["local"]["environment"]["PARENT"], "from-parent");
+        assert_eq!(configs["local"]["environment"]["LITERAL"], "repo");
+        assert_eq!(configs["local"]["environment"]["SHARED"], "repo");
+        assert_eq!(configs["custom"]["command"], json!(["run", "unused"]));
+        assert_eq!(configs["custom"]["cwd"], json!(repo.join("inner").to_string_lossy()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn diffs_removed_changed_and_added_servers() {
+        let mut old = Configs::new();
+        old.insert("same".into(), json!({"type": "remote", "url": "a"}));
+        old.insert("removed".into(), json!({"type": "remote", "url": "b"}));
+        old.insert("changed".into(), json!({"type": "remote", "url": "c"}));
+        let mut target = Configs::new();
+        target.insert("same".into(), json!({"type": "remote", "url": "a"}));
+        target.insert("changed".into(), json!({"type": "remote", "url": "d"}));
+        target.insert("added".into(), json!({"type": "remote", "url": "e"}));
+        let ops = diff(&old, &target);
+        assert_eq!(ops.len(), 3);
+        assert!(matches!(&ops[0], Op::Delete(name) if name == "removed"));
+        let puts: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Put { name, .. } => Some(name.as_str()),
+                Op::Delete(_) => None,
+            })
+            .collect();
+        assert_eq!(puts, vec!["added", "changed"]);
+        assert!(diff(&target, &target).is_empty());
+    }
+
+    #[test]
+    fn encodes_path_segments_and_location_queries() {
+        assert_eq!(encode_component("MCP Neovim Server"), "MCP%20Neovim%20Server");
+        let path = mcp_path("a b", "/tmp/my dir");
+        assert_eq!(path, "/api/experimental/mcp/a%20b?location%5Bdirectory%5D=%2Ftmp%2Fmy%20dir");
+    }
+
+    #[test]
+    fn ignores_non_matching_servers_and_errors() {
+        assert!(convert_server(&json!({"type": "http"}), &Env::new(), &Env::new(), Path::new("/tmp")).is_err());
+        assert!(convert_server(&json!("nope"), &Env::new(), &Env::new(), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn load_directory_is_empty_without_file() {
+        let root = temp_dir("empty");
+        assert!(load_directory(root.to_str().unwrap()).unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).unwrap();
+            if n == 0 {
+                break buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(buf.len());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok()).flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + length {
+            let n = stream.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + length)]).to_string();
+        let line = headers.lines().next().unwrap_or("").to_owned();
+        (line, body)
+    }
+
+    #[test]
+    fn sync_puts_servers_for_active_directory() {
+        use std::io::Write as _;
+        let root = temp_dir("sync");
+        fs::write(root.join(".env.mcp"), "TOKEN=s3cr3t\n").unwrap();
+        fs::write(root.join(".mcp.json"), r#"{"mcpServers":{"docs":{"url":"https://example.test/${TOKEN}"}}}"#).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, body) = read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send((line, body));
+        });
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.mcp_json = State::default();
+        s.mcp_json.disabled.insert("docs".into());
+        let root_text = root.to_string_lossy().into_owned();
+        s.directory = root_text.clone();
+        let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let (_inbox_tx, inbox) = channel();
+        s.conn = crate::app::Conn::Live(crate::app::Link {
+            server: opencode_kit::client::Server::anonymous(&format!("http://{addr}")),
+            reads,
+            writes,
+            inbox,
+        });
+        s.clock = 1.0;
+        poll(&mut s);
+        let (line, body) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert!(
+            line.starts_with(&format!("PUT /api/experimental/mcp/docs?location%5Bdirectory%5D={}", encode_component(&root_text))),
+            "{line}"
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["config"]["type"], "remote");
+        assert_eq!(body["config"]["url"], "https://example.test/s3cr3t");
+        assert_eq!(body["config"]["disabled"], true);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn manual_overrides_disable_matching_servers() {
+        let mut configs = Configs::new();
+        configs.insert("docs".into(), json!({"type": "remote", "url": "https://docs"}));
+        configs.insert("local".into(), json!({"type": "local", "command": ["tool"]}));
+        configs.insert("pinned".into(), json!({"type": "remote", "url": "https://pinned", "disabled": false}));
+        let disabled: BTreeSet<String> = ["docs".to_owned(), "pinned".to_owned()].into_iter().collect();
+        apply_overrides(&mut configs, &disabled);
+        assert_eq!(configs["docs"]["disabled"], true);
+        assert_eq!(configs["pinned"]["disabled"], true);
+        assert!(configs["local"].get("disabled").is_none());
+    }
+
+    #[test]
+    fn override_state_round_trips() {
+        let root = temp_dir("overrides");
+        let path = root.join("mcp.toml");
+        let mut state = State::default();
+        state.disabled.insert("docs".into());
+        state.disabled.insert("grafana".into());
+        state.save_to(&path);
+        let mut loaded = State::default();
+        loaded.load_from(&path);
+        assert_eq!(loaded.disabled, state.disabled);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn toggle_replies_update_manual_overrides() {
+        use opencode_feature_mcp::{McpReply, Toggle, ToggleOutcome};
+        use opencode_kit::integration::{McpServer, McpStatus};
+        use opencode_kit::servers::ServerKey;
+        use rune::machine::Attempt;
+        let reply = |status: McpStatus| McpReply::ToggleSettled {
+            toggle: Toggle {
+                sign_out: false,
+                server: ServerKey::sidecar(),
+                dir: "/tmp".into(),
+                name: "docs".into(),
+                attempt: Attempt(0),
+            },
+            outcome: ToggleOutcome::Listed {
+                list: vec![McpServer { name: "docs".into(), status, integration: None }],
+                started: None,
+            },
+        };
+        assert_eq!(override_from_reply(&reply(McpStatus::Disabled)), Some(("docs".into(), true)));
+        assert_eq!(override_from_reply(&reply(McpStatus::Connected)), Some(("docs".into(), false)));
+        assert_eq!(override_from_reply(&reply(McpStatus::Pending)), Some(("docs".into(), false)));
+    }
+}
