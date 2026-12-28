@@ -85,6 +85,7 @@ pub struct App {
     pub replying: HashSet<String>,
     pub perm_menu: Option<String>,
     pub panel: Option<Panel>,
+    pub panel_fullscreen: bool,
     pub find: opencode_feature_find::Find,
     pub find_was_open: bool,
     pub themes: crate::theme::Themes,
@@ -215,6 +216,7 @@ impl App {
             replying: HashSet::new(),
             perm_menu: None,
             panel: None,
+            panel_fullscreen: false,
             find: Default::default(),
             find_was_open: false,
             themes: Default::default(),
@@ -439,9 +441,38 @@ impl App {
         Some(Panel::Plugin(pi as u16, si as u16))
     }
 
+    pub fn panel_fullscreen(&self) -> bool {
+        self.panel.is_some() && self.panel_fullscreen
+    }
+
+    pub fn toggle_panel_fullscreen(&mut self, tx: &mut Tx) {
+        if self.panel.is_none() {
+            return;
+        }
+        self.panel_fullscreen = !self.panel_fullscreen;
+        if self.panel_fullscreen {
+            self.edit.focused = false;
+        }
+        tx.instant();
+    }
+
     pub fn toggle_review(&mut self, tx: &mut Tx) {
         if let Some(panel) = self.review_panel() {
             self.toggle_panel(panel, tx);
+        }
+    }
+
+    pub fn toggle_review_fullscreen(&mut self, tx: &mut Tx) {
+        let Some(panel) = self.review_panel() else { return };
+        if self.panel == Some(panel) {
+            self.toggle_panel_fullscreen(tx);
+            return;
+        }
+        self.toggle_panel(panel, tx);
+        if self.panel == Some(panel) {
+            self.panel_fullscreen = true;
+            self.edit.focused = false;
+            tx.instant();
         }
     }
 
@@ -508,6 +539,7 @@ impl App {
     pub fn toggle_panel(&mut self, panel: Panel, tx: &mut Tx) {
         let was_steps = self.panel == Some(Panel::Steps);
         self.panel = if self.panel == Some(panel) { None } else { Some(panel) };
+        self.panel_fullscreen = false;
         let now_steps = self.panel == Some(Panel::Steps);
         if was_steps || now_steps || panel == Panel::Steps {
             self.steps_stamp = self.steps_stamp.wrapping_add(1);
@@ -1286,5 +1318,36 @@ mod tests {
         s.set_panel_width(700.0);
         assert_eq!(s.panel_width(), 700.0);
         assert_eq!(s.tags.panel_width, Some(700.0));
+    }
+
+    #[test]
+    fn panel_fullscreen_follows_panel_lifecycle() {
+        let mut s = app(&[]);
+        let mut tx = Tx::default();
+        let panel = Panel::Plugin(0, 0);
+        assert!(!s.panel_fullscreen());
+        s.toggle_panel_fullscreen(&mut tx);
+        assert!(!s.panel_fullscreen());
+        s.toggle_panel(panel, &mut tx);
+        assert_eq!(s.panel, Some(panel));
+        assert!(!s.panel_fullscreen());
+        s.edit.focused = true;
+        s.toggle_panel_fullscreen(&mut tx);
+        assert!(s.panel_fullscreen());
+        assert!(!s.edit.focused);
+        s.toggle_panel_fullscreen(&mut tx);
+        assert!(!s.panel_fullscreen());
+        s.toggle_panel_fullscreen(&mut tx);
+        s.toggle_panel(panel, &mut tx);
+        assert_eq!(s.panel, None);
+        assert!(!s.panel_fullscreen());
+        s.panel = Some(panel);
+        s.panel_fullscreen = true;
+        s.toggle_panel(Panel::Steps, &mut tx);
+        assert_eq!(s.panel, Some(Panel::Steps));
+        assert!(!s.panel_fullscreen());
+        s.panel = None;
+        s.panel_fullscreen = true;
+        assert!(!s.panel_fullscreen());
     }
 }

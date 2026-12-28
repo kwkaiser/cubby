@@ -1015,6 +1015,10 @@ export default plugin.defineWindow((ctx) => {
             flush(false);
             return true;
         }
+        if (key === "z") {
+            native.act("togglePanelFullscreen", {});
+            return true;
+        }
         if (key === "q") {
             abort(true);
             return true;
@@ -1024,7 +1028,7 @@ export default plugin.defineWindow((ctx) => {
             return true;
         }
         if (key === "?") {
-            st.message = "j/k move · gg/G · v range · c comment · d delete · gd definition · r c/d/C/r/l/h · q abort · Q submit";
+            st.message = "j/k move · gg/G · v range · c comment · d delete · gd definition · r c/d/C/r/l/h · z fullscreen · q abort · Q submit";
             fire();
             return true;
         }
@@ -1452,11 +1456,13 @@ export default plugin.defineWindow((ctx) => {
                 ),
             );
             const seen = new Set<number>();
+            const seenLines = new Set<number>();
             for (const [line, index] of [
                 [row.left, row.leftIndex] as [DiffLine | null, number | null],
                 [row.right, row.rightIndex] as [DiffLine | null, number | null],
             ]) {
-                if (!line || index === null) continue;
+                if (!line || index === null || seenLines.has(index)) continue;
+                seenLines.add(index);
                 for (const comment of commentsOnLine(file, line)) {
                     if (seen.has(comment.id)) continue;
                     seen.add(comment.id);
@@ -1470,7 +1476,7 @@ export default plugin.defineWindow((ctx) => {
         return ui.col({ key: "review-file-lines-split", w: "full", gap: 0 }, children);
     }
 
-    function renderHeader(view: View, task: CubbyTask | null): UiNode {
+    function renderHeader(view: View, task: CubbyTask | null, fullscreen: boolean): UiNode {
         const fileCount = st.worktrees.reduce((n, w) => n + w.files.length, 0);
         const additions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.additions, 0), 0);
         const deletions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.deletions, 0), 0);
@@ -1553,14 +1559,19 @@ export default plugin.defineWindow((ctx) => {
                         st.highlight = !st.highlight;
                         fire();
                     }, st.highlight),
+                    chip("fullscreen-toggle", fullscreen ? "Exit full screen" : "Full screen", () => {
+                        native.act("togglePanelFullscreen", {});
+                    }, fullscreen),
                 ]),
                 st.message ? ui.text(st.message, { key: "task-review-message", ...T_SMALL, wrap: true }) : null,
             ],
         );
     }
 
-    function renderSidebar(view: View, panelWidth: number): UiNode {
-        const width = Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
+    function renderSidebar(view: View, panelWidth: number, fullscreen: boolean): UiNode {
+        const width = fullscreen
+            ? Math.max(160, Math.min(300, Math.round(panelWidth * 0.22)))
+            : Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
         const rows: UiNode[] = [];
         for (const wt of st.worktrees) {
             rows.push(
@@ -1720,6 +1731,7 @@ export default plugin.defineWindow((ctx) => {
             const task = state.task || null;
             void load(task);
             const file = currentFile();
+            const fullscreen = !!state.panelFullscreen;
             const panelWidth = typeof props.width === "number" && props.width > 0 ? props.width : 640;
             const body =
                 !task || task.worktrees.length === 0 || st.worktrees.length === 0
@@ -1743,9 +1755,9 @@ export default plugin.defineWindow((ctx) => {
                     }),
                 },
                 [
-                    renderHeader(view, task),
+                    renderHeader(view, task, fullscreen),
                     ui.row({ key: "task-review-body", w: "full", grow: 1, minH: 0 }, [
-                        renderSidebar(view, panelWidth),
+                        renderSidebar(view, panelWidth, fullscreen),
                         ui.col({ key: "task-review-diff", grow: 1, minH: 0, minW: 0 }, [body]),
                     ]),
                 ],
