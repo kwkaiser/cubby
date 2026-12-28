@@ -89,6 +89,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "close-tab", &["q"], "close terminal tab"),
     act(Leader, "rename-tab", &["r w"], "rename tab"),
     act(Leader, "steps", &["s"], "steps panel"),
+    act(Leader, "review-fullscreen", &["z"], "review fullscreen"),
     act(Leader, "find", &["f s"], "find in session"),
     act(Leader, "cycle-detail", &["d"], "cycle timeline detail"),
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),

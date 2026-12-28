@@ -488,6 +488,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         },
         "close-tab" => crate::term::close_current(s, tx),
         "steps" => crate::steps::open_latest(s, tx),
+        "review-fullscreen" => s.toggle_review_fullscreen(tx),
         "pair" => s.open_pair(tx),
         "servers" => s.open_servers(tx),
         "cycle-detail" => {

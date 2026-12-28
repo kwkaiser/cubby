@@ -40,35 +40,52 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let p = &s.pal(cx.system_dark());
     s.note_dark(p.dark);
     let rm = s.cfg.reduced_motion || cx.system_reduced_motion();
-    let main = col()
-        .key("main")
-        .motion(glide(rm))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .fill(p.bg_base)
-        .child(header(s, p))
-        .children(lineage_bar(s, p, rm))
-        .child(
-            row()
-                .key("main-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .children(tag_rail(s, p))
-                .child(body(s, p, cx, rm)),
-        );
-    let side = drawer(s, p, rm);
-    let shell = row()
-        .key("shell")
-        .w_full()
-        .h_full()
-        .fill(p.bg_deep)
-        .child(sidebar(s, p, rm))
-        .child(main)
-        .children(side)
-        .children(resize_handle(s));
+    let shown = sync_drawer(s);
+    let shell = if s.panel_fullscreen() {
+        col()
+            .key("shell")
+            .w_full()
+            .h_full()
+            .fill(p.bg_deep)
+            .child(
+                row()
+                    .key("main-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .children(shown.map(|shown| fullscreen_panel(s, p, rm, shown))),
+            )
+    } else {
+        let main = col()
+            .key("main")
+            .motion(glide(rm))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .fill(p.bg_base)
+            .child(header(s, p))
+            .children(lineage_bar(s, p, rm))
+            .child(
+                row()
+                    .key("main-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .children(tag_rail(s, p))
+                    .child(body(s, p, cx, rm)),
+            );
+        let side = drawer(s, p, rm, shown);
+        row()
+            .key("shell")
+            .w_full()
+            .h_full()
+            .fill(p.bg_deep)
+            .child(sidebar(s, p, rm))
+            .child(main)
+            .children(side)
+            .children(resize_handle(s))
+    };
     let mut layers = vec![shell];
     layers.extend(session_view::overlays(s, p, cx));
     layers.extend(crate::find::preview_overlay(s, p));
@@ -93,26 +110,45 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .children(layers)
 }
 
-fn drawer(s: &App, p: &Pal, rm: bool) -> Option<El> {
+fn sync_drawer(s: &App) -> Option<Panel> {
     match (s.panel, s.drawer.get()) {
         (Some(panel), _) => s.drawer.set(Some((panel, None))),
         (None, Some((panel, None))) => s.drawer.set(Some((panel, Some(s.clock)))),
         _ => {}
     }
-    let shown = s.panel.or_else(|| s.drawer.get().map(|(panel, _)| panel));
+    s.panel.or_else(|| s.drawer.get().map(|(panel, _)| panel))
+}
+
+fn panel_body(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
+    match shown {
+        Panel::Steps => crate::steps::panel(s, p, rm),
+        Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
+    }
+}
+
+fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
+    col()
+        .key("side-panel")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(p.bg_base)
+        .child(panel_tabs(s, p))
+        .child(panel_body(s, p, rm, shown))
+}
+
+fn drawer(s: &App, p: &Pal, rm: bool, shown: Option<Panel>) -> Option<El> {
     let width = s.panel_width();
     let inner = shown.map(|shown| {
-        let body = match shown {
-            Panel::Steps => crate::steps::panel(s, p, rm),
-            Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
-        };
         let panel = col()
             .key("side-panel")
             .h_full()
             .fill(p.bg_base)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(panel_tabs(s, p))
-            .child(body);
+            .child(panel_body(s, p, rm, shown));
         if s.panel_dragging {
             panel.live_width(&s.panel_live)
         } else {
@@ -160,14 +196,16 @@ fn picker_layer(s: &App, p: &Pal) -> Vec<El> {
                 s.close_picker(true);
             })
     };
-    let right = s.panel.map(|_| gutter("picker-gutter-right", s.panel_width()));
+    let fullscreen = s.panel_fullscreen();
+    let left = (s.sidebar_open && !fullscreen).then(|| gutter("picker-gutter-left", s.sidebar_width()));
+    let right = (s.panel.is_some() && !fullscreen).then(|| gutter("picker-gutter-right", s.panel_width()));
     vec![
         row()
             .key("picker-frame")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .children(s.sidebar_open.then(|| gutter("picker-gutter-left", s.sidebar_width())))
+            .children(left)
             .child(el().key("picker-center").grow(1.0).shrink().min_w(0.0).h_full().children(layer))
             .children(right),
     ]

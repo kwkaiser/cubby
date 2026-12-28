@@ -581,7 +581,8 @@ export default {
     panel(view: View) {
         const s = state();
         const spec = s.panel ? panels.get(s.panel) : null;
-        return spec ? spec.render(view, { sessionId: s.routed, width: s.panelWidth, placement: "side" } as PanelProps) : empty();
+        const width = s.panelFullscreen && s.windowWidth > 0 ? s.windowWidth : s.panelWidth;
+        return spec ? spec.render(view, { sessionId: s.routed, width, placement: "side" } as PanelProps) : empty();
     },
     dialog(view: View) {
         const s = state();

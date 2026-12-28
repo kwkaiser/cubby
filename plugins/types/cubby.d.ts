@@ -93,6 +93,8 @@ interface CubbyState {
     panelKey: string | null;
     panelOpen: boolean;
     panelWidth: number;
+    panelFullscreen: boolean;
+    windowWidth: number;
     dialog: string | null;
     dialogData: Record<string, unknown> | null;
     popover: string | null;
@@ -105,6 +107,7 @@ interface CubbyActions {
     openPanel: { id: string };
     togglePanel: { id: string };
     closePanel: { id: string };
+    togglePanelFullscreen: Record<string, never>;
     openPopover: { id: string; data: unknown };
     togglePopover: { id: string; data: unknown };
     closePopover: Record<string, never>;

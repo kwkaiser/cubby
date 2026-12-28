@@ -169,6 +169,7 @@ impl App {
             sessions.insert(id.clone(), s);
         }
         let panel_key = self.panel_key();
+        let panel_fullscreen = self.panel_fullscreen();
         let theme = self.cfg.theme.clone().unwrap_or_else(|| crate::theme::DEFAULT.to_owned());
         let live = self.link().is_some();
         let task = self.current_task();
@@ -186,6 +187,8 @@ impl App {
             self.panel_width().to_bits(),
         )
             .hash(&mut h);
+        panel_fullscreen.hash(&mut h);
+        self.window_w.to_bits().hash(&mut h);
         let state = json!({
             "routed": self.active,
             "task": task,
@@ -197,6 +200,8 @@ impl App {
             "panelKey": panel_key,
             "panelOpen": self.panel.is_some(),
             "panelWidth": self.panel_width(),
+            "panelFullscreen": panel_fullscreen,
+            "windowWidth": self.window_w,
             "dialog": self.plugin_dialog.as_ref().map(|(k, _)| k.clone()),
             "dialogData": self.plugin_dialog.as_ref().map(|(_, d)| d.clone()),
             "popover": null,
@@ -249,8 +254,10 @@ impl App {
                 "togglePanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), true, tx),
                 "closePanel" => {
                     self.panel = None;
+                    self.panel_fullscreen = false;
                     self.plugin_field.focused = false;
                 }
+                "togglePanelFullscreen" => self.toggle_panel_fullscreen(tx),
                 "openDialog" => self.plugin_dialog = Some((format!("{}:{}", a.plugin, s("id").unwrap_or_default()), a.data.get("data").cloned().unwrap_or(Value::Null))),
                 "closeDialog" => self.plugin_dialog = None,
                 "newSession" => self.new_session(tx),

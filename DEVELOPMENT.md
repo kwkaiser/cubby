@@ -128,8 +128,10 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
   async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
   The session header's Review button toggles the Task Review panel; dragging the drawer's inner
-  edge resizes it (the width is remembered alongside the session sidebar width). The old built-in
-  Review panel is gone.
+  edge resizes it (the width is remembered alongside the session sidebar width). `z` inside the
+  review panel, the header's Full screen button, or `C-a z` (`review-fullscreen`) toggles a
+  full-window review that hides the sidebar and chat, restoring the side drawer when toggled off.
+  The old built-in Review panel is gone.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
   and count bar, bound like Neovim search (`/` when not typing in the composer, `n`/`N` for next
