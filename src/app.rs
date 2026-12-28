@@ -38,7 +38,6 @@ pub enum AgentState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
-    Review,
     Steps,
     Plugin(u16, u16),
 }
@@ -86,7 +85,6 @@ pub struct App {
     pub replying: HashSet<String>,
     pub perm_menu: Option<String>,
     pub panel: Option<Panel>,
-    pub review: opencode_feature_review::ReviewPane,
     pub find: opencode_feature_find::Find,
     pub find_was_open: bool,
     pub themes: crate::theme::Themes,
@@ -105,6 +103,9 @@ pub struct App {
     pub sidebar_open: bool,
     pub sidebar_live: rune::Live<f32>,
     pub sidebar_dragging: bool,
+    pub panel_live: rune::Live<f32>,
+    pub panel_dragging: bool,
+    pub window_w: f32,
     pub steps: Option<(String, Option<String>)>,
     pub steps_open: HashSet<String>,
     pub steps_closing: HashMap<String, f64>,
@@ -134,6 +135,27 @@ pub struct App {
     pub rename: Option<crate::keys::Rename>,
 }
 
+impl opencode_kernel::AppEnv for App {
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+    fn now_ms(&self) -> i64 {
+        App::now_ms(self)
+    }
+    fn is_live(&self) -> bool {
+        self.link().is_some()
+    }
+    fn reduced_motion(&self) -> bool {
+        self.cfg.reduced_motion
+    }
+    fn waker(&self) -> Option<rune::Waker> {
+        self.waker.clone()
+    }
+    fn active_session_id(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+}
+
 impl App {
     pub fn init() -> Self {
         let (mut cfg, err) = config::load();
@@ -145,7 +167,12 @@ impl App {
             cfg.sidebar_width = width;
         }
         cfg.sidebar_width = cfg.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        if let Some(width) = tags.panel_width {
+            cfg.panel_width = width;
+        }
+        cfg.panel_width = cfg.panel_width.clamp(PANEL_MIN, PANEL_MAX);
         let sidebar_live = rune::Live::new(cfg.sidebar_width);
+        let panel_live = rune::Live::new(cfg.panel_width);
         let directory = arg("--dir")
             .or(tags.current.clone().filter(|d| std::path::Path::new(d).is_dir()))
             .or_else(|| cfg.directory.clone())
@@ -187,8 +214,7 @@ impl App {
             pending: Vec::new(),
             replying: HashSet::new(),
             perm_menu: None,
-            panel: (arg("--panel").as_deref() == Some("review")).then_some(Panel::Review),
-            review: Default::default(),
+            panel: None,
             find: Default::default(),
             find_was_open: false,
             themes: Default::default(),
@@ -207,6 +233,9 @@ impl App {
             sidebar_open: true,
             sidebar_live,
             sidebar_dragging: false,
+            panel_live,
+            panel_dragging: false,
+            window_w: 0.0,
             steps: None,
             steps_open: HashSet::new(),
             steps_closing: HashMap::new(),
@@ -242,10 +271,10 @@ impl App {
         self.headless = std::env::args().any(|a| a == "--snap" || a == "--tree" || a == "--trace" || a == "--frames");
         self.waker = Some(waker.clone());
         self.view.setup(waker.clone(), self.headless);
-        self.review.set_waker(waker.clone());
         opencode_feature_find::setup(self, waker.clone());
         self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
-        if let Some(want) = arg("--panel").filter(|w| w != "review") {
+        if let Some(want) = arg("--panel") {
+            let want = if want == "review" { "task-review:task".to_owned() } else { want };
             let (plugin, panel) = want.split_once(':').unwrap_or((want.as_str(), ""));
             if let Some(pi) = self.plugins.find(plugin) {
                 let panels = &self.plugins.list[pi].panels;
@@ -349,9 +378,6 @@ impl App {
         }
         self.load_pending(id);
         self.edit.focused = !self.terms.shown.contains_key(id) && !matches!(self.panel, Some(Panel::Plugin(_, _)));
-        if self.panel == Some(Panel::Review) {
-            crate::review::open(self, tx);
-        }
         if !self.view.ends.try_reopen_at_end(id) {
             self.view.ends.reopen(id);
         }
@@ -380,6 +406,40 @@ impl App {
         self.cfg.sidebar_width = width;
         self.tags.sidebar_width = Some(width);
         self.save_tags();
+    }
+
+    pub fn panel_max_width(&self) -> f32 {
+        if self.window_w > 0.0 {
+            (self.window_w - self.sidebar_width() - 360.0).clamp(PANEL_MIN, PANEL_MAX)
+        } else {
+            PANEL_MAX
+        }
+    }
+
+    pub fn panel_width(&self) -> f32 {
+        self.cfg.panel_width.clamp(PANEL_MIN, self.panel_max_width())
+    }
+
+    pub fn set_panel_width(&mut self, width: f32) {
+        let width = width.clamp(PANEL_MIN, self.panel_max_width());
+        if (self.cfg.panel_width - width).abs() < f32::EPSILON {
+            return;
+        }
+        self.cfg.panel_width = width;
+        self.tags.panel_width = Some(width);
+        self.save_tags();
+    }
+
+    pub fn review_panel(&self) -> Option<Panel> {
+        let pi = self.plugins.find("task-review")?;
+        let si = self.plugins.list[pi].panels.iter().position(|p| p.id == "task")?;
+        Some(Panel::Plugin(pi as u16, si as u16))
+    }
+
+    pub fn toggle_review(&mut self, tx: &mut Tx) {
+        if let Some(panel) = self.review_panel() {
+            self.toggle_panel(panel, tx);
+        }
     }
 
     pub fn agent_state(&self, id: &str) -> Option<crate::app::AgentState> {
@@ -448,9 +508,6 @@ impl App {
         let now_steps = self.panel == Some(Panel::Steps);
         if was_steps || now_steps || panel == Panel::Steps {
             self.steps_stamp = self.steps_stamp.wrapping_add(1);
-        }
-        if self.panel == Some(Panel::Review) {
-            crate::review::open(self, tx);
         }
         if matches!(self.panel, Some(Panel::Plugin(_, _))) {
             self.edit.focused = false;
@@ -589,17 +646,14 @@ impl App {
             && self.pending_open.is_none()
             && !self.mentions.searching()
             && self.active.as_ref().is_none_or(|id| self.transcripts.contains_key(id))
-            && (self.panel != Some(Panel::Review)
-                || self.active.as_ref().is_none_or(|id| {
-                    let base = self.link().map(|l| l.server.base.as_str());
-                    self.review.session_for(id, base).is_some_and(|r| r.load.ready() || r.load.failed().is_some())
-                }))
     }
 }
 
 pub const DRAFT_KEY: &str = "\0draft";
 pub const SIDEBAR_MIN: f32 = 136.0;
 pub const SIDEBAR_MAX: f32 = 640.0;
+pub const PANEL_MIN: f32 = 360.0;
+pub const PANEL_MAX: f32 = 1200.0;
 const UNSEEN_DWELL: f64 = 1.0;
 
 pub fn arg(flag: &str) -> Option<String> {
@@ -1213,5 +1267,21 @@ mod tests {
         s.set_sidebar_width(312.0);
         assert_eq!(s.sidebar_width(), 312.0);
         assert_eq!(s.tags.sidebar_width, Some(312.0));
+    }
+
+    #[test]
+    fn panel_width_clamps_and_persists_in_state() {
+        let mut s = app(&[]);
+        s.cfg.sidebar_width = 260.0;
+        s.window_w = 1440.0;
+        s.set_panel_width(2000.0);
+        assert_eq!(s.panel_width(), 820.0);
+        assert_eq!(s.tags.panel_width, Some(820.0));
+        s.set_panel_width(100.0);
+        assert_eq!(s.panel_width(), PANEL_MIN);
+        assert_eq!(s.tags.panel_width, Some(PANEL_MIN));
+        s.set_panel_width(700.0);
+        assert_eq!(s.panel_width(), 700.0);
+        assert_eq!(s.tags.panel_width, Some(700.0));
     }
 }

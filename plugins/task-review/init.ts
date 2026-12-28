@@ -2,6 +2,19 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import native from "@cubby/native";
 
+const T_TITLE = { size: 14, weight: "medium", color: "text-strong" } as const;
+const T_MED = { size: 13, weight: "medium", color: "text-strong" } as const;
+const T_BODY = { size: 13, color: "text-chrome" } as const;
+const T_BODY_MUTED = { size: 13, color: "text-weak" } as const;
+const T_SMALL = { size: 12, color: "text-weak" } as const;
+const T_FAINT = { size: 12, color: "text-weaker" } as const;
+const T_MONO = { size: 13, mono: true, color: "text-chrome", lineHeight: 24 } as const;
+const T_MONO_SMALL = { size: 12, mono: true, color: "text-weak", lineHeight: 18 } as const;
+const LINE_H = 24;
+const FILE_ROW_H = 28;
+const HUNK_H = 24;
+const FILE_HEADER_H = 36;
+
 type Side = "old" | "new";
 type LineKind = "context" | "add" | "del";
 type Layout = "unified" | "split";
@@ -83,10 +96,10 @@ interface State {
     loadingKey: string;
     loading: boolean;
     error: string;
+    signature: string;
     mode: Mode;
     layout: Layout;
     highlight: boolean;
-    refreshTick: number;
     worktrees: ReviewWorktree[];
     selected: { worktree: string; path: string } | null;
     line: number;
@@ -106,10 +119,10 @@ const st: State = {
     loadingKey: "",
     loading: false,
     error: "",
+    signature: "",
     mode: "working",
     layout: "unified",
     highlight: true,
-    refreshTick: 0,
     worktrees: [],
     selected: null,
     line: 0,
@@ -210,9 +223,9 @@ function parsePatch(worktree: string, worktreeName: string, patch: string): Revi
     return files.filter((f) => f.path !== "" && (f.lines.length > 0 || f.hunks.length > 0));
 }
 
-function taskKey(task: CubbyTask | null, mode: Mode, tick: number): string {
+function taskKey(task: CubbyTask | null, mode: Mode): string {
     if (!task) return "";
-    return `${task.dir}|${task.topic}|${task.worktrees.map((w) => w.path).join(",")}|${mode}|${tick}`;
+    return `${task.dir}|${task.topic}|${task.worktrees.map((w) => w.path).join(",")}|${mode}`;
 }
 
 function findWorktree(path: string): ReviewWorktree | null {
@@ -356,17 +369,89 @@ export default plugin.defineWindow((ctx) => {
         st.selected = null;
     }
 
-    async function load(task: CubbyTask | null, force: boolean): Promise<void> {
+    function buildWorktrees(task: CubbyTask, res: CubbyReview): ReviewWorktree[] {
+        const byPath = new Map(task.worktrees.map((w) => [w.path, w.name]));
+        return res.worktrees.map((wt) => ({
+            path: wt.path,
+            name: byPath.get(wt.path) || wt.path.split("/").pop() || wt.path,
+            ok: wt.ok,
+            error: wt.error,
+            branch: wt.branch,
+            files: parsePatch(wt.path, byPath.get(wt.path) || wt.path, wt.patch),
+        }));
+    }
+
+    function worktreesSignature(worktrees: ReviewWorktree[]): string {
+        let h = 2166136261;
+        const add = (value: string) => {
+            for (let i = 0; i < value.length; i++) {
+                h ^= value.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+            }
+            h ^= 31;
+            h = Math.imul(h, 16777619);
+        };
+        for (const wt of worktrees) {
+            add(wt.path);
+            add(wt.ok ? "1" : "0");
+            add(wt.error || "");
+            add(wt.branch || "");
+            for (const file of wt.files) {
+                add(file.path);
+                add(file.status);
+                for (const hunk of file.hunks) add(hunk.header);
+                for (const line of file.lines) {
+                    add(line.kind);
+                    add(String(line.oldNo));
+                    add(String(line.newNo));
+                    add(line.text);
+                }
+            }
+        }
+        return String(h >>> 0);
+    }
+
+    function applyWorktrees(next: ReviewWorktree[]): void {
+        const prevFile = currentFile();
+        const prevLine = prevFile && prevFile.lines.length > 0 ? prevFile.lines[Math.max(0, Math.min(st.line, prevFile.lines.length - 1))] : null;
+        const prevSide = prevLine ? lineSide(prevLine) : null;
+        const prevNum = prevLine && prevSide ? lineNumber(prevLine, prevSide) : null;
+        const prevSelected = st.selected ? { ...st.selected } : null;
+        st.worktrees = next;
+        if (prevSelected) {
+            const wt = findWorktree(prevSelected.worktree);
+            const file = wt ? wt.files.find((f) => f.path === prevSelected.path) : null;
+            if (file && file.lines.length > 0) {
+                st.selected = prevSelected;
+                let index = -1;
+                if (prevNum !== null && prevSide) {
+                    index = file.lines.findIndex((l) => lineSide(l) === prevSide && lineNumber(l, prevSide) === prevNum);
+                    if (index < 0) index = file.lines.findIndex((l) => lineNumber(l, "new") === prevNum || lineNumber(l, "old") === prevNum);
+                }
+                if (index < 0) index = Math.min(st.line, file.lines.length - 1);
+                st.line = Math.max(0, Math.min(index, file.lines.length - 1));
+                const line = file.lines[st.line];
+                st.col = clampCol(line.text, st.col);
+                st.visualAnchor = null;
+                return;
+            }
+        }
+        ensureSelection();
+    }
+
+    let pollBusy = false;
+
+    async function load(task: CubbyTask | null): Promise<void> {
         if (!task || task.worktrees.length === 0) {
             st.worktrees = [];
             st.loadedKey = "";
+            st.signature = "";
             st.editing = null;
             st.selected = null;
             return;
         }
-        const key = taskKey(task, st.mode, force ? st.refreshTick : 0);
-        const plainKey = taskKey(task, st.mode, 0);
-        if (st.loadedKey === plainKey && !force) return;
+        const key = taskKey(task, st.mode);
+        if (st.loadedKey === key) return;
         if (st.loadingKey === key) return;
         st.loadingKey = key;
         st.loading = true;
@@ -374,28 +459,43 @@ export default plugin.defineWindow((ctx) => {
         try {
             const res = await native.review(task.worktrees.map((w) => w.path), st.mode);
             if (st.loadingKey !== key) return;
-            const byPath = new Map(task.worktrees.map((w) => [w.path, w.name]));
-            st.worktrees = res.worktrees.map((wt) => ({
-                path: wt.path,
-                name: byPath.get(wt.path) || wt.path.split("/").pop() || wt.path,
-                ok: wt.ok,
-                error: wt.error,
-                branch: wt.branch,
-                files: parsePatch(wt.path, byPath.get(wt.path) || wt.path, wt.patch),
-            }));
-            st.loadedKey = plainKey;
+            const next = buildWorktrees(task, res);
+            applyWorktrees(next);
+            st.signature = worktreesSignature(next);
+            st.loadedKey = key;
             st.loading = false;
             st.loadingKey = "";
-            ensureSelection();
             st.message = "";
         } catch (e) {
             if (st.loadingKey !== key) return;
             st.loading = false;
             st.loadingKey = "";
-            st.loadedKey = plainKey;
+            st.loadedKey = key;
             st.error = String(e);
         }
         fire();
+    }
+
+    async function pollRefresh(task: CubbyTask): Promise<void> {
+        if (pollBusy || st.loading) return;
+        const mode = st.mode;
+        const key = taskKey(task, mode);
+        pollBusy = true;
+        try {
+            const res = await native.review(task.worktrees.map((w) => w.path), mode);
+            if (st.mode !== mode) return;
+            const next = buildWorktrees(task, res);
+            const signature = worktreesSignature(next);
+            if (signature === st.signature) return;
+            applyWorktrees(next);
+            st.signature = signature;
+            st.loadedKey = key;
+            st.error = "";
+            fire();
+        } catch {
+        } finally {
+            pollBusy = false;
+        }
     }
 
     function selectLine(index: number, col: number | null = null): void {
@@ -731,7 +831,6 @@ export default plugin.defineWindow((ctx) => {
             }
             if (k === "r") {
                 native.act("refreshTask", {});
-                st.refreshTick++;
                 st.loadedKey = "";
                 st.message = "Refreshing...";
                 fire();
@@ -789,7 +888,6 @@ export default plugin.defineWindow((ctx) => {
         if (key === "r") {
             if (shifted) {
                 native.act("refreshTask", {});
-                st.refreshTick++;
                 st.loadedKey = "";
                 fire();
                 return true;
@@ -921,44 +1019,56 @@ export default plugin.defineWindow((ctx) => {
 
     extra.OnPanelKey(handleKey);
 
+    void task.spawn(async () => {
+        while (!task.signal.aborted) {
+            await task.wait(1);
+            const state = native.state();
+            if (state.panel !== "task") continue;
+            const current = state.task || null;
+            if (!current || current.worktrees.length === 0) continue;
+            await pollRefresh(current);
+        }
+    });
+
     function renderCommentCard(view: View, comment: ReviewComment, key: string): UiNode {
         const isEditing = st.editing !== null && st.editing.commentId === comment.id;
         return ui.col(
             {
                 key,
                 w: "full",
-                ml: 82,
-                mr: 8,
-                my: 2,
-                px: 10,
-                py: 6,
-                gap: 4,
-                radius: 6,
+                ml: 100,
+                mr: 16,
+                my: 4,
+                px: 12,
+                py: 10,
+                gap: 8,
+                radius: 8,
                 fill: "surface-1",
                 border: "border-base",
                 borderWidth: 1,
+                shadow: "raised",
             },
             [
                 ui.row(
-                    { w: "full", gap: 6, align: "center" },
+                    { w: "full", gap: 8, align: "center" },
                     [
                         ui.text(`Comment ${comment.id} · ${comment.path}:${comment.lineStart}${comment.lineEnd !== comment.lineStart ? `-${comment.lineEnd}` : ""}`, {
+                            ...T_SMALL,
                             grow: 1,
-                            size: 11,
-                            color: "text-weak",
                             truncate: true,
                         }),
                         ui.box(
-                            { role: "button", px: 5, py: 1, radius: 4, hover: "surface-hover", onPress: view.Handler(() => editComment(comment)) },
-                            [ui.text("Edit", { size: 11, color: "text-weak" })],
+                            { role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(() => editComment(comment)) },
+                            [ui.text("Edit", T_SMALL)],
                         ),
                         ui.box(
                             {
                                 role: "button",
-                                px: 5,
-                                py: 1,
-                                radius: 4,
+                                px: 8,
+                                py: 3,
+                                radius: 5,
                                 hover: "surface-hover",
+                                cursor: "pointer",
                                 onPress: view.Handler(() => {
                                     st.comments = st.comments.filter((c) => c.id !== comment.id);
                                     if (st.editing && st.editing.commentId === comment.id) {
@@ -968,7 +1078,7 @@ export default plugin.defineWindow((ctx) => {
                                     fire();
                                 }),
                             },
-                            [ui.text("Delete", { size: 11, color: "text-weak" })],
+                            [ui.text("Delete", T_SMALL)],
                         ),
                     ],
                 ),
@@ -996,22 +1106,20 @@ export default plugin.defineWindow((ctx) => {
             {
                 key,
                 w: "full",
-                ml: 82,
-                mr: 8,
-                my: 2,
-                px: 10,
-                py: 6,
-                gap: 4,
-                radius: 6,
+                ml: 100,
+                mr: 16,
+                my: 4,
+                px: 12,
+                py: 10,
+                gap: 8,
+                radius: 8,
                 fill: "surface-1",
                 border: "accent",
                 borderWidth: 1,
+                shadow: "raised",
             },
             [
-                ui.text(`New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`, {
-                    size: 11,
-                    color: "text-weak",
-                }),
+                ui.text(`New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`, T_SMALL),
                 ui.field({
                     editor,
                     key: `${key}-field`,
@@ -1043,12 +1151,12 @@ export default plugin.defineWindow((ctx) => {
                         {
                             key: `hunk-${i}`,
                             w: "full",
-                            h: 22,
-                            px: 6,
+                            h: HUNK_H,
+                            px: 12,
                             align: "center",
                             fill: "surface-1",
                         },
-                        [ui.text(header, { size: 11, color: "text-weak", mono: true, truncate: true })],
+                        [ui.text(header, { ...T_MONO_SMALL, truncate: true, color: "text-weak" })],
                     ),
                 );
             }
@@ -1066,7 +1174,7 @@ export default plugin.defineWindow((ctx) => {
                 num !== null &&
                 num >= st.editing.lineStart &&
                 num <= st.editing.lineEnd &&
-                (st.editing.commentId !== null || i === st.line);
+                i === st.line;
             let fill: Color | undefined;
             if (selected || inVisual) fill = "surface-selected";
             else if (st.highlight && line.kind === "add") fill = "status-success-bg";
@@ -1076,32 +1184,38 @@ export default plugin.defineWindow((ctx) => {
             const lineChildren: UiNode[] = [
                 ui.text(line.oldNo !== null ? String(line.oldNo) : "", {
                     key: `old-${i}`,
-                    w: 34,
-                    size: 11,
+                    w: 40,
+                    size: 12,
                     color: "text-weaker",
                     mono: true,
+                    tabular: true,
+                    lineHeight: 24,
                     noWrap: true,
                     textAlign: "end",
                 }),
                 ui.text(line.newNo !== null ? String(line.newNo) : "", {
                     key: `new-${i}`,
-                    w: 34,
-                    size: 11,
+                    w: 40,
+                    size: 12,
                     color: "text-weaker",
                     mono: true,
+                    tabular: true,
+                    lineHeight: 24,
                     noWrap: true,
                     textAlign: "end",
                 }),
-                ui.text(marker, { key: `mark-${i}`, w: 14, size: 12, color: markerColor, mono: true }),
+                ui.text(marker, { key: `mark-${i}`, w: 16, size: 12, color: markerColor, mono: true }),
                 ui.box(
                     {
                         key: `comment-pin-${i}`,
-                        w: 18,
-                        h: 18,
+                        w: 22,
+                        h: 22,
                         center: true,
-                        radius: 4,
+                        radius: 5,
                         role: "button",
                         label: "Add comment",
+                        hover: "surface-hover",
+                        cursor: "pointer",
                         onPress: view.Handler(() => {
                             st.line = i;
                             const l = file.lines[i];
@@ -1110,16 +1224,14 @@ export default plugin.defineWindow((ctx) => {
                             openEditorForSelection();
                         }),
                     },
-                    [ui.text(comment ? "●" : "+", { size: 12, color: comment ? "text-interactive" : "text-weaker" })],
+                    [ui.text(comment ? "●" : "+", { size: 13, color: comment ? "text-interactive" : "text-weaker" })],
                 ),
                 ui.text(line.text, {
                     key: `code-${i}`,
+                    ...T_MONO,
                     grow: 1,
                     shrink: true,
                     minW: 0,
-                    size: 12.5,
-                    color: "text-chrome",
-                    mono: true,
                     noWrap: true,
                 }),
             ];
@@ -1128,17 +1240,15 @@ export default plugin.defineWindow((ctx) => {
                     {
                         key: `line-${i}`,
                         w: "full",
-                        h: 20,
-                        gap: 4,
+                        h: LINE_H,
+                        px: 4,
+                        gap: 6,
                         align: "center",
                         fill,
                         hover: "surface-hover",
                         hoverTransition: "instant",
                         onPress: view.Handler(() => {
                             selectLine(i, 0);
-                            if (st.visualAnchor !== null) {
-                                st.visualAnchor = st.visualAnchor;
-                            }
                             fire();
                         }),
                     },
@@ -1224,18 +1334,12 @@ export default plugin.defineWindow((ctx) => {
         const children: UiNode[] = [];
         const visual = st.visualAnchor === null ? null : [Math.min(st.visualAnchor, st.line), Math.max(st.visualAnchor, st.line)];
         let lastHunk = -2;
-        const cell = (
-            side: Side,
-            line: DiffLine | null,
-            index: number | null,
-            rowKey: string,
-        ): UiNode => {
-            if (!line || index === null) return ui.row({ key: `${rowKey}-${side}-empty`, grow: 1, minW: 0, h: 20 }, []);
+        const cell = (side: Side, line: DiffLine | null, index: number | null, rowKey: string): UiNode => {
+            if (!line || index === null) return ui.row({ key: `${rowKey}-${side}-empty`, grow: 1, minW: 0, h: LINE_H }, []);
             const num = lineNumber(line, side);
-            const comment = commentsOnLine(file, line).length > 0;
+            const hasComment = commentsOnLine(file, line).length > 0;
             const selected = index === st.line;
             const inVisual = visual !== null && index >= visual[0] && index <= visual[1];
-            const editingHere = isEditingNewAt(file, line, index);
             const marker = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
             const markerColor: Color = line.kind === "add" ? "status-success" : line.kind === "del" ? "status-danger" : "text-weaker";
             let fill: Color | undefined;
@@ -1247,8 +1351,9 @@ export default plugin.defineWindow((ctx) => {
                     key: `${rowKey}-${side}`,
                     grow: 1,
                     minW: 0,
-                    h: 20,
-                    gap: 3,
+                    h: LINE_H,
+                    px: 4,
+                    gap: 6,
                     align: "center",
                     fill,
                     hover: "surface-hover",
@@ -1260,21 +1365,25 @@ export default plugin.defineWindow((ctx) => {
                 },
                 [
                     ui.text(num !== null ? String(num) : "", {
-                        w: 30,
-                        size: 11,
+                        w: 36,
+                        size: 12,
                         color: "text-weaker",
                         mono: true,
+                        tabular: true,
+                        lineHeight: 24,
                         noWrap: true,
                         textAlign: "end",
                     }),
                     ui.box(
                         {
-                            w: 16,
-                            h: 18,
+                            w: 22,
+                            h: 22,
                             center: true,
-                            radius: 4,
+                            radius: 5,
                             role: "button",
                             label: "Add comment",
+                            hover: "surface-hover",
+                            cursor: "pointer",
                             onPress: view.Handler(() => {
                                 st.line = index;
                                 const l = file.lines[index];
@@ -1283,16 +1392,14 @@ export default plugin.defineWindow((ctx) => {
                                 openEditorForSelection();
                             }),
                         },
-                        [ui.text(comment ? "●" : "+", { size: 11, color: comment ? "text-interactive" : "text-weaker" })],
+                        [ui.text(hasComment ? "●" : "+", { size: 13, color: hasComment ? "text-interactive" : "text-weaker" })],
                     ),
-                    ui.text(marker, { w: 10, size: 11, color: markerColor, mono: true }),
+                    ui.text(marker, { w: 14, size: 12, color: markerColor, mono: true }),
                     ui.text(line.text, {
+                        ...T_MONO,
                         grow: 1,
                         shrink: true,
                         minW: 0,
-                        size: 12,
-                        color: "text-chrome",
-                        mono: true,
                         noWrap: true,
                     }),
                 ],
@@ -1306,8 +1413,8 @@ export default plugin.defineWindow((ctx) => {
                 lastHunk = anchor.hunk;
                 const header = file.hunks[anchor.hunk] ? file.hunks[anchor.hunk].header : "";
                 children.push(
-                    ui.row({ key: `split-hunk-${r}`, w: "full", h: 22, px: 6, align: "center", fill: "surface-1" }, [
-                        ui.text(header, { size: 11, color: "text-weak", mono: true, truncate: true }),
+                    ui.row({ key: `split-hunk-${r}`, w: "full", h: HUNK_H, px: 12, align: "center", fill: "surface-1" }, [
+                        ui.text(header, { ...T_MONO_SMALL, color: "text-weak", truncate: true }),
                     ]),
                 );
             }
@@ -1322,12 +1429,12 @@ export default plugin.defineWindow((ctx) => {
                     {
                         key: `split-row-${r}`,
                         w: "full",
-                        h: 20,
+                        h: LINE_H,
                         gap: 0,
                         align: "center",
                         fill: selected || inVisual ? "surface-selected" : undefined,
                     },
-                    [cell("old", row.left, row.leftIndex, `split-${r}`), cell("new", row.right, row.rightIndex, `split-${r}`)],
+                    [cell("old", row.left, row.leftIndex, `split-${r}`), ui.box({ key: `split-div-${r}`, w: 1, h: LINE_H, fill: "border-base" }), cell("new", row.right, row.rightIndex, `split-${r}`)],
                 ),
             );
             const seen = new Set<number>();
@@ -1354,94 +1461,106 @@ export default plugin.defineWindow((ctx) => {
         const additions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.additions, 0), 0);
         const deletions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.deletions, 0), 0);
         const title = task ? `Task Review · ${task.topic}` : "Task Review";
-        const subtitle = task ? `${task.branch} · ${task.worktrees.length} worktree(s) · ${fileCount} file(s) · +${additions} -${deletions}` : "No tmt task for this session";
-        const button = (key: string, text: string, fn: () => void): UiNode =>
-            ui.button({
-                key,
-                text,
-                size: "small",
-                variant: "ghost",
-                onPress: view.Handler(() => {
-                    native.act("blurComposer", {});
-                    fn();
-                }),
-            });
-        return ui.col(
+        const subtitle = task
+            ? `${task.branch} · ${task.worktrees.length} worktree(s) · ${fileCount} file(s) · +${additions} -${deletions}`
+            : "No tmt task selected for this session";
+        const chip = (key: string, label: string, fn: () => void, active = false): UiNode =>
+            ui.row(
+                {
+                    key,
+                    role: "button",
+                    label,
+                    h: FILE_ROW_H,
+                    px: 10,
+                    align: "center",
+                    radius: 6,
+                    fill: active ? "surface-selected" : undefined,
+                    hover: "surface-hover",
+                    hoverTransition: "instant",
+                    cursor: "pointer",
+                    onPress: view.Handler(() => {
+                        native.act("blurComposer", {});
+                        fn();
+                    }),
+                },
+                [ui.text(label, { size: 13, weight: active ? "medium" : "regular", color: active ? "text-strong" : "text-chrome" })],
+            );
+        return ui.frame(
             {
                 key: "task-review-header",
+                direction: "col",
                 w: "full",
-                px: 10,
-                py: 8,
-                gap: 6,
+                px: 16,
+                py: 12,
+                gap: 8,
+                borderSides: [0, 0, 1, 0],
                 border: "border-base",
                 fill: "bg-base",
             },
             [
-                ui.row(
-                    { w: "full", gap: 8, align: "center" },
-                    [
-                        ui.col({ grow: 1, shrink: true, minW: 0 }, [
-                            ui.text(title, { size: 13, weight: "semibold", color: "text-strong", truncate: true }),
-                            ui.text(subtitle, { size: 11, color: "text-weak", truncate: true }),
-                        ]),
-                    ],
-                ),
-                ui.row(
-                    { w: "full", gap: 4, align: "center", wrap: true },
-                    [
-                        button("mode-toggle", st.mode === "working" ? "Working" : "Branch", () => {
-                            st.mode = st.mode === "working" ? "branch" : "working";
+                ui.col({ w: "full", gap: 2 }, [
+                    ui.text(title, { ...T_TITLE, truncate: true }),
+                    ui.text(subtitle, { ...T_SMALL, truncate: true }),
+                ]),
+                ui.row({ w: "full", gap: 8, align: "center", wrap: true }, [
+                    ui.segmented({
+                        key: "mode-toggle",
+                        value: st.mode,
+                        items: [
+                            { id: "working", label: "Working" },
+                            { id: "branch", label: "Branch" },
+                        ],
+                        onChange: view.Handler((ev: UiEvent) => {
+                            const next = ev.value === "branch" ? "branch" : "working";
+                            if (next === st.mode) return;
+                            native.act("blurComposer", {});
+                            st.mode = next;
                             st.loadedKey = "";
                             st.message = "";
                             fire();
                         }),
-                        button("layout-toggle", st.layout === "unified" ? "Unified" : "Split", () => {
-                            st.layout = st.layout === "unified" ? "split" : "unified";
+                    }),
+                    ui.segmented({
+                        key: "layout-toggle",
+                        value: st.layout,
+                        items: [
+                            { id: "unified", label: "Unified" },
+                            { id: "split", label: "Split" },
+                        ],
+                        onChange: view.Handler((ev: UiEvent) => {
+                            const next = ev.value === "split" ? "split" : "unified";
+                            if (next === st.layout) return;
+                            native.act("blurComposer", {});
+                            st.layout = next;
                             fire();
                         }),
-                        button("highlight-toggle", st.highlight ? "Highlight" : "Plain", () => {
-                            st.highlight = !st.highlight;
-                            fire();
-                        }),
-                        button("refresh", "Refresh", () => {
-                            native.act("refreshTask", {});
-                            st.refreshTick++;
-                            st.loadedKey = "";
-                            st.message = "Refreshing...";
-                            fire();
-                        }),
-                        button("flush", `Flush (${st.comments.length})`, () => flush(false)),
-                        button("submit", "Submit", () => flush(true)),
-                        button("abort", "Abort", () => abort(true)),
-                    ],
-                ),
-                st.message
-                    ? ui.text(st.message, { key: "task-review-message", size: 11, color: "text-weak", wrap: true })
-                    : ui.text("j/k move · gg/G · v range · c comment · d delete · gd definition · r c/d/C/r/l/h · q abort · Q submit", {
-                          key: "task-review-hint",
-                          size: 11,
-                          color: "text-weaker",
-                          wrap: true,
-                      }),
+                    }),
+                    chip("highlight-toggle", st.highlight ? "Highlight" : "Plain", () => {
+                        st.highlight = !st.highlight;
+                        fire();
+                    }, st.highlight),
+                ]),
+                st.message ? ui.text(st.message, { key: "task-review-message", ...T_SMALL, wrap: true }) : null,
             ],
         );
     }
 
-    function renderSidebar(view: View): UiNode {
+    function renderSidebar(view: View, panelWidth: number): UiNode {
+        const width = Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
         const rows: UiNode[] = [];
         for (const wt of st.worktrees) {
             rows.push(
-                ui.row({ key: `wt-${wt.path}`, w: "full", px: 6, py: 4, gap: 4, align: "center", fill: "surface-1" }, [
-                    ui.text(wt.name, { size: 11.5, weight: "semibold", color: "text-strong", truncate: true, grow: 1 }),
-                    ui.text(wt.branch || "", { size: 10, color: "text-weak", truncate: true }),
+                ui.col({ key: `wt-${wt.path}`, w: "full", px: 6, py: 5, gap: 2, fill: "surface-1", radius: 6 }, [
+                    ui.text(wt.name, { ...T_MED, truncate: true }),
+                    wt.branch ? ui.text(wt.branch, { ...T_FAINT, truncate: true }) : null,
                 ]),
             );
             if (!wt.ok) {
-                rows.push(ui.text(wt.error || "Failed to read changes", { size: 11, color: "status-danger", px: 10, py: 4, wrap: true }));
+                rows.push(ui.text(wt.error || "Failed to read changes", { ...T_SMALL, color: "status-danger", px: 8, py: 6, wrap: true }));
                 continue;
             }
             if (wt.files.length === 0) {
-                rows.push(ui.text("No changes", { size: 11, color: "text-weaker", px: 10, py: 4 }));
+                rows.push(ui.text("No changes", { ...T_FAINT, px: 8, py: 6 }));
                 continue;
             }
             for (const file of wt.files) {
@@ -1453,13 +1572,15 @@ export default plugin.defineWindow((ctx) => {
                         {
                             key: `file-${wt.path}-${file.path}`,
                             w: "full",
-                            px: 8,
-                            py: 3,
-                            gap: 5,
+                            h: FILE_ROW_H,
+                            px: 6,
+                            gap: 4,
                             align: "center",
+                            radius: 6,
                             fill: active ? "surface-selected" : undefined,
                             hover: "surface-hover",
                             hoverTransition: "instant",
+                            cursor: "pointer",
                             onPress: view.Handler(() => {
                                 st.selected = { worktree: wt.path, path: file.path };
                                 st.line = 0;
@@ -1471,30 +1592,95 @@ export default plugin.defineWindow((ctx) => {
                         },
                         [
                             ui.text(statusLetter, {
-                                size: 11,
-                                weight: "semibold",
+                                size: 12,
+                                weight: "medium",
                                 color: file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak",
+                                w: 10,
+                                textAlign: "center",
                             }),
-                            ui.text(file.path, { size: 11.5, color: active ? "text-strong" : "text-chrome", grow: 1, shrink: true, minW: 0, truncate: true }),
-                            count > 0 ? ui.text(`●${count}`, { size: 10, color: "text-interactive" }) : null,
-                            ui.text(`+${file.additions}`, { size: 10, color: "status-success" }),
-                            ui.text(`-${file.deletions}`, { size: 10, color: "status-danger" }),
+                            ui.text(file.path, {
+                                size: 13,
+                                color: active ? "text-strong" : "text-chrome",
+                                grow: 1,
+                                shrink: true,
+                                minW: 0,
+                                truncate: true,
+                            }),
+                            ui.text(count > 0 ? `●${count}` : "", {
+                                w: 18,
+                                size: 12,
+                                color: "text-interactive",
+                                tabular: true,
+                                textAlign: "end",
+                                noWrap: true,
+                            }),
+                            ui.text(`+${file.additions}`, {
+                                w: 38,
+                                size: 12,
+                                color: "status-success",
+                                tabular: true,
+                                textAlign: "end",
+                                noWrap: true,
+                            }),
+                            ui.text(`-${file.deletions}`, {
+                                w: 38,
+                                size: 12,
+                                color: "status-danger",
+                                tabular: true,
+                                textAlign: "end",
+                                noWrap: true,
+                            }),
                         ],
                     ),
                 );
             }
         }
-        return ui.col(
+        return ui.frame(
             {
                 key: "task-review-sidebar",
-                w: 220,
+                direction: "col",
+                w: width,
                 h: "full",
                 minH: 0,
                 scrollY: true,
+                borderSides: [0, 1, 0, 0],
                 border: "border-base",
                 fill: "bg-weak",
+                px: 4,
+                py: 4,
+                gap: 1,
             },
             rows,
+        );
+    }
+
+    function renderFileHeader(file: ReviewFile): UiNode {
+        const letter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
+        const statusColor: Color = file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak";
+        return ui.frame(
+            {
+                key: "task-review-file-header",
+                direction: "row",
+                w: "full",
+                h: FILE_HEADER_H,
+                px: 16,
+                gap: 8,
+                align: "center",
+                borderSides: [0, 0, 1, 0],
+                border: "border-base",
+                fill: "bg-base",
+            },
+            [
+                ui.text(letter, { size: 12, weight: "medium", color: statusColor, w: 14, textAlign: "center" }),
+                ui.text(file.path, { ...T_MED, grow: 1, shrink: true, minW: 0, truncate: true }),
+                ui.text(file.worktreeName, { ...T_FAINT, truncate: true, shrink: true }),
+                file.additions + file.deletions > 0
+                    ? ui.text(`+${file.additions}`, { w: 42, size: 12, color: "status-success", tabular: true, textAlign: "end", noWrap: true })
+                    : null,
+                file.additions + file.deletions > 0
+                    ? ui.text(`-${file.deletions}`, { w: 42, size: 12, color: "status-danger", tabular: true, textAlign: "end", noWrap: true })
+                    : null,
+            ],
         );
     }
 
@@ -1505,25 +1691,31 @@ export default plugin.defineWindow((ctx) => {
         else if (st.error) text = st.error;
         else if (task.worktrees.length === 0) text = "This task has no git worktrees.";
         else text = "No uncommitted changes across this task's worktrees.";
-        return ui.col({ key: "task-review-empty", w: "full", grow: 1, center: true }, [ui.text(text, { size: 12, color: "text-weak", wrap: true, textAlign: "center" })]);
+        return ui.col({ key: "task-review-empty", w: "full", grow: 1, center: true, px: 24 }, [
+            ui.text(text, { ...T_BODY_MUTED, wrap: true, textAlign: "center" }),
+        ]);
     }
 
     ctx.AddPanel({
         id: "task",
         title: "Task Review",
         icon: "review",
-        render(view: View): UiNode {
+        render(view: View, props: PanelProps): UiNode {
             changed.Version();
             const state = native.state();
             const task = state.task || null;
-            void load(task, false);
+            void load(task);
             const file = currentFile();
+            const panelWidth = typeof props.width === "number" && props.width > 0 ? props.width : 640;
             const body =
                 !task || task.worktrees.length === 0 || st.worktrees.length === 0
                     ? renderEmpty(task)
                     : file
-                      ? ui.col({ key: "task-review-diff-scroll", w: "full", grow: 1, minH: 0, scrollY: true, scrollX: true, px: 0, py: 0 }, [
-                            st.layout === "split" ? renderSplitDiff(view, file) : renderDiff(view, file),
+                      ? ui.col({ key: "task-review-file", w: "full", grow: 1, minH: 0, minW: 0 }, [
+                            renderFileHeader(file),
+                            ui.col({ key: "task-review-diff-scroll", w: "full", grow: 1, minH: 0, scrollY: true, scrollX: true, px: 0, py: 0 }, [
+                                st.layout === "split" ? renderSplitDiff(view, file) : renderDiff(view, file),
+                            ]),
                         ])
                       : renderEmpty(task);
             return ui.col(
@@ -1538,7 +1730,10 @@ export default plugin.defineWindow((ctx) => {
                 },
                 [
                     renderHeader(view, task),
-                    ui.row({ key: "task-review-body", w: "full", grow: 1, minH: 0 }, [renderSidebar(view), ui.col({ grow: 1, minH: 0, minW: 0 }, [body])]),
+                    ui.row({ key: "task-review-body", w: "full", grow: 1, minH: 0 }, [
+                        renderSidebar(view, panelWidth),
+                        ui.col({ key: "task-review-diff", grow: 1, minH: 0, minW: 0 }, [body]),
+                    ]),
                 ],
             );
         },

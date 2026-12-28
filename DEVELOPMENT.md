@@ -63,7 +63,7 @@ unchanged.
       view ─ sidebar · tabs · transcript · composer · side panel · dialogs
         ├ session-view, opencode-pickers, opencode-ui      chat, composer, pickers
         ├ opencode-feature-find                            in-session find
-        ├ opencode-feature-review / -terminal-surface       review panel, terminal tabs
+        ├ opencode-feature-terminal-surface                  terminal tabs
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-feature-dictation                        voice dictation through Hex
         ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
@@ -127,6 +127,9 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   `<leader>rc`/`rd`/`rC`/`rr`/`rl`/`rh`, `q`, `Q`, `R`, `<C-o>`/`<M-i>`), optional split layout,
   and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
   async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
+  The session header's Review button toggles the Task Review panel; dragging the drawer's inner
+  edge resizes it (the width is remembered alongside the session sidebar width). The old built-in
+  Review panel is gone.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
   and count bar, bound like Neovim search (`/` when not typing in the composer, `n`/`N` for next

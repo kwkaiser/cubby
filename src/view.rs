@@ -6,7 +6,7 @@ use session_view::TimelineHost;
 use session_view::composer::dock;
 use session_view::palette::Pal;
 
-use crate::app::{App, Conn, Panel, SIDEBAR_MAX, SIDEBAR_MIN, short_dir};
+use crate::app::{App, Conn, Panel, PANEL_MIN, SIDEBAR_MAX, SIDEBAR_MIN, short_dir};
 use crate::ui;
 use crate::workspace::LineageStep;
 
@@ -87,6 +87,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     el().key("root")
         .w_full()
         .h_full()
+        .on_layout(|s: &mut App, r: [f32; 4]| s.window_w = r[2])
         .on_key_up(|s: &mut App, ev, tx| crate::dictation::key_up(s, ev, tx))
         .on_window_focus(|s: &mut App, focused, tx| crate::dictation::window_focus(s, focused, tx))
         .children(layers)
@@ -99,28 +100,32 @@ fn drawer(s: &App, p: &Pal, rm: bool) -> Option<El> {
         _ => {}
     }
     let shown = s.panel.or_else(|| s.drawer.get().map(|(panel, _)| panel));
-    let width = s.cfg.panel_width;
+    let width = s.panel_width();
     let inner = shown.map(|shown| {
         let body = match shown {
-            Panel::Review => crate::review::panel(s, p),
             Panel::Steps => crate::steps::panel(s, p, rm),
             Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
         };
-        col()
+        let panel = col()
             .key("side-panel")
-            .w(width)
             .h_full()
             .fill(p.bg_base)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(panel_tabs(s, p))
-            .child(body)
+            .child(body);
+        if s.panel_dragging {
+            panel.live_width(&s.panel_live)
+        } else {
+            panel.w(width)
+        }
     });
-    let slot = row()
-        .key("side-drawer")
-        .h_full()
-        .animated_width(if s.panel.is_some() { width } else { 0.0 }, side_spring(rm))
-        .clip_x()
-        .children(inner);
+    let slot = row().key("side-drawer").h_full();
+    let slot = if s.panel.is_some() && s.panel_dragging {
+        slot.live_width(&s.panel_live)
+    } else {
+        slot.animated_width(if s.panel.is_some() { width } else { 0.0 }, side_spring(rm))
+    };
+    let slot = slot.clip_x().children(inner).children(s.panel.and_then(|_| panel_resize_handle(s)));
     Some(inert_when(slot, s.panel.is_none()))
 }
 
@@ -155,7 +160,7 @@ fn picker_layer(s: &App, p: &Pal) -> Vec<El> {
                 s.close_picker(true);
             })
     };
-    let right = s.panel.map(|_| gutter("picker-gutter-right", s.cfg.panel_width));
+    let right = s.panel.map(|_| gutter("picker-gutter-right", s.panel_width()));
     vec![
         row()
             .key("picker-frame")
@@ -218,7 +223,7 @@ fn header(s: &App, p: &Pal) -> El {
         .children(remote)
         .children(leader)
         .children(status)
-        .child(panel_toggle(s, p, Panel::Review, "Review"))
+        .children(s.review_panel().map(|panel| panel_toggle(s, p, panel, "Review")))
 }
 
 fn lineage_chip(p: &Pal, step: &LineageStep, active: bool, previous: Option<&str>, rm: bool) -> El {
@@ -301,6 +306,42 @@ fn resize_handle(s: &App) -> Option<El> {
                     s.sidebar_dragging = false;
                     s.set_sidebar_width(width);
                     s.sidebar_live.snap(s.sidebar_width());
+                    tx.instant();
+                }
+            }),
+    )
+}
+
+fn panel_resize_handle(s: &App) -> Option<El> {
+    s.panel?;
+    Some(
+        el().key("panel-resize")
+            .absolute(0.0, 0.0)
+            .w(8.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    let start = s.panel_width();
+                    d.data = start;
+                    s.panel_dragging = true;
+                    s.panel_live.snap(start);
+                    tx.instant();
+                }
+                Phase::Move => {
+                    let width = (d.data - d.dx).clamp(PANEL_MIN, s.panel_max_width());
+                    s.panel_live.snap(width);
+                    tx.live_only();
+                }
+                Phase::Up => {
+                    let width = if d.cancelled() {
+                        d.data
+                    } else {
+                        (d.data - d.dx).clamp(PANEL_MIN, s.panel_max_width())
+                    };
+                    s.panel_dragging = false;
+                    s.set_panel_width(width);
+                    s.panel_live.snap(s.panel_width());
                     tx.instant();
                 }
             }),

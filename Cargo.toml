@@ -12,8 +12,6 @@ rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b16
 opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
 opencode-ui = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
 opencode-pickers = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-code-view = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-review = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
 opencode-feature-connect = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
 opencode-feature-dictation = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
 opencode-feature-find = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }

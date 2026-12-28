@@ -10,7 +10,7 @@ use opencode_ui::popover::{ComposerPopupRowRef, ComposerPopupSpec, ComposerPopup
 use rune::{Cx, El, TextEdit, Tx};
 use session_view::palette::Pal;
 
-use crate::app::{App, Panel};
+use crate::app::App;
 
 const FILE: &str = "file:";
 const AGENT: &str = "agent:";
@@ -291,7 +291,7 @@ impl SlashHost for App {
         }
         match id {
             "cubby.new" => self.new_session(tx),
-            "cubby.review" => self.toggle_panel(Panel::Review, tx),
+            "cubby.review" => self.toggle_review(tx),
             "cubby.pair" => self.open_pair(tx),
             "cubby.servers" => self.open_servers(tx),
             "cubby.steps" => crate::steps::open_latest(self, tx),

@@ -570,7 +570,7 @@ pub fn panel(s: &App, p: &Pal, rm: bool) -> El {
         let closing = s.steps_closing.contains_key(&st.key);
         let row_version = (
             (s.transcript_rev(&row_sid), open, closing, last, st.kind as u8, status_code(&st.status)),
-            (st.verb.as_str(), st.object.as_deref(), st.ms, st.at, s.cfg.panel_width.to_bits(), rm),
+            (st.verb.as_str(), st.object.as_deref(), st.ms, st.at, s.panel_width().to_bits(), rm),
             (pal.dark, pal.theme, pal.generation),
         );
         rune::memo(format!("step-row-{}", st.key), row_version, || step_row(s, &pal, st, t, last, rm))
@@ -686,7 +686,7 @@ fn step_row(s: &App, p: &Pal, st: &Step, t: &Transcript, last: bool, rm: bool) -
             .min_w(0.0)
             .animated_height_auto(open, spring);
         if mounted {
-            let width = (s.cfg.panel_width - 64.0).max(160.0);
+            let width = (s.panel_width() - 64.0).max(160.0);
             let mut more = col().w_full().gap(6.0);
             if let Some(d) = st.detail(t) {
                 more = more.child(match st.kind {

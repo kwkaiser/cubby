@@ -201,7 +201,6 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         changed |= voice_prompt(s, &session, text);
     }
     changed |= s.pending_event(ty, data);
-    changed |= crate::review::note_event(s, ty, data);
     match ty {
         "session.created" | "session.updated" | "session.deleted" | "session.archived" | "session.unarchived"
         | "session.moved" | "session.renamed" | "session.title.updated" => {

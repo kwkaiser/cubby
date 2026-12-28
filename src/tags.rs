@@ -23,6 +23,8 @@ pub struct Tags {
     pub current: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_width: Option<f32>,
     #[serde(default)]
     pub defined: Vec<String>,
     #[serde(default)]

@@ -68,7 +68,7 @@ fn session_json(info: &SessionInfo, t: Option<&Transcript>, busy: bool) -> Value
 impl App {
     pub fn panel_key(&self) -> Option<String> {
         match self.panel? {
-            Panel::Review | Panel::Steps => None,
+            Panel::Steps => None,
             Panel::Plugin(pi, si) => {
                 let p = self.plugins.list.get(pi as usize)?;
                 let panel = p.panels.get(si as usize)?;
@@ -183,6 +183,7 @@ impl App {
             self.edit.text.len(),
             self.edit.focus,
             &task,
+            self.panel_width().to_bits(),
         )
             .hash(&mut h);
         let state = json!({
@@ -195,7 +196,7 @@ impl App {
             "live": live,
             "panelKey": panel_key,
             "panelOpen": self.panel.is_some(),
-            "panelWidth": self.cfg.panel_width,
+            "panelWidth": self.panel_width(),
             "dialog": self.plugin_dialog.as_ref().map(|(k, _)| k.clone()),
             "dialogData": self.plugin_dialog.as_ref().map(|(_, d)| d.clone()),
             "popover": null,
@@ -317,7 +318,7 @@ impl App {
     fn run_app_command(&mut self, id: &str, tx: &mut Tx) {
         match id {
             "session.new" => self.new_session(tx),
-            "review.toggle" => self.toggle_panel(Panel::Review, tx),
+            "review.toggle" => self.toggle_review(tx),
             _ => {}
         }
     }
@@ -418,7 +419,7 @@ impl App {
 
 pub fn panel_tabs(s: &App, p: &Pal) -> Vec<(Panel, String)> {
     let _ = p;
-    let mut tabs = vec![(Panel::Review, "Review".to_owned())];
+    let mut tabs = Vec::new();
     if s.steps.is_some() {
         tabs.push((Panel::Steps, "Steps".to_owned()));
     }

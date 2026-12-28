@@ -12,7 +12,6 @@ mod events;
 mod filter;
 mod find;
 mod remote;
-mod review;
 mod plugins;
 mod service;
 mod steps;
@@ -56,7 +55,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= suggest::poll(s, tx);
     changed |= s.sync_plugins(tx);
     changed |= dock::sync(s, tx);
-    changed |= review::poll(s, tx);
     changed |= term::poll(s, tx);
     changed |= workspace::poll_leader(s, tx);
     changed |= steps::poll(s, tx);
@@ -94,7 +92,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.keys.hit(keymap::Scope::Global, "review", ev) {
-        s.toggle_panel(app::Panel::Review, tx);
+        s.toggle_review(tx);
         return true;
     }
     if s.keys.hit(keymap::Scope::Global, "new-session", ev) {
