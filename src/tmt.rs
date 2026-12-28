@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,35 +6,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::app::App;
 
 pub fn recent_worktree(s: &App) -> Option<String> {
-    let mut dirs: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(id) = &s.active
-        && let Some(dir) = s.session(id).map(|i| i.directory.to_string())
-        && !dir.is_empty()
-        && seen.insert(dir.clone())
-    {
-        dirs.push(dir);
-    }
-    let mut infos: Vec<&opencode_kit::model::SessionInfo> = s
-        .sessions
-        .iter()
-        .chain(s.archive.sessions.iter())
-        .chain(s.children.values().flatten())
-        .collect();
-    infos.sort_by_key(|i| Reverse(crate::workspace::activity(i)));
-    for info in infos {
-        let dir = info.directory.to_string();
-        if !dir.is_empty() && seen.insert(dir.clone()) {
-            dirs.push(dir);
-        }
-    }
-    for dir in dirs {
-        if let Some(worktree) = worktree_for_session_dir(&dir) {
-            return Some(worktree);
-        }
+    let dir = s
+        .active
+        .as_deref()
+        .and_then(|id| s.session(id))
+        .map(|i| i.directory.to_string())
+        .filter(|dir| !dir.is_empty())?;
+    if let Some(worktree) = worktree_for_session_dir(&dir) {
+        return Some(worktree);
     }
     let root = tmt_root()?;
-    recent_from_root(&root)
+    let task = task_for_session(&root, Path::new(&dir))?;
+    let worktree = pick_worktree(&task, Some(Path::new(&dir)))?;
+    Some(worktree.to_string_lossy().into_owned())
 }
 
 fn tmt_root() -> Option<PathBuf> {
@@ -220,12 +203,45 @@ fn tasks_in(root: &Path) -> Vec<PathBuf> {
     tasks
 }
 
-fn recent_from_root(root: &Path) -> Option<String> {
-    let mut tasks: Vec<(SystemTime, PathBuf)> = tasks_in(root).into_iter().map(|task| (task_activity(&task), task)).collect();
+fn task_base(task: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(task.join(".tmt")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("base=").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else { return path.to_path_buf() };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { return path.to_path_buf() };
+        cur = parent;
+    }
+}
+
+fn task_for_session(root: &Path, session_dir: &Path) -> Option<PathBuf> {
+    let dir = normalize(session_dir);
+    let mut tasks: Vec<(SystemTime, PathBuf)> = tasks_in(root)
+        .into_iter()
+        .filter(|task| {
+            task_base(task).is_some_and(|base| {
+                let base = normalize(&base);
+                dir == base || dir.starts_with(&base)
+            })
+        })
+        .map(|task| (task_activity(&task), task))
+        .collect();
     tasks.sort_by_key(|(at, path)| (Reverse(*at), path.clone()));
-    let (_, task) = tasks.into_iter().next()?;
-    let worktree = pick_worktree(&task, None)?;
-    Some(worktree.to_string_lossy().into_owned())
+    tasks.into_iter().next().map(|(_, task)| task)
 }
 
 #[cfg(test)]
@@ -269,14 +285,38 @@ mod tests {
     }
 
     #[test]
-    fn newest_task_is_used_when_no_session_matches() {
+    fn newest_task_for_session_base_is_selected() {
         let root = temp_root();
-        let old = task(&root, "personal", "personal-old", "2026-12-27T00:00:00Z");
-        let old_wt = worktree(&old, "repo");
-        let new = task(&root, "personal", "personal-new", "2026-12-28T00:00:00Z");
-        let new_wt = worktree(&new, "repo");
-        assert_eq!(recent_from_root(&root).as_deref(), Some(new_wt.to_string_lossy().as_ref()));
-        assert!(old_wt.exists());
+        let base_a = root.join("base-a");
+        let base_b = root.join("base-b");
+        fs::create_dir_all(&base_a).unwrap();
+        fs::create_dir_all(&base_b).unwrap();
+        let task_in = |name: &str, base: &Path, topic: &str, updated: &str| {
+            let dir = root.join(name).join(topic);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".tmt"), format!("topic={topic}\nbase={}\n", base.display())).unwrap();
+            fs::write(dir.join(".tmt-status"), format!("state=running\nupdated={updated}\nmessage=\n")).unwrap();
+            dir
+        };
+        let old = task_in("a", &base_b, "base-b-old", "2026-12-27T00:00:00Z");
+        worktree(&old, "repo");
+        let new = task_in("a", &base_b, "base-b-new", "2026-12-28T00:00:00Z");
+        worktree(&new, "repo");
+        let mine = task_in("a", &base_a, "base-a-mine", "2026-12-26T00:00:00Z");
+        let mine_wt = worktree(&mine, "repo");
+        assert_eq!(
+            task_for_session(&root, &base_a).as_deref(),
+            Some(mine.as_path())
+        );
+        assert_eq!(
+            task_for_session(&root, &base_a.join("repo").join("src")).as_deref(),
+            Some(mine.as_path())
+        );
+        assert_eq!(task_for_session(&root, &temp_root()).as_deref(), None);
+        assert_eq!(
+            pick_worktree(&task_for_session(&root, &base_a).unwrap(), Some(&base_a)).as_deref(),
+            Some(mine_wt.as_path())
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
