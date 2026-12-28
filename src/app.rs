@@ -773,6 +773,12 @@ impl App {
         Some((mid, prompt))
     }
 
+    fn first_user_turn(&self, session: &str) -> bool {
+        self.transcripts
+            .get(session)
+            .is_none_or(|t| !t.messages.iter().any(|m| matches!(m, Message::User { .. })))
+    }
+
     pub fn send_from(&mut self, from: &str, tx: &mut Tx) {
         let raw = self.edit.text.clone();
         if opencode_feature_composer_input::slash::run_slash(self, &raw, tx) {
@@ -784,6 +790,7 @@ impl App {
         let entry = Entry::of(&self.edit);
         let draft_key = self.active.is_none().then(|| self.draft_key());
         let first_message = raw.trim().to_owned();
+        let first_turn = self.active.as_deref().is_none_or(|session| self.first_user_turn(session));
         let preferred_provider = prompt.model.as_ref().map(|model| model.provider.clone());
         let session = match self.active.clone() {
             Some(session) => {
@@ -796,10 +803,12 @@ impl App {
                 self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
                 self.note_transcript_changed(&session);
                 self.active = Some(session.clone());
-                crate::autotag::start(self, &session, &first_message, preferred_provider.as_deref());
                 session
             }
         };
+        if first_turn {
+            crate::autotag::start(self, &session, &first_message, preferred_provider.as_deref());
+        }
         if let Some(t) = self.transcripts.get_mut(&session) {
             t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
             self.note_transcript_changed(&session);
@@ -1325,6 +1334,61 @@ mod tests {
     fn type_text(s: &mut App, text: &str) {
         s.edit = TextEdit::new(text);
         s.edit.focused = true;
+    }
+
+    fn live_link(s: &mut App) {
+        use std::ops::ControlFlow;
+        let reads = opencode_kit::async_task::async_queue("test-reads", |_: Request| async { ControlFlow::Continue(()) });
+        let writes = opencode_kit::async_task::async_queue("test-writes", |_: Write| async { ControlFlow::Continue(()) });
+        let (_tx, inbox) = std::sync::mpsc::channel();
+        s.conn = Conn::Live(Link { server: Server::anonymous("http://127.0.0.1:1"), reads, writes, inbox });
+    }
+
+    fn enable_auto_tags(s: &mut App) {
+        s.tags.define("cubby");
+        s.cfg.auto_tags.enabled = true;
+        s.cfg.auto_tags.model = Some("invalid".into());
+    }
+
+    #[test]
+    fn auto_tags_first_message_in_preexisting_session() {
+        let mut s = app(&["ses_a"]);
+        live_link(&mut s);
+        enable_auto_tags(&mut s);
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        type_text(&mut s, "Fix the flaky deploy");
+        let mut tx = Tx::default();
+        s.send_from("prompt", &mut tx);
+        assert!(s.auto_tags.pending.contains_key("ses_a"));
+    }
+
+    #[test]
+    fn auto_tags_new_session() {
+        let mut s = app(&[]);
+        live_link(&mut s);
+        enable_auto_tags(&mut s);
+        type_text(&mut s, "Fix the flaky deploy");
+        let mut tx = Tx::default();
+        s.send_from("prompt", &mut tx);
+        assert_eq!(s.auto_tags.pending.len(), 1);
+        assert!(s.auto_tags.pending.contains_key(s.active.as_deref().expect("active session")));
+    }
+
+    #[test]
+    fn auto_tags_does_not_rerun_on_later_messages() {
+        let mut s = app(&["ses_a"]);
+        live_link(&mut s);
+        enable_auto_tags(&mut s);
+        s.active = Some("ses_a".into());
+        let messages = opencode_kit::model::parse_messages(&serde_json::json!({ "data": [
+            { "id": "msg_1", "type": "user", "time": { "created": 1 }, "text": "hello" },
+        ] }));
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), messages));
+        type_text(&mut s, "Follow up");
+        let mut tx = Tx::default();
+        s.send_from("prompt", &mut tx);
+        assert!(!s.auto_tags.pending.contains_key("ses_a"));
     }
 
     #[test]
