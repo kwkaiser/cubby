@@ -871,6 +871,25 @@ export default plugin.defineWindow((ctx) => {
         return null;
     }
 
+    function editOrCreateCommentAtCursor(): void {
+        const file = currentFile();
+        const line = currentLine();
+        if (file && line) {
+            const a = st.visualAnchor === null ? st.line : Math.min(st.visualAnchor, st.line);
+            const b = st.visualAnchor === null ? st.line : Math.max(st.visualAnchor, st.line);
+            for (let i = a; i <= b; i++) {
+                const l = file.lines[i];
+                if (!l) continue;
+                const existing = commentOnLine(file, l);
+                if (existing) {
+                    editComment(existing);
+                    return;
+                }
+            }
+        }
+        openEditorForSelection();
+    }
+
     function openEditorForSelection(): void {
         const file = currentFile();
         if (!file) return;
@@ -1150,7 +1169,7 @@ export default plugin.defineWindow((ctx) => {
             return;
         }
         if (k === "c") {
-            openEditorForSelection();
+            editOrCreateCommentAtCursor();
             return;
         }
         if (k === "d" && !shifted) {
@@ -1279,7 +1298,7 @@ export default plugin.defineWindow((ctx) => {
         }
         if (ctrl || alt || meta) return false;
         if (key === "?") {
-            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c d gd []c · r or Space r: c/d/C/r/l/h/o/i · leader shift F fullscreen · q abort · Q submit";
+            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c add/edit d gd []c · r or Space r: c/d/C/r/l/h/o/i · leader shift F fullscreen · q abort · Q submit";
             fire();
             return true;
         }
@@ -1435,7 +1454,7 @@ export default plugin.defineWindow((ctx) => {
             return true;
         }
         if (key === "c") {
-            openEditorForSelection();
+            editOrCreateCommentAtCursor();
             return true;
         }
         if (key === "d") {
@@ -1458,124 +1477,128 @@ export default plugin.defineWindow((ctx) => {
         }
     });
 
-    function renderCommentCard(view: View, comment: ReviewComment, key: string): UiNode {
+    function renderCommentCard(view: View, comment: ReviewComment, key: string, maxW: number): UiNode {
         const isEditing = st.editing !== null && st.editing.commentId === comment.id;
-        return ui.col(
-            {
-                key,
-                w: "full",
-                ml: 100,
-                mr: 16,
-                my: 4,
-                px: 12,
-                py: 10,
-                gap: 8,
-                radius: 8,
-                fill: "surface-1",
-                border: "border-base",
-                borderWidth: 1,
-                shadow: "raised",
-            },
-            [
-                ui.row(
-                    { w: "full", gap: 8, align: "center" },
-                    [
-                        ui.text(`Comment ${comment.id} · ${comment.path}:${comment.lineStart}${comment.lineEnd !== comment.lineStart ? `-${comment.lineEnd}` : ""}`, {
-                            ...T_SMALL,
-                            grow: 1,
-                            truncate: true,
-                        }),
-                        isEditing ? ui.text(vimLabel(), { ...T_FAINT, mono: true }) : null,
-                        ui.box(
-                            { role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(() => editComment(comment)) },
-                            [ui.text("Edit", T_SMALL)],
-                        ),
-                        ui.box(
-                            {
-                                role: "button",
-                                px: 8,
-                                py: 3,
-                                radius: 5,
-                                hover: "surface-hover",
-                                cursor: "pointer",
-                                onPress: view.Handler(() => {
-                                    st.comments = st.comments.filter((c) => c.id !== comment.id);
-                                    if (st.editing && st.editing.commentId === comment.id) {
-                                        st.editing = null;
-                                        native.act("pluginFieldBlur", {});
-                                    }
-                                    fire();
-                                }),
-                            },
-                            [ui.text("Delete", T_SMALL)],
-                        ),
-                    ],
-                ),
-                isEditing
-                    ? ui.field({
-                          editor,
-                          key: `editor-inline-${comment.id}`,
-                          w: "full",
-                          multiline: true,
-                          mono: true,
-                          placeholder:
-                              vimBuf.mode === "normal"
-                                  ? "NORMAL · Enter: save · Esc: discard · i: edit"
-                                  : "Write feedback… (Esc: normal · Mod+Enter: save)",
-                          keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
-                          onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
-                      })
-                    : ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" }),
-            ],
-        );
-    }
-
-    function renderNewEditor(view: View, editing: Editing, key: string): UiNode {
-        return ui.col(
-            {
-                key,
-                w: "full",
-                ml: 100,
-                mr: 16,
-                my: 4,
-                px: 12,
-                py: 10,
-                gap: 8,
-                radius: 8,
-                fill: "surface-1",
-                border: "accent",
-                borderWidth: 1,
-                shadow: "raised",
-            },
-            [
-                ui.row(
-                    { w: "full", gap: 8, align: "center" },
-                    [
-                        ui.text(
-                            `New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`,
-                            { ...T_SMALL, grow: 1, truncate: true },
-                        ),
-                        ui.text(vimLabel(), { ...T_FAINT, mono: true }),
-                    ],
-                ),
-                ui.field({
-                    editor,
-                    key: `${key}-field`,
+        return ui.col({ key: `${key}-slot`, w: "full", maxW, minW: 0, pl: 100, pr: 16, my: 4 }, [
+            ui.col(
+                {
+                    key,
                     w: "full",
-                    multiline: true,
-                    mono: true,
-                    placeholder:
-                        vimBuf.mode === "normal"
-                            ? "NORMAL · Enter: save · Esc: discard · i: edit"
-                            : "Write feedback… (Esc: normal · Mod+Enter: save)",
-                    keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
-                    onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
-                }),
-            ],
-        );
+                    minW: 0,
+                    shrink: true,
+                    px: 12,
+                    py: 10,
+                    gap: 8,
+                    radius: 8,
+                    fill: "surface-1",
+                    border: "border-base",
+                    borderWidth: 1,
+                    shadow: "raised",
+                },
+                [
+                    ui.row(
+                        { w: "full", minW: 0, gap: 8, align: "center" },
+                        [
+                            ui.text(`Comment ${comment.id} · ${comment.path}:${comment.lineStart}${comment.lineEnd !== comment.lineStart ? `-${comment.lineEnd}` : ""}`, {
+                                ...T_SMALL,
+                                grow: 1,
+                                shrink: true,
+                                minW: 0,
+                                truncate: true,
+                            }),
+                            ui.box(
+                                { role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(() => editComment(comment)) },
+                                [ui.text("Edit", T_SMALL)],
+                            ),
+                            ui.box(
+                                {
+                                    role: "button",
+                                    px: 8,
+                                    py: 3,
+                                    radius: 5,
+                                    hover: "surface-hover",
+                                    cursor: "pointer",
+                                    onPress: view.Handler(() => {
+                                        st.comments = st.comments.filter((c) => c.id !== comment.id);
+                                        if (st.editing && st.editing.commentId === comment.id) {
+                                            st.editing = null;
+                                            native.act("pluginFieldBlur", {});
+                                        }
+                                        fire();
+                                    }),
+                                },
+                                [ui.text("Delete", T_SMALL)],
+                            ),
+                        ],
+                    ),
+                    isEditing ? ui.text(vimLabel(), { ...T_FAINT, mono: true }) : null,
+                    isEditing
+                        ? ui.field({
+                              editor,
+                              key: `${key}-field`,
+                              w: "full",
+                              multiline: true,
+                              mono: true,
+                              placeholder:
+                                  vimBuf.mode === "normal"
+                                      ? "NORMAL · Enter: save · Esc: discard · i: edit"
+                                      : "Write feedback… (Esc: normal · Mod+Enter: save)",
+                              keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
+                              onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
+                          })
+                        : ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" }),
+                ],
+            ),
+        ]);
     }
 
-    function renderDiff(view: View, file: ReviewFile): UiNode {
+    function renderNewEditor(view: View, editing: Editing, key: string, maxW: number): UiNode {
+        return ui.col({ key: `${key}-slot`, w: "full", maxW, minW: 0, pl: 100, pr: 16, my: 4 }, [
+            ui.col(
+                {
+                    key,
+                    w: "full",
+                    minW: 0,
+                    shrink: true,
+                    px: 12,
+                    py: 10,
+                    gap: 8,
+                    radius: 8,
+                    fill: "surface-1",
+                    border: "accent",
+                    borderWidth: 1,
+                    shadow: "raised",
+                },
+                [
+                    ui.row(
+                        { w: "full", minW: 0, gap: 8, align: "center" },
+                        [
+                            ui.text(
+                                `New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`,
+                                { ...T_SMALL, grow: 1, shrink: true, minW: 0, truncate: true },
+                            ),
+                        ],
+                    ),
+                    ui.text(vimLabel(), { ...T_FAINT, mono: true }),
+                    ui.field({
+                        editor,
+                        key: `${key}-field`,
+                        w: "full",
+                        multiline: true,
+                        mono: true,
+                        placeholder:
+                            vimBuf.mode === "normal"
+                                ? "NORMAL · Enter: save · Esc: discard · i: edit"
+                                : "Write feedback… (Esc: normal · Mod+Enter: save)",
+                        keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
+                        onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
+                    }),
+                ],
+            ),
+        ]);
+    }
+
+    function renderDiff(view: View, file: ReviewFile, viewportWidth: number): UiNode {
         const children: UiNode[] = [];
         let lastHunk = -2;
         const visual = st.visualAnchor === null ? null : [Math.min(st.visualAnchor, st.line), Math.max(st.visualAnchor, st.line)];
@@ -1659,7 +1682,7 @@ export default plugin.defineWindow((ctx) => {
                             const l = file.lines[i];
                             st.col = clampCol(l.text, st.col);
                             st.visualAnchor = null;
-                            openEditorForSelection();
+                            editOrCreateCommentAtCursor();
                         }),
                     },
                     [ui.text(comment ? "●" : "+", { size: 13, color: comment ? "text-interactive" : "text-weaker" })],
@@ -1694,9 +1717,9 @@ export default plugin.defineWindow((ctx) => {
                 ),
             );
             if (comment) {
-                children.push(renderCommentCard(view, comment, `comment-${comment.id}-${i}`));
+                children.push(renderCommentCard(view, comment, `comment-${comment.id}-${i}`, viewportWidth));
             } else if (editingHere && st.editing) {
-                children.push(renderNewEditor(view, st.editing, `editor-inline-new-${i}`));
+                children.push(renderNewEditor(view, st.editing, `editor-inline-new-${i}`, viewportWidth));
             }
         }
         return ui.col({ key: "review-file-lines", w: "full", gap: 0 }, children);
@@ -1767,7 +1790,7 @@ export default plugin.defineWindow((ctx) => {
         return rows;
     }
 
-    function renderSplitDiff(view: View, file: ReviewFile): UiNode {
+    function renderSplitDiff(view: View, file: ReviewFile, viewportWidth: number): UiNode {
         const rows = buildSplitRows(file);
         const children: UiNode[] = [];
         const visual = st.visualAnchor === null ? null : [Math.min(st.visualAnchor, st.line), Math.max(st.visualAnchor, st.line)];
@@ -1827,7 +1850,7 @@ export default plugin.defineWindow((ctx) => {
                                 const l = file.lines[index];
                                 st.col = clampCol(l.text, st.col);
                                 st.visualAnchor = null;
-                                openEditorForSelection();
+                                editOrCreateCommentAtCursor();
                             }),
                         },
                         [ui.text(hasComment ? "●" : "+", { size: 13, color: hasComment ? "text-interactive" : "text-weaker" })],
@@ -1886,10 +1909,10 @@ export default plugin.defineWindow((ctx) => {
                 for (const comment of commentsOnLine(file, line)) {
                     if (seen.has(comment.id)) continue;
                     seen.add(comment.id);
-                    children.push(renderCommentCard(view, comment, `split-comment-${comment.id}-${r}`));
+                    children.push(renderCommentCard(view, comment, `split-comment-${comment.id}-${r}`, viewportWidth));
                 }
                 if (isEditingNewAt(file, line, index) && st.editing) {
-                    children.push(renderNewEditor(view, st.editing, `split-editor-new-${r}-${index}`));
+                    children.push(renderNewEditor(view, st.editing, `split-editor-new-${r}-${index}`, viewportWidth));
                 }
             }
         }
@@ -2113,10 +2136,14 @@ export default plugin.defineWindow((ctx) => {
         return out;
     }
 
-    function renderSidebar(view: View, panelWidth: number, fullscreen: boolean): UiNode {
-        const width = fullscreen
+    function sidebarWidth(panelWidth: number, fullscreen: boolean): number {
+        return fullscreen
             ? Math.max(160, Math.min(300, Math.round(panelWidth * 0.22)))
             : Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
+    }
+
+    function renderSidebar(view: View, panelWidth: number, fullscreen: boolean): UiNode {
+        const width = sidebarWidth(panelWidth, fullscreen);
         const rows: UiNode[] = [];
         const entries = treeRows();
         const indices = new Map<string, number>();
@@ -2267,6 +2294,7 @@ export default plugin.defineWindow((ctx) => {
             const file = currentFile();
             const fullscreen = !!state.panelFullscreen;
             const panelWidth = typeof props.width === "number" && props.width > 0 ? props.width : 640;
+            const diffWidth = Math.max(0, panelWidth - sidebarWidth(panelWidth, fullscreen));
             const body =
                 !task || task.worktrees.length === 0 || st.worktrees.length === 0
                     ? renderEmpty(task)
@@ -2274,7 +2302,7 @@ export default plugin.defineWindow((ctx) => {
                       ? ui.col({ key: "task-review-file", w: "full", grow: 1, minH: 0, minW: 0 }, [
                             renderFileHeader(file),
                             ui.col({ key: "task-review-diff-scroll", w: "full", grow: 1, minH: 0, scrollY: true, scrollX: true, px: 0, py: 0 }, [
-                                st.layout === "split" ? renderSplitDiff(view, file) : renderDiff(view, file),
+                                st.layout === "split" ? renderSplitDiff(view, file, diffWidth) : renderDiff(view, file, diffWidth),
                             ]),
                         ])
                       : renderEmpty(task);
