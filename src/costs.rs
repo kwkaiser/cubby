@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use opencode_kit::async_task::spawn_async;
 use opencode_kit::client::Server;
@@ -11,7 +12,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_ui::style::{H1, UI_SMALL};
 use opencode_ui::widgets::{BODY_MED, LABEL};
 use rune::{Cursor, El, Key, KeyEvent, LocalTime, Mods, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_theme_opencode::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE, RESET, WINDOW_ANALYTICS};
+use rune_theme_opencode::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE, GLOBE, RESET, WINDOW_ANALYTICS};
 use serde::Deserialize;
 use session_view::palette::Pal;
 
@@ -197,6 +198,29 @@ pub struct Analysis {
     pub overlap: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct OpenRouterUsage {
+    pub daily: f64,
+    pub weekly: f64,
+    pub monthly: f64,
+    pub lifetime: f64,
+}
+
+impl OpenRouterUsage {
+    fn for_view(&self, preset: RangePreset, window: Option<Window>, filter: Option<&Filter>) -> Option<(&'static str, f64)> {
+        if window.is_some() || filter.is_some() {
+            return None;
+        }
+        match preset {
+            RangePreset::Day => Some(("today (UTC)", self.daily)),
+            RangePreset::Week => Some(("this week (UTC)", self.weekly)),
+            RangePreset::Month => Some(("this month (UTC)", self.monthly)),
+            RangePreset::Quarter => None,
+            RangePreset::All => Some(("all time", self.lifetime)),
+        }
+    }
+}
+
 enum CostsMsg {
     Sessions {
         generation: u64,
@@ -205,6 +229,10 @@ enum CostsMsg {
     Events {
         generation: u64,
         items: Vec<(String, Option<Vec<CostEvent>>)>,
+    },
+    OpenRouter {
+        generation: u64,
+        usage: Option<OpenRouterUsage>,
     },
     Finished {
         generation: u64,
@@ -236,6 +264,8 @@ pub struct Costs {
     pub bucket: BucketChoice,
     pub group: GroupBy,
     pub filter: Option<Filter>,
+    pub openrouter: Option<OpenRouterUsage>,
+    pub demo: bool,
     rx: Option<Receiver<CostsMsg>>,
     generation: u64,
     cache: RefCell<Option<(u64, Analysis)>>,
@@ -259,6 +289,8 @@ impl Default for Costs {
             bucket: BucketChoice::Auto,
             group: GroupBy::Tag,
             filter: None,
+            openrouter: None,
+            demo: false,
             rx: None,
             generation: 0,
             cache: RefCell::new(None),
@@ -302,6 +334,7 @@ impl Costs {
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let mut disconnected = false;
     let mut msgs = Vec::new();
     if let Some(rx) = &s.costs.rx {
         loop {
@@ -309,13 +342,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 Ok(m) => msgs.push(m),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if s.costs.loading {
-                        s.costs.loading = false;
-                        s.costs.error = Some("Cost loading stopped".into());
-                        s.costs.touch();
-                        changed = true;
-                    }
-                    s.costs.rx = None;
+                    disconnected = true;
                     break;
                 }
             }
@@ -323,6 +350,15 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     for msg in msgs {
         changed |= handle_msg(s, msg, tx);
+    }
+    if disconnected {
+        s.costs.rx = None;
+        if s.costs.loading {
+            s.costs.loading = false;
+            s.costs.error = Some("Cost loading stopped".into());
+            s.costs.touch();
+            changed = true;
+        }
     }
     changed
 }
@@ -379,6 +415,15 @@ fn handle_msg(s: &mut App, msg: CostsMsg, tx: &mut Tx) -> bool {
             }
             changed
         }
+        CostsMsg::OpenRouter { generation, usage } => {
+            if generation != s.costs.generation {
+                return false;
+            }
+            s.costs.openrouter = usage;
+            s.costs.touch();
+            tx.instant();
+            true
+        }
         CostsMsg::Finished { generation } => {
             if generation != s.costs.generation {
                 return false;
@@ -406,6 +451,7 @@ fn handle_msg(s: &mut App, msg: CostsMsg, tx: &mut Tx) -> bool {
 impl App {
     pub fn open_costs(&mut self, tx: &mut Tx) {
         self.costs.open = true;
+        self.costs.demo = false;
         self.costs.anchor_now = self.now_ms();
         self.costs.touch();
         self.nav = None;
@@ -458,10 +504,24 @@ impl App {
         self.costs.loading = true;
         self.costs.error = None;
         self.costs.anchor_now = self.now_ms();
+        self.costs.demo = false;
+        self.costs.openrouter = None;
         self.costs.touch();
         let (tx_msg, rx) = std::sync::mpsc::channel();
         self.costs.rx = Some(rx);
         let waker = self.waker.clone();
+        {
+            let server = server.clone();
+            let tx_or = tx_msg.clone();
+            let waker = waker.clone();
+            let _ = spawn_async("cubby-costs-openrouter", async move {
+                let usage = fetch_openrouter_usage(&server).await;
+                let _ = tx_or.send(CostsMsg::OpenRouter { generation, usage });
+                if let Some(w) = &waker {
+                    w();
+                }
+            });
+        }
         let _ = spawn_async("cubby-costs", async move {
             let sessions = match fetch_all_sessions(&server).await {
                 Ok(sessions) => sessions,
@@ -1080,6 +1140,39 @@ fn encode(s: &str) -> String {
         .collect()
 }
 
+async fn fetch_openrouter_usage(server: &Server) -> Option<OpenRouterUsage> {
+    let creds = server.get("/api/credential").await.ok()?;
+    let key = creds.get("data")?.as_array()?.iter().find_map(|entry| {
+        let matches = entry.get("integrationID").and_then(|v| v.as_str()) == Some("openrouter")
+            && entry.get("active").and_then(|v| v.as_bool()) == Some(true)
+            && entry.pointer("/value/type").and_then(|v| v.as_str()) == Some("key");
+        matches.then(|| entry.pointer("/value/key").and_then(|v| v.as_str()).map(str::to_owned)).flatten()
+    })?;
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut resp = agent
+        .get("https://openrouter.ai/api/v1/key")
+        .header("Authorization", &format!("Bearer {key}"))
+        .header("Accept", "application/json")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let body = resp.body_mut().read_to_string().ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let data = value.get("data")?;
+    Some(OpenRouterUsage {
+        daily: data.get("usage_daily").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        weekly: data.get("usage_weekly").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        monthly: data.get("usage_monthly").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        lifetime: data.get("usage").and_then(|v| v.as_f64()).unwrap_or(0.0),
+    })
+}
+
 async fn fetch_all_sessions(server: &Server) -> Result<Vec<SessionInfo>, String> {
     const LIMIT: usize = 500;
     let mut out = Vec::new();
@@ -1386,6 +1479,16 @@ fn header(s: &App, p: &Pal) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(icon(&WINDOW_ANALYTICS, 18.0).color(p.icon))
         .child(text("Costs").font(H1).color(p.text))
+        .children(s.costs.demo.then(|| {
+            row()
+                .key("costs-demo-badge")
+                .px(8.0)
+                .h(22.0)
+                .center_y()
+                .radius(5.0)
+                .fill(p.row_active)
+                .child(text("Sample data").font(LABEL).color(p.warning))
+        }))
         .children(status.map(|status| {
             text(status)
                 .font(LABEL)
@@ -1531,6 +1634,55 @@ fn summary(s: &App, a: &Analysis, p: &Pal) -> El {
             card("Tokens".into(), token_label(a.tokens), "input, output and cache".into(), p),
             card("Peak bucket".into(), peak_value, peak_caption, p),
         ])
+}
+
+fn openrouter_bar(s: &App, a: &Analysis, p: &Pal) -> Option<El> {
+    let usage = s.costs.openrouter.as_ref()?;
+    let (period, reported) = usage.for_view(s.costs.preset, s.costs.window, s.costs.filter.as_ref())?;
+    if reported <= 0.0 {
+        return None;
+    }
+    let diff = reported - a.total;
+    let note = if diff.abs() < 0.02 {
+        format!("Matches the {} recorded by OpenCode sessions", money(a.total))
+    } else if diff > 0.0 {
+        format!(
+            "{} is not attributable to sessions in this server (other clients on the same key or history missing from the session database)",
+            money(diff)
+        )
+    } else {
+        format!("{} less than the {} recorded by OpenCode sessions", money(-diff), money(a.total))
+    };
+    Some(
+        col()
+            .key("costs-openrouter")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(10.0)
+            .fill(p.bg_base)
+            .border(1.0, p.border)
+            .child(
+                row()
+                    .key("costs-openrouter-top")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&GLOBE, 14.0).color(p.icon_faint))
+                    .child(
+                        text(format!("OpenRouter reports {} {} on this key", money(reported), period))
+                            .font(LABEL)
+                            .color(p.text)
+                            .max_lines(1)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(el().grow(1.0))
+                    .child(text(format!("session spend {}", money(a.total))).font(UI_SMALL).color(p.muted)),
+            )
+            .child(text(note).key("costs-openrouter-note").font(UI_SMALL).color(p.faint).max_lines(2)),
+    )
 }
 
 fn timeline(s: &App, a: &Analysis, p: &Pal) -> El {
@@ -1813,6 +1965,7 @@ pub fn page(s: &App, p: &Pal) -> Option<El> {
         .gap(16.0)
         .child(range_bar(s, &analysis, p))
         .child(summary(s, &analysis, p))
+        .children(openrouter_bar(s, &analysis, p))
         .child(timeline(s, &analysis, p))
         .child(breakdown(s, &analysis, p))
         .child(hints(p));
@@ -1927,6 +2080,8 @@ pub fn scene(s: &mut App) {
     s.costs.bucket = BucketChoice::Auto;
     s.costs.group = GroupBy::Tag;
     s.costs.filter = None;
+    s.costs.openrouter = None;
+    s.costs.demo = true;
     s.costs.touch();
 }
 
@@ -1965,6 +2120,19 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
         });
+    }
+
+    #[test]
+    fn openrouter_reference_matches_presets() {
+        let usage = OpenRouterUsage { daily: 1.0, weekly: 2.0, monthly: 3.0, lifetime: 4.0 };
+        assert_eq!(usage.for_view(RangePreset::Day, None, None), Some(("today (UTC)", 1.0)));
+        assert_eq!(usage.for_view(RangePreset::Week, None, None), Some(("this week (UTC)", 2.0)));
+        assert_eq!(usage.for_view(RangePreset::Month, None, None), Some(("this month (UTC)", 3.0)));
+        assert_eq!(usage.for_view(RangePreset::All, None, None), Some(("all time", 4.0)));
+        assert_eq!(usage.for_view(RangePreset::Quarter, None, None), None);
+        assert_eq!(usage.for_view(RangePreset::Month, Some(Window { from: 1, to: 2 }), None), None);
+        let filter = Filter { dim: GroupBy::Tag, key: "work".into() };
+        assert_eq!(usage.for_view(RangePreset::Month, None, Some(&filter)), None);
     }
 
     #[test]
