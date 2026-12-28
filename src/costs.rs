@@ -1518,7 +1518,7 @@ fn chip(label: String, active: bool, p: &Pal) -> El {
         .child(text(label).font(LABEL).color(if active { p.text } else { p.muted }).max_lines(1))
 }
 
-fn header(s: &App, p: &Pal) -> El {
+fn header(s: &App, p: &Pal, titlebar_inset: f32) -> El {
     let status = if s.costs.loading && s.costs.loaded_at == 0 {
         let text = if s.costs.requested > 0 {
             format!("Loading {}/{} sessions…", s.costs.loaded, s.costs.requested)
@@ -1547,7 +1547,8 @@ fn header(s: &App, p: &Pal) -> El {
         .key("costs-header")
         .w_full()
         .h(56.0)
-        .px(24.0)
+        .pl(24.0 + titlebar_inset)
+        .pr(24.0)
         .gap(10.0)
         .center_y()
         .fill(p.bg_deep)
@@ -2024,7 +2025,7 @@ fn hints(p: &Pal) -> El {
         )
 }
 
-pub fn page(s: &App, p: &Pal) -> Option<El> {
+pub fn page(s: &App, p: &Pal, titlebar_inset: f32) -> Option<El> {
     if !s.costs.open {
         return None;
     }
@@ -2057,7 +2058,7 @@ pub fn page(s: &App, p: &Pal) -> Option<El> {
             .w_full()
             .h_full()
             .fill(p.bg_deep)
-            .child(header(s, p))
+            .child(header(s, p, titlebar_inset))
             .child(body),
     )
 }
