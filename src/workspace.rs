@@ -368,6 +368,9 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. }) {
         return false;
     }
+    if s.search.is_open() {
+        return false;
+    }
     if s.leader.is_some() || !s.strokes.is_empty() {
         return leader_key(s, ev, tx);
     }
@@ -432,6 +435,9 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
     if s.task_picker.is_some() {
         s.close_task_picker(tx);
     }
+    if id != "session-search" && s.search.is_open() {
+        crate::search::close(s, tx);
+    }
     if id != "find" && s.find.is_open() {
         crate::find::close(s, tx);
     }
@@ -468,6 +474,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "costs" => s.open_costs(tx),
         "task" => s.open_task_picker(tx),
         "find" => crate::find::open(s, tx),
+        "session-search" => crate::search::open(s, tx),
         "toggle-archived" => s.toggle_archived(tx),
         "archive" => match s.tag_target() {
             Some(id) => {

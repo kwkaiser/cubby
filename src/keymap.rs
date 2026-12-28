@@ -93,6 +93,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "steps", &["s"], "steps panel"),
     act(Leader, "review-fullscreen", &["z"], "review fullscreen"),
     act(Leader, "find", &["f s"], "find in session"),
+    act(Leader, "session-search", &["F F", "f f"], "search sessions"),
     act(Leader, "cycle-detail", &["d"], "cycle timeline detail"),
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),
     act(Leader, "tag-filter", &["b t"], "sidebar tag filter"),
