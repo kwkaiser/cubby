@@ -21,6 +21,8 @@ const ROW_H: f32 = 28.0;
 pub struct Tags {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>,
     #[serde(default)]
     pub defined: Vec<String>,
     #[serde(default)]

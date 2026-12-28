@@ -3,7 +3,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use opencode_kit::async_task::AsyncQueue;
 use opencode_kit::client::{Incoming, Prompt, Request, Server, Write};
-use opencode_kit::model::{Message, SessionInfo, Transcript};
+use opencode_kit::model::{Message, NoticeKind, Part, SessionInfo, SharedStr, Transcript, intern_agent_opt, intern_directory, intern_parent};
 use opencode_pickers::{DRAFT, Effort, PickerHost, Pickers, Selection};
 use rune::{KeyEvent, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
@@ -96,6 +96,8 @@ pub struct App {
     pub scheme: Option<rune::ColorScheme>,
     pub drawer: std::cell::Cell<Option<(Panel, Option<f64>)>>,
     pub sidebar_open: bool,
+    pub sidebar_live: rune::Live<f32>,
+    pub sidebar_dragging: bool,
     pub steps: Option<(String, Option<String>)>,
     pub steps_open: HashSet<String>,
     pub steps_stamp: u64,
@@ -123,11 +125,16 @@ pub struct App {
 
 impl App {
     pub fn init() -> Self {
-        let (cfg, err) = config::load();
+        let (mut cfg, err) = config::load();
         let (keys, key_errors) = crate::keymap::Keymap::new(&cfg.keys);
         let err = err.or_else(|| (!key_errors.is_empty()).then(|| key_errors.join("; ")));
         let providers = crate::connect::State::new(&cfg.providers);
         let tags = crate::tags::Tags::load();
+        if let Some(width) = tags.sidebar_width {
+            cfg.sidebar_width = width;
+        }
+        cfg.sidebar_width = cfg.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let sidebar_live = rune::Live::new(cfg.sidebar_width);
         let directory = arg("--dir")
             .or(tags.current.clone().filter(|d| std::path::Path::new(d).is_dir()))
             .or_else(|| cfg.directory.clone())
@@ -180,6 +187,8 @@ impl App {
             scheme: None,
             drawer: std::cell::Cell::new(None),
             sidebar_open: true,
+            sidebar_live,
+            sidebar_dragging: false,
             steps: None,
             steps_open: HashSet::new(),
             steps_stamp: 0,
@@ -335,6 +344,20 @@ impl App {
         }
         self.park_draft();
         self.enter_session(id, tx);
+    }
+
+    pub fn sidebar_width(&self) -> f32 {
+        self.cfg.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        let width = width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        if (self.cfg.sidebar_width - width).abs() < f32::EPSILON {
+            return;
+        }
+        self.cfg.sidebar_width = width;
+        self.tags.sidebar_width = Some(width);
+        self.save_tags();
     }
 
     pub fn agent_state(&self, id: &str) -> Option<crate::app::AgentState> {
@@ -499,6 +522,8 @@ impl App {
 }
 
 pub const DRAFT_KEY: &str = "\0draft";
+pub const SIDEBAR_MIN: f32 = 136.0;
+pub const SIDEBAR_MAX: f32 = 640.0;
 
 pub fn arg(flag: &str) -> Option<String> {
     let mut args = std::env::args();
@@ -622,7 +647,123 @@ impl TimelineHost for App {
     fn user_glow_at(&self, id: &str) -> Option<f64> {
         self.arrivals.glow_at(id)
     }
+    fn can_open_subagent(&self) -> bool {
+        true
+    }
+    fn resolve_subagent<'a>(
+        &'a self,
+        parent: &str,
+        target: session_view::activity::events::SubagentTarget<'a>,
+    ) -> Option<&'a str> {
+        use session_view::activity::events::SubagentTarget;
+        match target {
+            SubagentTarget::Confirmed(id) => Some(id),
+            SubagentTarget::Unconfirmed(id) => self.is_known_child(parent, id).then_some(id),
+            SubagentTarget::ByTitle(description) => self.newest_child(parent, description),
+            SubagentTarget::None => None,
+        }
+    }
+    fn subagent_waiting(&self, child: &str) -> bool {
+        self.pending.iter().any(|p| {
+            let session = p.session();
+            session == child || self.descends(session, child)
+        })
+    }
+    fn open_subagent(&mut self, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
+        self.ensure_child_session(parent, child, title, agent);
+        self.open_session(child, tx);
+    }
     session_view::delegate_view_state!(view);
+}
+
+impl App {
+    fn is_known_child(&self, parent: &str, child: &str) -> bool {
+        if self.subagent_children(parent).iter().any(|i| &*i.id == child) {
+            return true;
+        }
+        if self.session(child).is_some_and(|i| i.parent.as_deref() == Some(parent)) {
+            return true;
+        }
+        let Some(transcript) = self.transcripts.get(parent) else { return false };
+        transcript.messages.iter().any(|m| match m {
+            Message::Assistant(a) => a.parts.iter().any(|p| {
+                matches!(p, Part::Tool(tool)
+                    if matches!(tool.name.as_str(), "task" | "subagent")
+                        && tool.payload.summary().meta_session_id() == Some(child))
+            }),
+            Message::Note { step, .. } => step.parts.iter().any(|p| {
+                matches!(p, Part::Tool(tool)
+                    if matches!(tool.name.as_str(), "task" | "subagent")
+                        && tool.payload.summary().meta_session_id() == Some(child))
+            }),
+            Message::Notice(n) => matches!(&n.kind, NoticeKind::Finished(f)
+                if f.subagent && f.child.as_deref() == Some(child)),
+            _ => false,
+        })
+    }
+
+    fn newest_child<'a>(&'a self, parent: &str, description: &str) -> Option<&'a str> {
+        let matches = |i: &SessionInfo| description.is_empty() || i.title.starts_with(description);
+        if let Some(info) = self
+            .subagent_children(parent)
+            .iter()
+            .filter(|i| matches(i))
+            .max_by_key(|i| i.created)
+        {
+            return Some(info.id.as_str());
+        }
+        if let Some(info) = self
+            .sessions
+            .iter()
+            .chain(self.archive.sessions.iter())
+            .filter(|i| i.parent.as_deref() == Some(parent) && matches(i))
+            .max_by_key(|i| i.created)
+        {
+            return Some(info.id.as_str());
+        }
+        self.children
+            .values()
+            .flatten()
+            .filter(|i| i.parent.as_deref() == Some(parent) && matches(i))
+            .max_by_key(|i| i.created)
+            .map(|i| i.id.as_str())
+    }
+
+    fn ensure_child_session(&mut self, parent: &str, child: &str, title: &str, agent: &str) {
+        if self.session(child).is_none() {
+            let from = self.session(parent).cloned();
+            let title = if !title.trim().is_empty() {
+                title.trim().to_owned()
+            } else if !agent.trim().is_empty() {
+                agent.trim().to_owned()
+            } else {
+                "Subagent".to_owned()
+            };
+            let info = SessionInfo {
+                id: SharedStr::new(child),
+                parent: intern_parent(parent),
+                project: from.as_ref().map(|i| i.project.clone()).unwrap_or_default(),
+                title: title.into_boxed_str(),
+                directory: from.as_ref().map(|i| i.directory.share()).unwrap_or_else(|| intern_directory(&self.directory)),
+                agent: intern_agent_opt(agent),
+                created: self.now_ms(),
+                ..Default::default()
+            };
+            self.children.entry(parent.to_owned()).or_default().push(info);
+            self.read(Request::Info(child.to_owned()));
+        } else if !title.trim().is_empty() {
+            let want: Box<str> = title.trim().into();
+            if let Some(info) = self
+                .sessions
+                .iter_mut()
+                .chain(self.archive.sessions.iter_mut())
+                .chain(self.children.values_mut().flatten())
+                .find(|i| &*i.id == child && i.title.trim().is_empty())
+            {
+                info.title = want;
+            }
+        }
+    }
 }
 
 impl ComposerHost for App {
@@ -831,5 +972,73 @@ mod tests {
         assert_eq!(s.active.as_deref(), Some("ses_b"));
         assert_eq!(s.edit.text, "");
         assert!(!s.drafts.contains_key("ses_a"));
+    }
+
+    fn child(id: &str, title: &str, parent: &str, created: i64) -> SessionInfo {
+        opencode_kit::model::parse_session(&serde_json::json!({
+            "id": id,
+            "title": title,
+            "parentID": parent,
+            "location": { "directory": "/tmp" },
+            "time": { "created": created, "updated": created },
+        }))
+    }
+
+    #[test]
+    fn resolves_subagent_targets_against_known_children() {
+        use session_view::activity::events::SubagentTarget;
+        let mut s = app(&["ses_root", "ses_other"]);
+        let first = child("ses_first", "Inspect callbacks", "ses_root", 10);
+        let newest = child("ses_newest", "Inspect diff", "ses_root", 30);
+        let sibling = child("ses_sibling", "Inspect sibling", "ses_other", 20);
+        s.children.insert(
+            "ses_root".into(),
+            vec![first.clone(), child("ses_tail", "Summarize diff", "ses_root", 25), newest.clone()],
+        );
+        s.children.insert("ses_other".into(), vec![sibling.clone()]);
+
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::Confirmed("ses_unknown")), Some("ses_unknown"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::Unconfirmed("ses_first")), Some("ses_first"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::Unconfirmed("ses_sibling")), None);
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::Unconfirmed("ses_missing")), None);
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::ByTitle("Inspect")), Some("ses_newest"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::ByTitle("Summarize")), Some("ses_tail"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::ByTitle("")), Some("ses_newest"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::ByTitle("Missing")), None);
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::None), None);
+
+        s.children.remove("ses_root");
+        s.sessions.push(first);
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::Unconfirmed("ses_first")), Some("ses_first"));
+        assert_eq!(s.resolve_subagent("ses_root", SubagentTarget::ByTitle("Inspect")), Some("ses_first"));
+    }
+
+    #[test]
+    fn open_subagent_opens_child_and_builds_lineage_breadcrumb() {
+        let mut s = app(&["ses_root"]);
+        let mut tx = Tx::default();
+        s.open_subagent("ses_root", "ses_child", "Inspect callbacks", "explore", &mut tx);
+        assert_eq!(s.active.as_deref(), Some("ses_child"));
+        let info = s.session("ses_child").expect("child session info");
+        assert_eq!(info.parent.as_deref(), Some("ses_root"));
+        assert_eq!(&*info.title, "Inspect callbacks");
+        let chain = s.lineage("ses_child");
+        assert_eq!(chain.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["ses_root", "ses_child"]);
+        s.open_session("ses_root", &mut tx);
+        assert_eq!(s.active.as_deref(), Some("ses_root"));
+    }
+
+    #[test]
+    fn sidebar_width_clamps_and_persists_in_state() {
+        let mut s = app(&[]);
+        s.set_sidebar_width(1000.0);
+        assert_eq!(s.sidebar_width(), SIDEBAR_MAX);
+        assert_eq!(s.tags.sidebar_width, Some(SIDEBAR_MAX));
+        s.set_sidebar_width(32.0);
+        assert_eq!(s.sidebar_width(), SIDEBAR_MIN);
+        assert_eq!(s.tags.sidebar_width, Some(SIDEBAR_MIN));
+        s.set_sidebar_width(312.0);
+        assert_eq!(s.sidebar_width(), 312.0);
+        assert_eq!(s.tags.sidebar_width, Some(312.0));
     }
 }

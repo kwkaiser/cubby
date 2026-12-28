@@ -1,12 +1,12 @@
 use opencode_kit::model::SessionInfo;
 use opencode_ui::widgets::{BODY, BODY_MED, LABEL};
-use rune::{Cursor, Cx, El, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
+use rune::{Cursor, Cx, Drag, El, Phase, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons::{BRAIN, FOLDER, FORK, SPEECH_BUBBLE, TERMINAL};
 use session_view::TimelineHost;
 use session_view::composer::dock;
 use session_view::palette::Pal;
 
-use crate::app::{App, Conn, Panel, short_dir};
+use crate::app::{App, Conn, Panel, SIDEBAR_MAX, SIDEBAR_MIN, short_dir};
 use crate::ui;
 use crate::workspace::LineageStep;
 
@@ -51,7 +51,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .children(lineage_bar(s, p, rm))
         .child(body(s, p, cx, rm));
     let side = drawer(s, p, rm);
-    let mut layers = vec![row().key("shell").w_full().h_full().fill(p.bg_deep).child(sidebar(s, p, rm)).child(main).children(side)];
+    let shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(p.bg_deep)
+        .child(sidebar(s, p, rm))
+        .child(main)
+        .children(side)
+        .children(resize_handle(s));
+    let mut layers = vec![shell];
     layers.extend(session_view::overlays(s, p, cx));
     layers.extend(crate::suggest::overlays(s, p, cx));
     layers.extend(crate::dictation::overlay(s, p));
@@ -141,7 +150,7 @@ fn picker_layer(s: &App, p: &Pal) -> Vec<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .children(s.sidebar_open.then(|| gutter("picker-gutter-left", s.cfg.sidebar_width)))
+            .children(s.sidebar_open.then(|| gutter("picker-gutter-left", s.sidebar_width())))
             .child(el().key("picker-center").grow(1.0).shrink().min_w(0.0).h_full().children(layer))
             .children(right),
     ]
@@ -230,58 +239,59 @@ fn lineage_chip(p: &Pal, step: &LineageStep, active: bool, previous: Option<&str
     }
 }
 
-fn child_chip(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
-    let id = info.id.to_string();
-    let title = if info.title.trim().is_empty() { "Untitled".to_owned() } else { info.title.trim().to_owned() };
-    let archived = s.is_archived(&id);
-    let tone = if archived { p.faint } else { p.muted };
-    let open = id.clone();
-    row()
-        .key(format!("child-{id}"))
-        .role("button")
-        .label(title.clone())
-        .px(6.0)
-        .h(22.0)
-        .gap(5.0)
-        .center_y()
-        .radius(5.0)
-        .fill(p.bg_deep)
-        .hover_fill(p.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App, tx: &mut Tx| s.open_session(&open, tx))
-        .child(icon(&BRAIN, 12.0).color(p.icon_faint))
-        .children(s.agent_state(&id).map(|st| state_dot(p, format!("child-state-{id}"), Some(st), rm)))
-        .child(text(title).font(LABEL).color(tone).max_lines(1).shrink().min_w(0.0))
-}
-
 fn lineage_bar(s: &App, p: &Pal, rm: bool) -> Option<El> {
     let id = s.active.as_deref()?;
     let chain = s.lineage(id);
-    let kids = s.subagent_children(id);
-    let show_chain = chain.len() > 1;
-    if !show_chain && kids.is_empty() {
+    if chain.len() <= 1 {
         return None;
     }
     let mut items: Vec<El> = Vec::new();
-    if show_chain {
-        for (i, step) in chain.iter().enumerate() {
-            if i > 0 {
-                items.push(text("›").font(LABEL).color(p.faint).shrink());
-            }
-            let previous = i.checked_sub(1).map(|j| chain[j].title.as_str());
-            items.push(lineage_chip(p, step, i + 1 == chain.len(), previous, rm));
+    for (i, step) in chain.iter().enumerate() {
+        if i > 0 {
+            items.push(text("›").font(LABEL).color(p.faint).shrink());
         }
-    }
-    if !kids.is_empty() {
-        if show_chain {
-            items.push(text("│").font(LABEL).color(p.border).shrink());
-        }
-        items.push(text(if show_chain { "subagents" } else { "Subagents" }).font(LABEL).color(p.faint).shrink());
-        for child in kids {
-            items.push(child_chip(s, p, child, rm));
-        }
+        let previous = i.checked_sub(1).map(|j| chain[j].title.as_str());
+        items.push(lineage_chip(p, step, i + 1 == chain.len(), previous, rm));
     }
     Some(row().key("lineage-bar").w_full().h(32.0).px(16.0).gap(6.0).center_y().scroll_x().children(items))
+}
+
+fn resize_handle(s: &App) -> Option<El> {
+    if !s.sidebar_open {
+        return None;
+    }
+    Some(
+        el().key("sidebar-resize")
+            .absolute(s.sidebar_width(), 0.0)
+            .w(8.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    let start = s.sidebar_width();
+                    d.data = start;
+                    s.sidebar_dragging = true;
+                    s.sidebar_live.snap(start);
+                    tx.instant();
+                }
+                Phase::Move => {
+                    let width = (d.data + d.dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                    s.sidebar_live.snap(width);
+                    tx.live_only();
+                }
+                Phase::Up => {
+                    let width = if d.cancelled() {
+                        d.data
+                    } else {
+                        (d.data + d.dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+                    };
+                    s.sidebar_dragging = false;
+                    s.set_sidebar_width(width);
+                    s.sidebar_live.snap(s.sidebar_width());
+                    tx.instant();
+                }
+            }),
+    )
 }
 
 fn tab_strip(s: &App, p: &Pal) -> El {
@@ -489,15 +499,17 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         .gap(ROW_GAP)
         .motion(glide(rm))
         .children(rows);
+    let width = s.sidebar_width();
     let inner = col()
         .key("sidebar")
-        .w(s.cfg.sidebar_width)
         .h_full()
         .px(8.0)
         .pt(44.0)
         .pb(8.0)
         .gap(8.0)
-        .fill(p.bg_deep)
+        .fill(p.bg_deep);
+    let inner = if s.sidebar_dragging { inner.live_width(&s.sidebar_live) } else { inner.w(width) };
+    let inner = inner
         .child(
             row()
                 .key("sidebar-heading")
@@ -510,12 +522,13 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         )
         .children(crate::filter::panel(s, p))
         .child(list);
-    let slot = row()
-        .key("sidebar-slot")
-        .h_full()
-        .animated_width(if s.sidebar_open { s.cfg.sidebar_width } else { 0.0 }, side_spring(rm))
-        .clip_x()
-        .child(inner);
+    let slot = row().key("sidebar-slot").h_full();
+    let slot = if s.sidebar_open && s.sidebar_dragging {
+        slot.live_width(&s.sidebar_live)
+    } else {
+        slot.animated_width(if s.sidebar_open { width } else { 0.0 }, side_spring(rm))
+    };
+    let slot = slot.clip_x().child(inner);
     inert_when(slot, !s.sidebar_open)
 }
 
@@ -609,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn lineage_bar_shows_parent_chain_and_children() {
+    fn lineage_bar_shows_parent_chain_without_child_chips() {
         let mut s = app();
         push(&mut s, serde_json::json!({
             "id": "ses_root", "title": "Root",
@@ -625,9 +638,6 @@ mod tests {
         let pal = session_view::palette::pal(true);
         s.active = Some("ses_child".into());
         assert!(lineage_bar(&s, &pal, false).is_some());
-        s.active = Some("ses_root".into());
-        assert!(lineage_bar(&s, &pal, false).is_some());
-        s.children.clear();
         s.active = Some("ses_root".into());
         assert!(lineage_bar(&s, &pal, false).is_none());
     }

@@ -93,15 +93,18 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
   forks as their own entries; subagents are not nested under a parent row. Server lineage
   (`parent` for subagents and `fork_source` for forks) appears above the transcript as clickable
-  breadcrumbs from root to the active session, and a parent session shows its subagent children
-  as clickable chips with status dots. A navigation mode moves through and reorders the flat
-  list with vim keys, opens sessions, edits tags, and archives or restores them.
+  breadcrumbs from root to the active session. Subagent rows in the timeline are clickable and
+  open the child session, whose breadcrumb links back to its parent. Drag the sidebar's inner edge
+  to resize it between 136 and 640 pt; the width is remembered in state while the default comes
+  from `sidebar_width`. A navigation mode moves through and reorders the flat list with vim keys,
+  opens sessions, edits tags, and archives or restores them.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
   `~/.local/state/wyrda/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
   filtered to sessions carrying every selected tag (`C-a b t`). Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
-  session in another directory.
+  session in another directory. The same TOML stores the dragged sidebar width and navigation
+  state, so `config.toml` is not rewritten at runtime.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
   renaming. `C-a ?` lists every binding; all of them are configurable (see Configuration).
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
