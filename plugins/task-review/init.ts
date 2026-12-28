@@ -19,6 +19,7 @@ type Side = "old" | "new";
 type LineKind = "context" | "add" | "del";
 type Layout = "unified" | "split";
 type Mode = "working" | "branch";
+type Focus = "files" | "diff";
 
 interface DiffLine {
     kind: LineKind;
@@ -73,6 +74,11 @@ interface Selection {
     visual: number | null;
 }
 
+interface FileEntry {
+    worktree: string;
+    path: string;
+}
+
 interface Editing {
     worktree: string;
     worktreeName: string;
@@ -100,6 +106,8 @@ interface State {
     mode: Mode;
     layout: Layout;
     highlight: boolean;
+    focus: Focus;
+    fileCursor: number;
     worktrees: ReviewWorktree[];
     selected: { worktree: string; path: string } | null;
     line: number;
@@ -123,6 +131,8 @@ const st: State = {
     mode: "working",
     layout: "unified",
     highlight: true,
+    focus: "diff",
+    fileCursor: 0,
     worktrees: [],
     selected: null,
     line: 0,
@@ -243,6 +253,53 @@ function currentLine(): DiffLine | null {
     const file = currentFile();
     if (!file || file.lines.length === 0) return null;
     return file.lines[Math.max(0, Math.min(st.line, file.lines.length - 1))] || null;
+}
+
+function fileEntries(): FileEntry[] {
+    const out: FileEntry[] = [];
+    for (const wt of st.worktrees) {
+        if (!wt.ok) continue;
+        for (const file of wt.files) out.push({ worktree: wt.path, path: file.path });
+    }
+    return out;
+}
+
+function clampFileCursor(): void {
+    const entries = fileEntries();
+    if (entries.length === 0) st.fileCursor = 0;
+    else st.fileCursor = Math.max(0, Math.min(st.fileCursor, entries.length - 1));
+}
+
+function syncFileCursor(): void {
+    const entries = fileEntries();
+    if (entries.length === 0) {
+        st.fileCursor = 0;
+        return;
+    }
+    if (st.selected) {
+        const idx = entries.findIndex((e) => e.worktree === st.selected!.worktree && e.path === st.selected!.path);
+        if (idx >= 0) {
+            st.fileCursor = idx;
+            return;
+        }
+    }
+    clampFileCursor();
+}
+
+function restoreFileCursor(prev: FileEntry | null): void {
+    const entries = fileEntries();
+    if (entries.length === 0) {
+        st.fileCursor = 0;
+        return;
+    }
+    if (prev) {
+        const idx = entries.findIndex((e) => e.worktree === prev.worktree && e.path === prev.path);
+        if (idx >= 0) {
+            st.fileCursor = idx;
+            return;
+        }
+    }
+    syncFileCursor();
 }
 
 function lineNumber(line: DiffLine, side: Side): number | null {
@@ -367,6 +424,72 @@ export default plugin.defineWindow((ctx) => {
             }
         }
         st.selected = null;
+        st.fileCursor = 0;
+    }
+
+    function moveFileCursor(delta: number): void {
+        const entries = fileEntries();
+        if (entries.length === 0) {
+            st.fileCursor = 0;
+            return;
+        }
+        st.fileCursor = Math.max(0, Math.min(st.fileCursor + delta, entries.length - 1));
+        native.act("blurComposer", {});
+    }
+
+    function setFocus(next: Focus): void {
+        st.pending = "";
+        if (st.focus !== next) {
+            st.visualAnchor = null;
+            if (st.message === "-- VISUAL --") st.message = "";
+        }
+        st.focus = next;
+        if (next === "files") clampFileCursor();
+        native.act("blurComposer", {});
+        fire();
+    }
+
+    function toggleFocus(): void {
+        setFocus(st.focus === "files" ? "diff" : "files");
+    }
+
+    function selectFile(worktree: string, path: string): void {
+        st.selected = { worktree, path };
+        st.line = 0;
+        st.col = 0;
+        st.visualAnchor = null;
+        st.pending = "";
+        st.focus = "files";
+        syncFileCursor();
+        native.act("blurComposer", {});
+        fire();
+    }
+
+    function openFileAtCursor(): void {
+        const entries = fileEntries();
+        if (entries.length === 0) return;
+        const idx = Math.max(0, Math.min(st.fileCursor, entries.length - 1));
+        const entry = entries[idx];
+        st.fileCursor = idx;
+        const same = st.selected !== null && st.selected.worktree === entry.worktree && st.selected.path === entry.path;
+        if (!same) {
+            st.selected = { worktree: entry.worktree, path: entry.path };
+            st.line = 0;
+            st.col = 0;
+        } else {
+            const file = currentFile();
+            if (file && file.lines.length > 0) {
+                st.line = Math.max(0, Math.min(st.line, file.lines.length - 1));
+                const line = file.lines[st.line];
+                st.col = clampCol(line.text, st.col);
+            }
+        }
+        st.visualAnchor = null;
+        st.pending = "";
+        st.focus = "diff";
+        st.message = "";
+        native.act("blurComposer", {});
+        fire();
     }
 
     function buildWorktrees(task: CubbyTask, res: CubbyReview): ReviewWorktree[] {
@@ -416,8 +539,11 @@ export default plugin.defineWindow((ctx) => {
         const prevLine = prevFile && prevFile.lines.length > 0 ? prevFile.lines[Math.max(0, Math.min(st.line, prevFile.lines.length - 1))] : null;
         const prevSide = prevLine ? lineSide(prevLine) : null;
         const prevNum = prevLine && prevSide ? lineNumber(prevLine, prevSide) : null;
+        const entriesBefore = fileEntries();
+        const prevCursor = entriesBefore.length > 0 ? entriesBefore[Math.max(0, Math.min(st.fileCursor, entriesBefore.length - 1))] : null;
         const prevSelected = st.selected ? { ...st.selected } : null;
         st.worktrees = next;
+        let kept = false;
         if (prevSelected) {
             const wt = findWorktree(prevSelected.worktree);
             const file = wt ? wt.files.find((f) => f.path === prevSelected.path) : null;
@@ -433,10 +559,15 @@ export default plugin.defineWindow((ctx) => {
                 const line = file.lines[st.line];
                 st.col = clampCol(line.text, st.col);
                 st.visualAnchor = null;
-                return;
+                kept = true;
             }
         }
-        ensureSelection();
+        if (!kept) {
+            ensureSelection();
+            syncFileCursor();
+        } else {
+            restoreFileCursor(prevCursor);
+        }
     }
 
     let pollBusy = false;
@@ -448,6 +579,7 @@ export default plugin.defineWindow((ctx) => {
             st.signature = "";
             st.editing = null;
             st.selected = null;
+            st.fileCursor = 0;
             return;
         }
         const key = taskKey(task, st.mode);
@@ -505,6 +637,8 @@ export default plugin.defineWindow((ctx) => {
         const line = file.lines[st.line];
         if (col !== null) st.col = clampCol(line.text, col);
         else st.col = clampCol(line.text, Math.min(st.col, line.text.length));
+        st.focus = "diff";
+        st.pending = "";
         native.act("blurComposer", {});
     }
 
@@ -562,6 +696,9 @@ export default plugin.defineWindow((ctx) => {
         st.line = index;
         st.col = j.col;
         st.visualAnchor = null;
+        st.focus = "diff";
+        st.pending = "";
+        syncFileCursor();
         native.act("blurComposer", {});
     }
 
@@ -605,6 +742,7 @@ export default plugin.defineWindow((ctx) => {
         };
         st.visualAnchor = null;
         st.pending = "";
+        st.focus = "diff";
         native.act("pluginField", { text: "", focus: true });
         fire();
     }
@@ -621,6 +759,8 @@ export default plugin.defineWindow((ctx) => {
             commentId: comment.id,
         };
         st.visualAnchor = null;
+        st.pending = "";
+        st.focus = "diff";
         native.act("pluginField", { text: comment.comment, focus: true });
         fire();
     }
@@ -651,14 +791,18 @@ export default plugin.defineWindow((ctx) => {
         }
         st.editing = null;
         st.pending = "";
+        st.focus = "diff";
         native.act("pluginFieldBlur", {});
+        native.act("blurComposer", {});
         fire();
     }
 
     function cancelEditor(): void {
         st.editing = null;
         st.pending = "";
+        st.focus = "diff";
         native.act("pluginFieldBlur", {});
+        native.act("blurComposer", {});
         fire();
     }
 
@@ -690,6 +834,7 @@ export default plugin.defineWindow((ctx) => {
         st.editing = null;
         st.visualAnchor = null;
         native.act("pluginFieldBlur", {});
+        native.act("blurComposer", {});
         st.message = `Flushed ${count} comment(s) to clipboard`;
         if (close) native.act("closePanel", { id: "task" });
         fire();
@@ -701,6 +846,7 @@ export default plugin.defineWindow((ctx) => {
         st.editing = null;
         st.visualAnchor = null;
         native.act("pluginFieldBlur", {});
+        native.act("blurComposer", {});
         st.message = count > 0 ? `Discarded ${count} comment(s)` : "";
         if (close) native.act("closePanel", { id: "task" });
         fire();
@@ -781,93 +927,113 @@ export default plugin.defineWindow((ctx) => {
         st.line = index;
         st.col = 0;
         st.visualAnchor = null;
+        st.pending = "";
+        st.focus = "diff";
+        syncFileCursor();
         st.message = `Jumped to definition of ${word} at ${match.path}:${match.line}`;
         native.act("blurComposer", {});
         fire();
     }
 
+    function refreshReview(): void {
+        native.act("refreshTask", {});
+        st.loadedKey = "";
+        st.message = "Refreshing...";
+    }
+
+    function reviewPending(key: string, shifted: boolean): void {
+        const k = key.toLowerCase();
+        if (k === "c" && (shifted || key === "C")) {
+            flush(false);
+            return;
+        }
+        if (k === "c") {
+            openEditorForSelection();
+            return;
+        }
+        if (k === "d" && !shifted) {
+            deleteCommentAtCursor();
+            return;
+        }
+        if (k === "r") {
+            refreshReview();
+            return;
+        }
+        if (k === "l") {
+            st.layout = st.layout === "unified" ? "split" : "unified";
+            return;
+        }
+        if (k === "h") {
+            st.highlight = !st.highlight;
+            return;
+        }
+        if (k === "o") {
+            if (st.focus === "diff") jumpHistory(-1);
+            return;
+        }
+        if (k === "i") {
+            if (st.focus === "diff") jumpHistory(1);
+            return;
+        }
+    }
+
     function handleKey(ev: ComposerKeyEvent): boolean {
         if (st.editing) return false;
         const key = ev.key;
+        const lower = key.toLowerCase();
         const ctrl = ev.ctrl;
         const alt = ev.alt;
         const meta = ev.meta;
         const shifted = ev.shift;
-        if (ctrl && key.toLowerCase() === "d") {
-            moveLine(10);
-            fire();
+        if (key === "Tab") {
+            toggleFocus();
             return true;
         }
-        if (ctrl && key.toLowerCase() === "u") {
-            moveLine(-10);
-            fire();
-            return true;
-        }
-        if (ctrl && key.toLowerCase() === "o") {
-            jumpHistory(-1);
-            fire();
-            return true;
-        }
-        if (alt && key.toLowerCase() === "i") {
-            jumpHistory(1);
-            fire();
-            return true;
-        }
-        if (ctrl || alt || meta) return false;
-        if (st.pending === "r") {
+        if (st.pending === "w") {
             st.pending = "";
-            const k = key.toLowerCase();
-            if (k === "c" && shifted) {
-                flush(false);
+            if (lower === "h" || key === "ArrowLeft") setFocus("files");
+            else if (lower === "l" || key === "ArrowRight") setFocus("diff");
+            else if (lower === "w") toggleFocus();
+            else fire();
+            return true;
+        }
+        if (ctrl && lower === "w") {
+            st.pending = "w";
+            fire();
+            return true;
+        }
+        if (st.pending === " ") {
+            st.pending = "";
+            if (lower === "b") {
+                toggleFocus();
                 return true;
             }
-            if (k === "c") {
-                openEditorForSelection();
-                return true;
-            }
-            if (k === "d" && !shifted) {
-                deleteCommentAtCursor();
-                return true;
-            }
-            if (k === "r") {
-                native.act("refreshTask", {});
-                st.loadedKey = "";
-                st.message = "Refreshing...";
+            if (lower === "r") {
+                st.pending = " r";
                 fire();
                 return true;
             }
-            if (k === "l") {
-                st.layout = st.layout === "unified" ? "split" : "unified";
-                fire();
-                return true;
-            }
-            if (k === "h") {
-                st.highlight = !st.highlight;
-                fire();
-                return true;
-            }
-            if (k === "o") {
-                jumpHistory(-1);
-                fire();
-                return true;
-            }
-            if (k === "i") {
-                jumpHistory(1);
-                fire();
-                return true;
-            }
+            fire();
+            return true;
+        }
+        if (st.pending === " r" || st.pending === "r") {
+            st.pending = "";
+            reviewPending(key, shifted);
             fire();
             return true;
         }
         if (st.pending === "g") {
             st.pending = "";
-            if (key.toLowerCase() === "g") {
-                st.line = 0;
-                st.col = 0;
+            if (lower === "g") {
+                if (st.focus === "files") st.fileCursor = 0;
+                else {
+                    st.line = 0;
+                    st.col = 0;
+                }
                 fire();
                 return true;
             }
-            if (key.toLowerCase() === "d") {
+            if (lower === "d" && st.focus === "diff") {
                 void jumpDefinition();
                 return true;
             }
@@ -877,29 +1043,95 @@ export default plugin.defineWindow((ctx) => {
         if (st.pending === "[" || st.pending === "]") {
             const dir = st.pending === "]" ? 1 : -1;
             st.pending = "";
-            if (key.toLowerCase() === "c") {
-                nextHunk(dir);
-                fire();
-                return true;
-            }
+            if (lower === "c" && st.focus === "diff") nextHunk(dir);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "d") {
+            if (st.focus === "files") moveFileCursor(10);
+            else moveLine(10);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "u") {
+            if (st.focus === "files") moveFileCursor(-10);
+            else moveLine(-10);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "o") {
+            if (st.focus === "diff") jumpHistory(-1);
+            fire();
+            return true;
+        }
+        if (alt && lower === "i") {
+            if (st.focus === "diff") jumpHistory(1);
+            fire();
+            return true;
+        }
+        if (ctrl || alt || meta) return false;
+        if (key === "?") {
+            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c d gd []c · r or Space r: c/d/C/r/l/h/o/i · q abort · Q submit";
+            fire();
+            return true;
+        }
+        if (key === "Escape") {
+            st.pending = "";
+            st.visualAnchor = null;
+            st.message = "";
+            fire();
+            return true;
+        }
+        if (key === "Q" || (key === "q" && shifted)) {
+            flush(true);
+            return true;
+        }
+        if (key === "q") {
+            abort(true);
+            return true;
+        }
+        if (key === "R" || (lower === "r" && shifted)) {
+            refreshReview();
             fire();
             return true;
         }
         if (key === "r") {
-            if (shifted) {
-                native.act("refreshTask", {});
-                st.loadedKey = "";
-                fire();
-                return true;
-            }
             st.pending = "r";
             fire();
             return true;
         }
-        if (key === "g") {
-            st.pending = "g";
+        if (key === " " || key === "Space") {
+            st.pending = " ";
             fire();
             return true;
+        }
+        if (st.focus === "files") {
+            if (lower === "j" || key === "ArrowDown") {
+                moveFileCursor(shifted ? 10 : 1);
+                fire();
+                return true;
+            }
+            if (lower === "k" || key === "ArrowUp") {
+                moveFileCursor(shifted ? -10 : -1);
+                fire();
+                return true;
+            }
+            if (key === "G" || (key === "g" && shifted)) {
+                const entries = fileEntries();
+                st.fileCursor = Math.max(0, entries.length - 1);
+                fire();
+                return true;
+            }
+            if (key === "g") {
+                st.pending = "g";
+                fire();
+                return true;
+            }
+            if (key === "Enter") {
+                openFileAtCursor();
+                return true;
+            }
+            return false;
         }
         if (key === "G" || (key === "g" && shifted)) {
             const file = currentFile();
@@ -907,6 +1139,11 @@ export default plugin.defineWindow((ctx) => {
                 st.line = Math.max(0, file.lines.length - 1);
                 st.col = 0;
             }
+            fire();
+            return true;
+        }
+        if (key === "g") {
+            st.pending = "g";
             fire();
             return true;
         }
@@ -983,10 +1220,8 @@ export default plugin.defineWindow((ctx) => {
             fire();
             return true;
         }
-        if (key === "Escape") {
-            st.visualAnchor = null;
-            st.message = "";
-            fire();
+        if (key === "C" || (key === "c" && shifted)) {
+            flush(false);
             return true;
         }
         if (key === "c") {
@@ -995,23 +1230,6 @@ export default plugin.defineWindow((ctx) => {
         }
         if (key === "d") {
             deleteCommentAtCursor();
-            return true;
-        }
-        if (key === "C" || (key === "c" && shifted)) {
-            flush(false);
-            return true;
-        }
-        if (key === "q") {
-            abort(true);
-            return true;
-        }
-        if (key === "Q" || (key === "q" && shifted)) {
-            flush(true);
-            return true;
-        }
-        if (key === "?") {
-            st.message = "j/k move · gg/G · v range · c comment · d delete · gd definition · r c/d/C/r/l/h · q abort · Q submit";
-            fire();
             return true;
         }
         return false;
@@ -1090,10 +1308,11 @@ export default plugin.defineWindow((ctx) => {
                           multiline: true,
                           mono: true,
                           placeholder: "Write feedback…",
-                          keys: ["Escape", "Mod+Enter"],
+                          keys: ["Escape", "Mod+Enter", "Tab", "Shift+Tab"],
                           onKey: view.Handler((ev: UiEvent) => {
                               if (ev.keyName === "Escape") cancelEditor();
                               else if (ev.keyName === "Mod+Enter") commitEditor(ev.text || "");
+                              else if (ev.keyName === "Tab" || ev.keyName === "Shift+Tab") return;
                           }),
                       })
                     : ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" }),
@@ -1127,10 +1346,11 @@ export default plugin.defineWindow((ctx) => {
                     multiline: true,
                     mono: true,
                     placeholder: "Write feedback… (Mod+Enter to save, Esc to cancel)",
-                    keys: ["Escape", "Mod+Enter"],
+                    keys: ["Escape", "Mod+Enter", "Tab", "Shift+Tab"],
                     onKey: view.Handler((ev: UiEvent) => {
                         if (ev.keyName === "Escape") cancelEditor();
                         else if (ev.keyName === "Mod+Enter") commitEditor(ev.text || "");
+                        else if (ev.keyName === "Tab" || ev.keyName === "Shift+Tab") return;
                     }),
                 }),
             ],
@@ -1548,6 +1768,9 @@ export default plugin.defineWindow((ctx) => {
     function renderSidebar(view: View, panelWidth: number): UiNode {
         const width = Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
         const rows: UiNode[] = [];
+        const entries = fileEntries();
+        const indices = new Map<string, number>();
+        for (let i = 0; i < entries.length; i++) indices.set(`${entries[i].worktree}\u0000${entries[i].path}`, i);
         for (const wt of st.worktrees) {
             rows.push(
                 ui.col({ key: `wt-${wt.path}`, w: "full", px: 6, py: 5, gap: 2, fill: "surface-1", radius: 6 }, [
@@ -1565,6 +1788,8 @@ export default plugin.defineWindow((ctx) => {
             }
             for (const file of wt.files) {
                 const active = st.selected !== null && st.selected.worktree === wt.path && st.selected.path === file.path;
+                const index = indices.get(`${wt.path}\u0000${file.path}`);
+                const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
                 const count = st.comments.filter((c) => c.worktree === wt.path && c.path === file.path).length;
                 const statusLetter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
                 rows.push(
@@ -1577,18 +1802,11 @@ export default plugin.defineWindow((ctx) => {
                             gap: 4,
                             align: "center",
                             radius: 6,
-                            fill: active ? "surface-selected" : undefined,
+                            fill: focused ? "accent-subtle" : active ? "surface-selected" : undefined,
                             hover: "surface-hover",
                             hoverTransition: "instant",
                             cursor: "pointer",
-                            onPress: view.Handler(() => {
-                                st.selected = { worktree: wt.path, path: file.path };
-                                st.line = 0;
-                                st.col = 0;
-                                st.visualAnchor = null;
-                                native.act("blurComposer", {});
-                                fire();
-                            }),
+                            onPress: view.Handler(() => selectFile(wt.path, file.path)),
                         },
                         [
                             ui.text(statusLetter, {
@@ -1600,7 +1818,7 @@ export default plugin.defineWindow((ctx) => {
                             }),
                             ui.text(file.path, {
                                 size: 13,
-                                color: active ? "text-strong" : "text-chrome",
+                                color: active || focused ? "text-strong" : "text-chrome",
                                 grow: 1,
                                 shrink: true,
                                 minW: 0,
@@ -1644,7 +1862,7 @@ export default plugin.defineWindow((ctx) => {
                 minH: 0,
                 scrollY: true,
                 borderSides: [0, 1, 0, 0],
-                border: "border-base",
+                border: st.focus === "files" ? "accent" : "border-base",
                 fill: "bg-weak",
                 px: 4,
                 py: 4,
@@ -1667,7 +1885,7 @@ export default plugin.defineWindow((ctx) => {
                 gap: 8,
                 align: "center",
                 borderSides: [0, 0, 1, 0],
-                border: "border-base",
+                border: st.focus === "diff" ? "accent" : "border-base",
                 fill: "bg-base",
             },
             [
@@ -1724,6 +1942,7 @@ export default plugin.defineWindow((ctx) => {
                     w: "full",
                     h: "full",
                     gap: 0,
+                    focusable: true,
                     onPress: view.Handler(() => {
                         native.act("blurComposer", {});
                     }),
