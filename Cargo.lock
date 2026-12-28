@@ -205,6 +205,7 @@ dependencies = [
  "opencode-feature-connect",
  "opencode-feature-dictation",
  "opencode-feature-find",
+ "opencode-feature-mcp",
  "opencode-feature-terminal-surface",
  "opencode-kernel",
  "opencode-kit",
@@ -881,6 +882,21 @@ dependencies = [
  "rune",
  "rune-kit-core",
  "session-view",
+]
+
+[[package]]
+name = "opencode-feature-mcp"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/opencode?rev=09fb927b6d2ec0baf56c7049d5c442efc4db52d8#09fb927b6d2ec0baf56c7049d5c442efc4db52d8"
+dependencies = [
+ "harness-log",
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-theme-opencode",
 ]
 
 [[package]]

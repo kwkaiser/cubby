@@ -153,6 +153,10 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   title, tags, folder and message text; recent sessions are listed while the field is empty,
   content matches show a snippet, and archived matches restore before opening. The action is
   `session-search` under `[keys.leader]`.
+- **MCPs**: OpenCode's MCPs dialog (`C-a m`, `mod+;` or `/mcp`) lists the MCP servers for the
+  active session's folder with their connection status, toggles them, signs in to OAuth servers,
+  signs out stored credentials, and shows or copies connection errors. The shortcuts are the
+  `mcp` action under `[keys.leader]` and `[keys.global]`.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.

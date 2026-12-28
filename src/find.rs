@@ -26,6 +26,7 @@ fn blocked(s: &App) -> bool {
         || s.plugin_field.focused
         || s.panel_is_plugin()
         || s.providers.connect.is_open()
+        || s.mcp_modal_open()
         || s.dictation.active()
         || s.view.diagram.is_open()
 }

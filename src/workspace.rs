@@ -371,6 +371,16 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.search.is_open() {
         return false;
     }
+    if s.keys.hit(Scope::Global, "mcp", ev) {
+        if !matches!(s.providers.connect.modal, opencode_feature_connect::Modal::Closed) {
+            return true;
+        }
+        s.toggle_mcp_dialog(tx);
+        return true;
+    }
+    if s.mcp_modal_open() {
+        return false;
+    }
     if s.leader.is_some() || !s.strokes.is_empty() {
         return leader_key(s, ev, tx);
     }
@@ -519,6 +529,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         }
         "tag-filter" => s.toggle_filter(tx),
         "connect" => s.open_connect(None, tx),
+        "mcp" => s.toggle_mcp_dialog(tx),
         "rename-tab" => s.open_rename(crate::keys::Pick::Tab, tx),
         "help" => s.toggle_help(tx),
         tab => {

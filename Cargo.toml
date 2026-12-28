@@ -15,6 +15,7 @@ opencode-platform = { git = "https://github.com/anomalyco/opencode", rev = "09fb
 opencode-ui = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-pickers = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-feature-connect = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-mcp = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-feature-dictation = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-feature-find = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-search = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }

@@ -11,6 +11,7 @@ mod keys;
 mod dock;
 mod events;
 mod notices;
+mod mcp;
 mod filter;
 mod find;
 mod remote;
@@ -30,7 +31,7 @@ mod view;
 mod voice;
 mod workspace;
 
-use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};
+use rune::{App as Runtime, AppSpec, KeyEvent, TextEdit, Tx, Waker};
 
 use app::App;
 
@@ -69,6 +70,8 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= archive::poll(s);
     changed |= search::poll(s, tx);
     changed |= connect::poll(s, tx);
+    changed |= mcp::poll(s, tx);
+    changed |= opencode_ui::popup::poll(s, tx);
     changed |= costs::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
     let held = session_view::jump::held(s);
@@ -85,6 +88,9 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if search::capture(s, ev, tx) {
         return true;
     }
+    if s.popup.is_open() {
+        return opencode_ui::popup::key(s, ev, tx);
+    }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
     let panel_key = s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && !s.search.is_open();
     if panel_key && !close && s.plugin_panel_key(ev, tx) {
@@ -93,6 +99,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if find::capture(s, ev, tx)
         || workspace::capture(s, ev, tx)
         || connect::key(s, ev, tx)
+        || mcp::key(s, ev, tx)
         || dictation::key(s, ev, tx)
         || term::key(s, ev, tx)
     {
@@ -106,7 +113,7 @@ fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.costs.open || s.search.is_open() {
+    if s.costs.open || s.search.is_open() || s.mcp_modal_open() {
         return false;
     }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
@@ -245,7 +252,28 @@ fn costs_scene(s: &mut App) {
     costs::scene(s);
 }
 
-const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("costs", costs_scene), ("permission", permission), ("permission-menu", |s| {
+fn mcp_scene(s: &mut App) {
+    use opencode_feature_mcp::{Detail, Dialog};
+    use opencode_kit::integration::{McpServer, McpStatus};
+    use opencode_kit::servers::ServerKey;
+    fixture(s);
+    let dir = s.directory.clone();
+    let server = ServerKey::sidecar();
+    let mut search = TextEdit::new("");
+    search.focused = true;
+    let list = vec![
+        McpServer { name: "playwright".into(), status: McpStatus::Connected, integration: None },
+        McpServer { name: "linear".into(), status: McpStatus::NeedsAuth("Sign in to Linear".into()), integration: Some("linear".into()) },
+        McpServer { name: "postgres".into(), status: McpStatus::Disabled, integration: None },
+        McpServer { name: "github".into(), status: McpStatus::Failed("spawn ENOENT".into()), integration: None },
+        McpServer { name: "notion".into(), status: McpStatus::Pending, integration: None },
+    ];
+    let mcp = opencode_feature_mcp::McpHost::mcp_mut(s);
+    mcp.open = Some(Dialog { server: server.clone(), dir: dir.clone(), search, active: Some("linear".into()), detail: Detail::Closed });
+    mcp.insert_list(&server, dir, list, &mut Tx::default());
+}
+
+const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("costs", costs_scene), ("mcp", mcp_scene), ("permission", permission), ("permission-menu", |s| {
     permission(s);
     s.perm_menu = Some("per_1".into());
 })];

@@ -132,6 +132,8 @@ pub struct App {
     pub leader: Option<f64>,
     pub archive: crate::archive::Archive,
     pub providers: crate::connect::State,
+    pub mcp: crate::mcp::State,
+    pub popup: opencode_ui::popup::Popup<App>,
     pub dir_prompt: Option<crate::workspace::Prompt>,
     pub terms: crate::term::Terminals,
     pub tag_picker: Option<crate::tags::Picker>,
@@ -163,6 +165,30 @@ impl opencode_kernel::AppEnv for App {
     }
     fn active_session_id(&self) -> Option<&str> {
         self.active.as_deref()
+    }
+}
+
+impl opencode_ui::popup::PopupHost for App {
+    fn popup(&self) -> &opencode_ui::popup::Popup<Self> {
+        &self.popup
+    }
+    fn popup_mut(&mut self) -> &mut opencode_ui::popup::Popup<Self> {
+        &mut self.popup
+    }
+    fn knobs(&self) -> &Knobs {
+        &self.knobs
+    }
+    fn clock(&self) -> f64 {
+        self.clock
+    }
+    fn native_menus(&self) -> bool {
+        false
+    }
+    fn on_focus_taken(&mut self) {
+        self.edit.focused = false;
+    }
+    fn over_modal(&self) -> bool {
+        self.mcp_modal_open()
     }
 }
 
@@ -270,6 +296,8 @@ impl App {
             leader: None,
             archive: Default::default(),
             providers,
+            mcp: Default::default(),
+            popup: Default::default(),
             dir_prompt: None,
             terms: Default::default(),
             tag_picker: None,
