@@ -14,10 +14,19 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "";
     };
+
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
-    { self, nixpkgs, ghostty, hex, ... }:
+    {
+      self,
+      nixpkgs,
+      ghostty,
+      hex,
+      crane,
+      ...
+    }:
     let
       lib = nixpkgs.lib;
       eachSystem = lib.genAttrs [
@@ -28,10 +37,15 @@
       pkgsFor = system: nixpkgs.legacyPackages.${system};
     in
     {
-      packages = eachSystem (system: {
-        cubby = (pkgsFor system).callPackage ./nix/cubby.nix { inherit ghostty; };
-        default = self.packages.${system}.cubby;
-      });
+      packages = eachSystem (
+        system: let
+          pkgs = pkgsFor system;
+          craneLib = crane.mkLib pkgs;
+        in {
+          cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty craneLib; };
+          default = self.packages.${system}.cubby;
+        }
+      );
 
       devShells = eachSystem (
         system:
