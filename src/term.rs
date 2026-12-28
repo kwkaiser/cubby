@@ -106,6 +106,7 @@ pub fn show_chat(s: &mut App, tx: &mut Tx) {
     if let Some(sid) = s.active.clone() {
         s.terms.shown.remove(&sid);
         s.unseen.remove(&sid);
+        s.land_place(&sid, tx);
     }
     s.edit.focused = true;
     tx.focus("prompt", tx.focus_visible());

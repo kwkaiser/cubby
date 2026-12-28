@@ -68,6 +68,7 @@ pub struct App {
     pub busy: HashSet<String>,
     pub unseen: HashSet<String>,
     pub edit: TextEdit,
+    pub drafts: HashMap<String, TextEdit>,
     pub history: PromptHistory,
     pub suggest: opencode_feature_composer_input::suggestions::Suggest,
     pub slash: opencode_feature_composer_input::slash::Slash,
@@ -154,6 +155,7 @@ impl App {
             busy: HashSet::new(),
             unseen: HashSet::new(),
             edit,
+            drafts: HashMap::new(),
             history: PromptHistory::default(),
             suggest: Default::default(),
             slash: Default::default(),
@@ -282,11 +284,31 @@ impl App {
         self.read(Request::Sessions { epoch: self.sessions_epoch });
     }
 
-    pub fn open_session(&mut self, id: &str, tx: &mut Tx) {
-        if self.active.as_deref() == Some(id) {
-            return;
+    fn draft_key(&self) -> String {
+        self.active.clone().unwrap_or_else(|| DRAFT_KEY.to_owned())
+    }
+
+    pub(crate) fn park_draft(&mut self) {
+        let key = self.draft_key();
+        if self.edit.text.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, self.edit.clone());
         }
+    }
+
+    pub fn land_place(&mut self, id: &str, tx: &mut Tx) -> bool {
+        if !self.view.ends.due(id) || self.terms.shown.contains_key(id) || !self.transcripts.contains_key(id) {
+            return false;
+        }
+        self.view.ends.land(id, tx);
+        true
+    }
+
+    pub(crate) fn enter_session(&mut self, id: &str, tx: &mut Tx) {
         self.active = Some(id.to_owned());
+        self.edit = self.drafts.remove(id).unwrap_or_default();
+        opencode_feature_composer_input::suggestions::suggest_drop(self);
         if !self.terms.shown.contains_key(id) {
             self.unseen.remove(id);
         }
@@ -305,8 +327,19 @@ impl App {
         if self.panel == Some(Panel::Review) {
             crate::review::open(self, tx);
         }
-        tx.scroll_to_bottom(scroll_key(id));
+        if !self.view.ends.try_reopen_at_end(id) {
+            self.view.ends.reopen(id);
+        }
+        self.land_place(id, tx);
         tx.instant();
+    }
+
+    pub fn open_session(&mut self, id: &str, tx: &mut Tx) {
+        if self.active.as_deref() == Some(id) {
+            return;
+        }
+        self.park_draft();
+        self.enter_session(id, tx);
     }
 
     pub fn agent_state(&self, id: &str) -> Option<crate::app::AgentState> {
@@ -369,14 +402,25 @@ impl App {
             self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
         }
         crate::dictation::cancel(self);
+        self.park_draft();
+        self.drafts.remove(DRAFT_KEY);
         self.active = None;
         self.confirm_delete = None;
         self.edit = TextEdit::new("");
         self.edit.focused = true;
+        opencode_feature_composer_input::suggestions::suggest_drop(self);
         tx.instant();
     }
 
     pub fn delete_session(&mut self, id: &str, tx: &mut Tx) {
+        let next = (self.active.as_deref() == Some(id))
+            .then(|| {
+                self.neighbor(id).into_iter().find_map(|i| match i {
+                    crate::workspace::Item::Session(id) => Some(id),
+                    _ => None,
+                })
+            })
+            .flatten();
         self.write(Write::Delete(id.to_owned()));
         self.sessions.retain(|s| &*s.id != id);
         self.archive.sessions.retain(|s| &*s.id != id);
@@ -386,10 +430,17 @@ impl App {
         self.tags.forget(id);
         self.save_tags();
         self.transcripts.remove(id);
+        self.drafts.remove(id);
         self.busy.remove(id);
+        self.view.ends.forget(id);
         self.confirm_delete = None;
         if self.active.as_deref() == Some(id) {
             self.active = None;
+            self.edit = TextEdit::new("");
+            self.edit.focused = true;
+            if let Some(next) = next {
+                self.enter_session(&next, tx);
+            }
         }
         tx.instant();
     }
@@ -457,6 +508,8 @@ impl App {
             t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
         }
         self.busy.insert(session.clone());
+        self.drafts.remove(&session);
+        self.drafts.remove(DRAFT_KEY);
         let focused = self.edit.focused;
         self.edit = TextEdit::new("");
         self.edit.focused = focused;
@@ -484,9 +537,7 @@ impl App {
     }
 }
 
-pub fn scroll_key(session: &str) -> String {
-    format!("scroll-{session}")
-}
+pub const DRAFT_KEY: &str = "\0draft";
 
 pub fn arg(flag: &str) -> Option<String> {
     let mut args = std::env::args();
@@ -756,4 +807,71 @@ pub fn short_dir(dir: &str) -> String {
         return format!("~{rest}");
     }
     dir.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(ids: &[&str]) -> App {
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        let dir = s.directory.clone();
+        for (i, id) in ids.iter().enumerate() {
+            let info = opencode_kit::model::parse_session(&serde_json::json!({
+                "id": id,
+                "title": id,
+                "location": { "directory": dir },
+                "time": { "created": 1, "updated": 100 - i as i64 },
+            }));
+            s.sessions.push(info);
+        }
+        s
+    }
+
+    fn type_text(s: &mut App, text: &str) {
+        s.edit = TextEdit::new(text);
+        s.edit.focused = true;
+    }
+
+    #[test]
+    fn drafts_stay_with_their_session() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        s.active = Some("ses_a".into());
+        type_text(&mut s, "draft for a");
+        let mut tx = Tx::default();
+        s.open_session("ses_b", &mut tx);
+        assert_eq!(s.edit.text, "");
+        type_text(&mut s, "draft for b");
+        s.open_session("ses_a", &mut tx);
+        assert_eq!(s.edit.text, "draft for a");
+        s.open_session("ses_b", &mut tx);
+        assert_eq!(s.edit.text, "draft for b");
+    }
+
+    #[test]
+    fn new_session_clears_the_draft_after_parking_the_session() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        s.active = Some("ses_a".into());
+        type_text(&mut s, "draft for a");
+        let mut tx = Tx::default();
+        s.new_session(&mut tx);
+        assert_eq!(s.active, None);
+        assert_eq!(s.edit.text, "");
+        s.open_session("ses_a", &mut tx);
+        assert_eq!(s.edit.text, "draft for a");
+    }
+
+    #[test]
+    fn deleting_active_session_focuses_next_and_drops_its_draft() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        s.active = Some("ses_a".into());
+        type_text(&mut s, "draft for a");
+        let mut tx = Tx::default();
+        s.delete_session("ses_a", &mut tx);
+        assert_eq!(s.active.as_deref(), Some("ses_b"));
+        assert_eq!(s.edit.text, "");
+        assert!(!s.drafts.contains_key("ses_a"));
+    }
 }

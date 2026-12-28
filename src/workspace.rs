@@ -309,10 +309,29 @@ impl App {
         self.save_tags();
     }
 
-    pub fn neighbor(&self, id: &str) -> Vec<Item> {
+    fn session_neighbors(&self, id: &str, hidden: &[String]) -> Vec<String> {
         let items = self.nav_items();
-        let Some(at) = items.iter().position(|i| *i == Item::Session(id.to_owned())) else { return Vec::new() };
-        items[at + 1..].iter().chain(items[..at].iter().rev()).cloned().collect()
+        let Some(at) = items.iter().position(|i| matches!(i, Item::Session(s) if s == id)) else { return Vec::new() };
+        items[at + 1..]
+            .iter()
+            .chain(items[..at].iter().rev())
+            .filter_map(|i| match i {
+                Item::Session(s) if !hidden.iter().any(|h| h == s) && !self.is_archived(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn next_unhidden_session(&self, id: &str, hidden: &[String]) -> Option<String> {
+        self.session_neighbors(id, hidden).into_iter().next()
+    }
+
+    pub fn neighbor(&self, id: &str) -> Vec<Item> {
+        let mut hidden = self.descendants(id);
+        if !hidden.iter().any(|h| h == id) {
+            hidden.push(id.to_owned());
+        }
+        self.session_neighbors(id, &hidden).into_iter().map(Item::Session).collect()
     }
 
     pub fn keep_nav(&mut self, near: Vec<Item>) {
@@ -779,7 +798,11 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(action, "delete" | "remove" | "yank") && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
         s.status = None;
     }
-    let next = step(1).filter(|i| *i != cur).or_else(|| step(-1));
+    let fallback = step(1).filter(|i| *i != cur).or_else(|| step(-1));
+    let next = match &cur {
+        Item::Session(id) => s.neighbor(id).into_iter().next().or(fallback),
+        _ => fallback,
+    };
     let expandable = |n: &Node| n.kids > 0 || matches!(n.item, Item::Workspace(_));
     match action {
         "down" => s.nav = step(1),
@@ -849,7 +872,7 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 } else if s.confirm_remove.as_deref() == Some(id.as_str()) {
                     s.confirm_remove = None;
                     s.status = None;
-                    if !s.archive.shown {
+                    if !(s.archive.shown && !matches!(&next, Some(Item::Session(_)))) {
                         s.nav = next;
                     }
                     s.remove_session(&id, tx);

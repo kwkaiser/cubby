@@ -53,7 +53,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Messages { session, messages } => {
             let changed = messages_loaded(s, session.clone(), messages);
             if s.active.as_deref() == Some(session.as_str()) {
-                tx.scroll_to_bottom(crate::app::scroll_key(&session));
+                s.land_place(&session, tx);
             }
             changed
         }
@@ -207,6 +207,8 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
                     list.retain(|i| *i.id != *session);
                 }
                 s.transcripts.remove(&session);
+                s.drafts.remove(&session);
+                s.view.ends.forget(&session);
                 s.tags.forget(&session);
                 s.save_tags();
             }
