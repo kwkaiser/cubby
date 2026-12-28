@@ -169,6 +169,7 @@ dependencies = [
 name = "cubby"
 version = "0.1.0"
 dependencies = [
+ "browser-policy",
  "opencode-feature-composer-input",
  "opencode-feature-connect",
  "opencode-feature-dictation",
@@ -177,6 +178,7 @@ dependencies = [
  "opencode-kernel",
  "opencode-kit",
  "opencode-pickers",
+ "opencode-platform",
  "opencode-plugin-runtime",
  "opencode-plugin-spec",
  "opencode-search",

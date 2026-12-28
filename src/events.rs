@@ -55,6 +55,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             true
         }
         Incoming::Messages { session, messages } => {
+            s.pending_sessions.remove(&session);
             let changed = messages_loaded(s, session.clone(), messages);
             if s.active.as_deref() == Some(session.as_str()) {
                 s.land_place(&session, tx);
@@ -97,12 +98,13 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             s.read(Request::Active { epoch: 0 });
             if let Some(id) = s.active.clone() {
-                s.read(Request::Session(id.clone()));
+                s.refresh_session(&id);
                 s.load_pending(&id);
             }
             true
         }
         Incoming::StreamDown(e) | Incoming::Unanswered(e) | Incoming::Failed(e) => {
+            s.pending_sessions.clear();
             s.status = Some(format!("{e:?}"));
             true
         }
@@ -158,9 +160,20 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     }
 }
 
-fn messages_loaded(s: &mut App, session: String, messages: Vec<opencode_kit::model::Message>) -> bool {
-    let t = Transcript::new(session.clone(), messages);
+pub(crate) fn messages_loaded(s: &mut App, session: String, messages: Vec<opencode_kit::model::Message>) -> bool {
+    let active = s.active.as_deref() == Some(session.as_str());
+    let prepared = if active { session_view::images::prepare_images(&messages, &s.view.media.image_cache()) } else { Vec::new() };
+    let t = match Transcript::prepare_page(session.clone(), messages) {
+        Ok(t) => t,
+        Err(messages) => Transcript::new(session.clone(), messages),
+    };
     let voice = transcript_voice(&t);
+    if !prepared.is_empty() {
+        s.view.media.adopt(&prepared);
+    }
+    if active {
+        s.view.media.transcript_ready(&t);
+    }
     s.transcripts.insert(session.clone(), t);
     s.note_transcript_changed(&session);
     if voice { mark_voice(s, &session) } else { false }
@@ -211,6 +224,8 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
                     list.retain(|i| *i.id != *session);
                 }
                 s.transcripts.remove(&session);
+                s.pending_sessions.remove(&session);
+                s.prefetched.retain(|s| s != &session);
                 s.drafts.remove(&session);
                 s.view.ends.forget(&session);
                 s.tags.forget(&session);

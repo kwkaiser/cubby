@@ -49,6 +49,8 @@ pub struct Catalog {
     pub config: Option<String>,
 }
 
+type PrefetchResult = (String, Result<Vec<Message>, String>);
+
 pub struct App {
     pub cfg: Config,
     pub directory: String,
@@ -65,6 +67,10 @@ pub struct App {
     pub active: Option<String>,
     pub transcripts: HashMap<String, Transcript>,
     pub transcript_revs: HashMap<String, u64>,
+    pub pending_sessions: HashSet<String>,
+    pub prefetches: Vec<Receiver<PrefetchResult>>,
+    pub prefetched: Vec<String>,
+    pub hover_prefetch: Option<(String, f64)>,
     pub busy: HashSet<String>,
     pub unseen: HashSet<String>,
     pub unseen_since: Option<(String, f64)>,
@@ -198,6 +204,10 @@ impl App {
             active: None,
             transcripts: HashMap::new(),
             transcript_revs: HashMap::new(),
+            pending_sessions: HashSet::new(),
+            prefetches: Vec::new(),
+            prefetched: Vec::new(),
+            hover_prefetch: None,
             busy: HashSet::new(),
             unseen: HashSet::new(),
             unseen_since: None,
@@ -317,6 +327,92 @@ impl App {
         }
     }
 
+    pub fn set_media_fetch(&mut self, server: Server) {
+        let media = server.clone();
+        self.view.media.set_fetch(std::sync::Arc::new(move |hash: &str| {
+            let (media, hash) = (media.clone(), hash.to_owned());
+            Box::pin(async move { media.media(&hash).await.map_err(|e| e.to_string()) })
+        }));
+        let files = server;
+        self.view.media.markdown.set_fetch(
+            std::sync::Arc::new(move |directory: &str, path: &str| {
+                let (files, directory, path) = (files.clone(), directory.to_owned(), path.to_owned());
+                Box::pin(async move {
+                    if let Some(item) = browser_policy::preview::artifact_address(&path) {
+                        return files.get_bytes(&browser_policy::preview::artifact_view_path(&item)).await.map_err(|e| e.kind.to_string());
+                    }
+                    if opencode_kit::machine_path::is_machine_path(&path) {
+                        return files.machine_file(&path).await.map_err(|e| e.kind.to_string());
+                    }
+                    if files.is_local() {
+                        let abs = opencode_kit::path::absolute(&directory, &path);
+                        if !browser_policy::verify_local_path(&abs).is_ok_and(|v| v.is_file) {
+                            return Err("refused non-local or unsafe image path".to_owned());
+                        }
+                    }
+                    let encoded = opencode_search::query::encode_fs_path(&path);
+                    let dir = opencode_search::query::percent_encode(&directory);
+                    files.get_bytes(&format!("/api/fs/read/{encoded}?location%5Bdirectory%5D={dir}")).await.map_err(|e| e.kind.to_string())
+                })
+            }),
+            std::sync::Arc::new(|url: &str| {
+                let url = url.to_owned();
+                Box::pin(async move { opencode_platform::web_fetch::get(&url).await })
+            }),
+        );
+    }
+
+    pub fn request_session(&mut self, id: &str) {
+        if self.transcripts.contains_key(id) || self.pending_sessions.contains(id) {
+            return;
+        }
+        self.pending_sessions.insert(id.to_owned());
+        self.read(Request::Session(id.to_owned()));
+    }
+
+    pub fn refresh_session(&mut self, id: &str) {
+        self.pending_sessions.insert(id.to_owned());
+        self.read(Request::Session(id.to_owned()));
+    }
+
+    pub fn prefetch_session(&mut self, id: &str) {
+        if self.transcripts.contains_key(id) || self.pending_sessions.contains(id) || self.prefetches.len() >= PREFETCH_PARALLEL {
+            return;
+        }
+        let Some(server) = self.link().map(|l| l.server.clone()) else { return };
+        let Some(waker) = self.waker.clone() else { return };
+        self.pending_sessions.insert(id.to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.prefetches.push(rx);
+        let session = id.to_owned();
+        let _ = opencode_kit::async_task::spawn_async("cubby-session-prefetch", async move {
+            let path = format!("/api/session/{session}/message?limit=80&order=desc");
+            let result = server.read_message_page(&path, false, false).await.map(|(page, _)| page.messages).map_err(|e| e.to_string());
+            let _ = tx.send((session, result));
+            waker();
+        });
+    }
+
+    pub fn hover_prefetch_session(&mut self, id: &str, inside: bool, tx: &mut Tx) {
+        if inside {
+            if self.transcripts.contains_key(id) || self.pending_sessions.contains(id) {
+                self.cancel_hover_prefetch(tx);
+                return;
+            }
+            let due = self.clock + HOVER_PREFETCH_DELAY;
+            self.hover_prefetch = Some((id.to_owned(), due));
+            tx.wake_at_key(HOVER_PREFETCH_WAKE_KEY, due);
+        } else if self.hover_prefetch.as_ref().is_some_and(|(pending, _)| pending == id) {
+            self.cancel_hover_prefetch(tx);
+        }
+    }
+
+    fn cancel_hover_prefetch(&mut self, tx: &mut Tx) {
+        if self.hover_prefetch.take().is_some() {
+            tx.cancel_wake(HOVER_PREFETCH_WAKE_KEY);
+        }
+    }
+
     pub fn write(&self, w: Write) {
         if let Some(link) = self.link() {
             let _ = link.writes.send(w);
@@ -373,14 +469,17 @@ impl App {
         opencode_feature_composer_input::suggestions::suggest_drop(self);
         self.unseen_since = None;
         self.confirm_delete = None;
+        self.prefetched.retain(|s| s != id);
         self.view.expanded.clear();
         if let Some(dir) = self.session_dir(id)
             && !self.is_archived(id)
         {
             self.set_directory(dir);
         }
-        if !self.transcripts.contains_key(id) {
-            self.read(Request::Session(id.to_owned()));
+        if let Some(t) = self.transcripts.get(id) {
+            self.view.media.transcript_ready(t);
+        } else {
+            self.request_session(id);
         }
         self.load_pending(id);
         self.edit.focused = !self.terms.shown.contains_key(id) && !matches!(self.panel, Some(Panel::Plugin(_, _)));
@@ -713,6 +812,10 @@ pub const SIDEBAR_MAX: f32 = 640.0;
 pub const PANEL_MIN: f32 = 360.0;
 pub const PANEL_MAX: f32 = 1200.0;
 const UNSEEN_DWELL: f64 = 1.0;
+const HOVER_PREFETCH_DELAY: f64 = 0.12;
+const PREFETCH_PARALLEL: usize = 2;
+const PREFETCHED_MAX: usize = 6;
+const HOVER_PREFETCH_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x6375_6262_7970_6674);
 
 pub fn arg(flag: &str) -> Option<String> {
     let mut args = std::env::args();
@@ -740,7 +843,8 @@ pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
     };
     let Some(next) = next else { return false };
     s.conn = next;
-    if s.link().is_some() {
+    if let Some(server) = s.link().map(|l| l.server.clone()) {
+        s.set_media_fetch(server);
         s.reload_catalog();
         opencode_feature_connect::sync_catalogs(s, None);
         s.refresh_sessions();
@@ -748,6 +852,63 @@ pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
     }
     tx.instant();
     true
+}
+
+pub fn poll_prefetches(s: &mut App, tx: &mut Tx) -> bool {
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < s.prefetches.len() {
+        match s.prefetches[i].try_recv() {
+            Ok(v) => {
+                s.prefetches.swap_remove(i);
+                done.push(v);
+            }
+            Err(TryRecvError::Empty) => i += 1,
+            Err(TryRecvError::Disconnected) => {
+                s.prefetches.swap_remove(i);
+            }
+        }
+    }
+    let mut changed = false;
+    for (session, result) in done {
+        s.pending_sessions.remove(&session);
+        match result {
+            Ok(messages) => {
+                if s.transcripts.contains_key(&session) {
+                    continue;
+                }
+                crate::events::messages_loaded(s, session.clone(), messages);
+                if s.active.as_deref() == Some(session.as_str()) {
+                    s.land_place(&session, tx);
+                } else {
+                    s.prefetched.push(session.clone());
+                    while s.prefetched.len() > PREFETCHED_MAX {
+                        let old = s.prefetched.remove(0);
+                        if s.active.as_deref() != Some(old.as_str()) {
+                            s.transcripts.remove(&old);
+                        }
+                    }
+                }
+                changed = true;
+            }
+            Err(_) if s.active.as_deref() == Some(session.as_str()) => {
+                s.request_session(&session);
+            }
+            Err(_) => {}
+        }
+    }
+    changed
+}
+
+pub fn poll_hover_prefetch(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let Some((id, due)) = s.hover_prefetch.clone() else { return false };
+    if now + 1e-6 < due {
+        tx.wake_at_key(HOVER_PREFETCH_WAKE_KEY, due);
+        return false;
+    }
+    s.hover_prefetch = None;
+    s.prefetch_session(&id);
+    false
 }
 
 fn fetch_catalog(server: Server, waker: Option<Waker>) -> Receiver<Catalog> {
@@ -1372,5 +1533,58 @@ mod tests {
         s.panel = None;
         s.panel_fullscreen = true;
         assert!(!s.panel_fullscreen());
+    }
+
+    #[test]
+    fn hover_prefetch_debounces_and_cancels() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.clock = 1.0;
+        s.hover_prefetch_session("ses_b", true, &mut tx);
+        assert_eq!(s.hover_prefetch.as_ref().map(|(id, _)| id.as_str()), Some("ses_b"));
+        let due = s.hover_prefetch.as_ref().expect("pending").1;
+        assert!(!poll_hover_prefetch(&mut s, 1.05, &mut tx));
+        assert!(s.hover_prefetch.is_some());
+        s.hover_prefetch_session("ses_b", false, &mut tx);
+        assert!(s.hover_prefetch.is_none());
+        s.hover_prefetch_session("ses_b", true, &mut tx);
+        assert!(!poll_hover_prefetch(&mut s, due - 2e-6, &mut tx));
+        assert!(s.hover_prefetch.is_some());
+        assert!(!poll_hover_prefetch(&mut s, due, &mut tx));
+        assert!(s.hover_prefetch.is_none());
+    }
+
+    #[test]
+    fn request_session_deduplicates_pending_reads() {
+        let mut s = app(&["ses_a"]);
+        s.request_session("ses_a");
+        assert!(s.pending_sessions.contains("ses_a"));
+        s.pending_sessions.clear();
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        s.request_session("ses_a");
+        assert!(!s.pending_sessions.contains("ses_a"));
+    }
+
+    #[test]
+    fn prefetched_pages_are_bounded() {
+        let mut s = app(&[]);
+        let mut tx = Tx::default();
+        for i in 0..PREFETCHED_MAX + 1 {
+            let id = format!("ses_{i}");
+            let page = serde_json::json!({ "data": [
+                { "id": format!("msg_{i}"), "type": "user", "time": { "created": 1 }, "text": "hello" },
+            ] });
+            let messages = opencode_kit::model::parse_messages(&page);
+            let (txp, rx) = std::sync::mpsc::channel();
+            txp.send((id.clone(), Ok(messages))).expect("send");
+            s.pending_sessions.insert(id);
+            s.prefetches.push(rx);
+            assert!(poll_prefetches(&mut s, &mut tx));
+        }
+        assert_eq!(s.transcripts.len(), PREFETCHED_MAX);
+        assert_eq!(s.prefetched.len(), PREFETCHED_MAX);
+        assert!(!s.transcripts.contains_key("ses_0"));
+        assert!(s.transcripts.contains_key("ses_6"));
+        assert!(s.pending_sessions.is_empty());
     }
 }

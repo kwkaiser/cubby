@@ -50,6 +50,8 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= app::poll_conn(s, tx);
     changed |= app::poll_catalog(s);
+    changed |= app::poll_prefetches(s, tx);
+    changed |= app::poll_hover_prefetch(s, now, tx);
     changed |= events::poll(s, tx);
     changed |= s.poll_unseen(tx);
     changed |= autotag::poll(s);
