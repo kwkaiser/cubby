@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use opencode_kit::integration::with_location_query;
+use opencode_kit::model::{Message, NoticeKind, Part, ToolPart, ToolStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -158,10 +159,11 @@ fn active_directory(s: &App) -> String {
 pub fn poll(s: &mut App) -> bool {
     let mut changed = false;
     while let Ok(reply) = s.mcp_json.replies.1.try_recv() {
-        s.mcp_json.in_flight.remove(&reply.dir);
-        if let Some(error) = reply.error {
-            if s.mcp_json.applied.get(&reply.dir) == Some(&reply.target) {
-                s.mcp_json.applied.insert(reply.dir.clone(), reply.old);
+        let Reply { dir, old, target, error } = reply;
+        s.mcp_json.in_flight.remove(&dir);
+        if let Some(error) = error {
+            if s.mcp_json.applied.get(&dir) == Some(&target) {
+                s.mcp_json.applied.insert(dir.clone(), old);
             }
             s.mcp_json.next_scan = s.mcp_json.next_scan.max(s.clock + 2.0);
             if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
@@ -169,6 +171,8 @@ pub fn poll(s: &mut App) -> bool {
                 s.mcp_json.last_error = Some(error);
                 changed = true;
             }
+        } else {
+            crate::mcp::resync(s, &dir);
         }
     }
 
@@ -204,7 +208,8 @@ pub fn poll(s: &mut App) -> bool {
         return changed;
     }
 
-    let mut target = match load_directory(&dir) {
+    let focus = focus_directory(s, &dir);
+    let mut target = match load_directory(&focus) {
         Ok(target) => target,
         Err(error) => {
             if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
@@ -272,6 +277,119 @@ fn encode_component(input: &str) -> String {
         }
     }
     out
+}
+
+fn focus_directory(s: &App, location: &str) -> String {
+    let Some(session) = s.active.as_deref() else { return location.to_owned() };
+    let Some(transcript) = s.transcripts.get(session) else { return location.to_owned() };
+    for message in transcript.messages.iter().rev() {
+        match message {
+            Message::Notice(notice) if matches!(notice.kind, NoticeKind::Moved { .. }) => break,
+            Message::Assistant(assistant) => {
+                if let Some(focus) = focus_in_parts(&assistant.parts, location) {
+                    return focus;
+                }
+            }
+            Message::Note { step, .. } => {
+                if let Some(focus) = focus_in_parts(&step.parts, location) {
+                    return focus;
+                }
+            }
+            _ => {}
+        }
+    }
+    location.to_owned()
+}
+
+fn focus_in_parts(parts: &[Part], location: &str) -> Option<String> {
+    for part in parts.iter().rev() {
+        let Part::Tool(tool) = part else { continue };
+        if matches!(tool.status, ToolStatus::Error) {
+            continue;
+        }
+        if let Some(focus) = focus_from_tool(tool, location) {
+            return Some(focus);
+        }
+    }
+    None
+}
+
+fn focus_from_tool(tool: &ToolPart, location: &str) -> Option<String> {
+    let name = tool.name.as_str();
+    let input = tool.payload.input();
+    if name == "cd" {
+        return match input.get("path") {
+            Some(Value::Null) => Some(location.to_owned()),
+            Some(Value::String(path)) => focus_from_dir(location, path),
+            _ => None,
+        };
+    }
+    if name == "shell" {
+        let workdir = input.get("workdir").and_then(Value::as_str)?.trim();
+        if workdir.is_empty() {
+            return None;
+        }
+        return focus_from_dir(location, workdir);
+    }
+    let (field, is_dir) = match name {
+        "read" | "edit" | "write" | "patch" => ("path", false),
+        "glob" | "grep" | "list" => ("path", true),
+        _ => return None,
+    };
+    let raw = input.get(field).and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = resolve_path(location, raw);
+    let start = if is_dir { path } else { path.parent().map(Path::to_path_buf).unwrap_or(path) };
+    normalize_focus(&start)
+}
+
+fn focus_from_dir(location: &str, raw: &str) -> Option<String> {
+    let path = resolve_path(location, raw);
+    if let Some(root) = normalize_focus(&path) {
+        return Some(root);
+    }
+    same_path(&path, Path::new(location)).then(|| location.to_owned())
+}
+
+fn resolve_path(base: &str, raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("local:").unwrap_or(raw);
+    let path = if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)).unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() { path } else { Path::new(base).join(path) }
+    };
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
+}
+
+fn normalize_focus(path: &Path) -> Option<String> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.join(".git").exists() || dir.join(".tmt").is_file() || dir.join(".mcp.json").is_file() {
+            return Some(dir.to_string_lossy().into_owned());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || fs::canonicalize(a).ok().is_some_and(|a| fs::canonicalize(b).ok().is_some_and(|b| a == b))
 }
 
 fn diff(old: &Configs, target: &Configs) -> Vec<Op> {
@@ -848,6 +966,104 @@ mod tests {
         let mut loaded = State::default();
         loaded.load_from(&path);
         assert_eq!(loaded.disabled, state.disabled);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn focus_tracks_navigation_tools() {
+        let root = temp_dir("focus");
+        let repo = root.join("repo");
+        let other = root.join("other");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".mcp.json"), "{}").unwrap();
+        fs::create_dir_all(other.join(".git")).unwrap();
+        let repo_text = repo.to_string_lossy().into_owned();
+        let other_text = other.to_string_lossy().into_owned();
+        let page = json!({"data": [
+            {"id": "m1", "type": "assistant", "time": {"created": 1}, "content": [
+                {"type": "tool", "id": "t1", "name": "shell", "time": {"ran": 1}, "state": {"status": "completed", "input": {"command": "ls", "workdir": repo_text}, "content": []}},
+                {"type": "tool", "id": "t2", "name": "read", "time": {"ran": 2}, "state": {"status": "completed", "input": {"path": format!("{other_text}/file.txt")}, "content": []}}
+            ]}
+        ]});
+        let transcript = opencode_kit::model::Transcript::new("ses_focus".into(), opencode_kit::model::parse_messages(&page));
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.mcp_json = State::default();
+        let location = root.to_string_lossy().into_owned();
+        s.directory = location.clone();
+        s.active = Some("ses_focus".into());
+        s.transcripts.insert("ses_focus".into(), transcript);
+        assert_eq!(focus_directory(&s, &location), other_text);
+        let page = json!({"data": [
+            {"id": "m2", "type": "assistant", "time": {"created": 2}, "content": [
+                {"type": "tool", "id": "t3", "name": "shell", "time": {"ran": 3}, "state": {"status": "completed", "input": {"command": "ls", "workdir": repo_text}, "content": []}}
+            ]}
+        ]});
+        let extra = opencode_kit::model::parse_messages(&page);
+        s.transcripts.get_mut("ses_focus").unwrap().messages.extend(extra);
+        assert_eq!(focus_directory(&s, &location), repo_text);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sync_loads_focused_repo_into_session_location() {
+        use std::io::Write as _;
+        let root = temp_dir("focus-sync");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".env.mcp"), "TOKEN=from-repo\n").unwrap();
+        fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"docs":{"url":"https://example.test/${TOKEN}"}}}"#).unwrap();
+        let location_text = root.to_string_lossy().into_owned();
+        let repo_text = repo.to_string_lossy().into_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, body) = read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send((line, body));
+        });
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.mcp_json = State::default();
+        s.directory = location_text.clone();
+        s.active = Some("ses_focus".into());
+        let page = json!({"data": [
+            {"id": "m1", "type": "assistant", "time": {"created": 1}, "content": [
+                {"type": "tool", "id": "t1", "name": "shell", "time": {"ran": 1}, "state": {"status": "completed", "input": {"command": "ls", "workdir": repo_text}, "content": []}}
+            ]}
+        ]});
+        let transcript = opencode_kit::model::Transcript::new("ses_focus".into(), opencode_kit::model::parse_messages(&page));
+        s.transcripts.insert("ses_focus".into(), transcript);
+        let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let (_inbox_tx, inbox) = channel();
+        s.conn = crate::app::Conn::Live(crate::app::Link {
+            server: opencode_kit::client::Server::anonymous(&format!("http://{addr}")),
+            reads,
+            writes,
+            inbox,
+        });
+        s.clock = 1.0;
+        poll(&mut s);
+        let (line, body) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert!(
+            line.starts_with(&format!(
+                "PUT /api/experimental/mcp/docs?location%5Bdirectory%5D={}",
+                encode_component(&location_text)
+            )),
+            "{line}"
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["config"]["url"], "https://example.test/from-repo");
         fs::remove_dir_all(&root).unwrap();
     }
 
