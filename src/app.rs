@@ -133,6 +133,7 @@ pub struct App {
     pub keys: crate::keymap::Keymap,
     pub help: bool,
     pub rename: Option<crate::keys::Rename>,
+    pub costs: crate::costs::Costs,
 }
 
 impl opencode_kernel::AppEnv for App {
@@ -263,6 +264,7 @@ impl App {
             keys,
             help: false,
             rename: None,
+            costs: Default::default(),
             cfg,
         }
     }

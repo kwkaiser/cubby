@@ -382,6 +382,10 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.instant();
         return true;
     }
+    if s.keys.hit(Scope::Global, "costs", ev) {
+        s.open_costs(tx);
+        return true;
+    }
     let close = s.keys.hit(Scope::Dialog, "close", ev);
     if s.help && close {
         s.close_help(tx);
@@ -461,6 +465,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
             tx.focus("prompt", tx.focus_visible());
         }
         "tags" => s.open_tag_picker("", tx),
+        "costs" => s.open_costs(tx),
         "task" => s.open_task_picker(tx),
         "find" => crate::find::open(s, tx),
         "toggle-archived" => s.toggle_archived(tx),
