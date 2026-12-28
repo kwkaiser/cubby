@@ -4,26 +4,26 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["accessibility", "metal-backend", "svg", "x11", "virtual-list", "text-edit", "text-full", "json"] }
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
-rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["runtime", "compiler", "serde", "watch"] }
-rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
-opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-browser-policy = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-platform = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-ui = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-pickers = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-connect = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-dictation = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-find = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-search = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-kernel = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-composer-input = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-feature-terminal-surface = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-plugin-spec = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-opencode-plugin-runtime = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
-session-view = { git = "https://github.com/anomalyco/opencode", rev = "d31628b0d7cfbd9cb68dad2ad7cdec9c70736371" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["accessibility", "metal-backend", "svg", "x11", "virtual-list", "text-edit", "text-full", "json"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9", features = ["runtime", "compiler", "serde", "watch"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1b03928e806150bd57155a6361e612a6f43629d9" }
+opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+browser-policy = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-platform = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-ui = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-pickers = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-connect = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-dictation = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-find = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-search = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-kernel = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-composer-input = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-feature-terminal-surface = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-plugin-spec = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+opencode-plugin-runtime = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+session-view = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 toml = "0.9"

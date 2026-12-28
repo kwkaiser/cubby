@@ -30,7 +30,7 @@ let
     (lib.findFirst (p: p.name == name) (throw "missing Cargo.lock package ${name}") lock.package).source;
 
   opencodeRev = manifest.dependencies.opencode-kit.rev;
-  opencodeHash = "sha256-YbVroNn2JjViBLK3OhSDLMbxVVrfYsCA44gtLgtl5Co=";
+  opencodeHash = "sha256-5qCkGE3la6NDL5spaHBGS47Ge/L0E3r0Ze8CumC6Ja4=";
   opencodeSrc = fetchgit {
     url = manifest.dependencies.opencode-kit.git;
     rev = opencodeRev;
@@ -74,7 +74,7 @@ let
     outputHashes = {
       "${gitSource "opencode-kit"}" = opencodeHash;
       "${gitSource "psychoscript"}" = "sha256-uTNGxrulqKNyjryYfWK0Aqg3l8W+ufcFyt++iOaTYrM=";
-      "${gitSource "rune"}" = "sha256-uohehumJeJS1fUV3nCdQYwJjmxa/8ZgfVw/RaGyNfJ0=";
+      "${gitSource "rune"}" = "sha256-keD2dXX0P1pr00S3WdPMxBvLT4vwOLvZ870Vz3A1Wzs=";
     };
     overrideVendorGitCheckout = ps: drv:
       drv.overrideAttrs (old: {

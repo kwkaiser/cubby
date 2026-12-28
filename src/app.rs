@@ -1239,6 +1239,9 @@ impl PickerHost for App {
     fn picker_agent_enabled(&self) -> bool {
         false
     }
+    fn picker_zoom(&self) -> f32 {
+        self.cfg.zoom
+    }
     fn picker_scope(&self) -> String {
         self.active.clone().unwrap_or_else(|| DRAFT.to_owned())
     }

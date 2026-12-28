@@ -78,9 +78,9 @@ through Rune's waker.
 
 Pinned in `Cargo.toml`; bump both together, because OpenCode Desktop pins its own Rune revision:
 
-- **opencode** `anomalyco/opencode` @ `d31628b0d7cfbd9cb68dad2ad7cdec9c70736371` (crates under
+- **opencode** `anomalyco/opencode` @ `09fb927b6d2ec0baf56c7049d5c442efc4db52d8` (crates under
   `packages/desktop`)
-- **rune** `anomalyco/rune` @ `591bc516d500b169855c176a50eab40f38c11dec`
+- **rune** `anomalyco/rune` @ `1b03928e806150bd57155a6361e612a6f43629d9`
 
 Beyond the crates, a few assets are copied from OpenCode Desktop at that revision: the context
 plugin (`plugins/context/`), which Desktop loads from disk, its plugin type declarations

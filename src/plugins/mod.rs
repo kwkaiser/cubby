@@ -142,24 +142,31 @@ fn plugin_state(shared: &Shared, id: &str) -> Value {
     state
 }
 
-fn request(server: Server, method: String, path: String, body: Value) -> Value {
-    let run = async move {
-        if method.eq_ignore_ascii_case("GET") {
-            server.get(&path).await
-        } else {
-            let m: &'static str = match method.to_ascii_uppercase().as_str() {
-                "POST" => "POST",
-                "PUT" => "PUT",
-                "PATCH" => "PATCH",
-                "DELETE" => "DELETE",
-                _ => "POST",
-            };
-            server.write(m, &path, (!body.is_null()).then_some(body)).await
-        }
+fn request(server: Server, method: String, path: String, body: Value, timeout: Option<f64>) -> Value {
+    let method: &'static str = match method.to_ascii_uppercase().as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "PATCH" => "PATCH",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        _ => "POST",
     };
+    let body = (!body.is_null() && method != "GET" && method != "HEAD").then_some(body);
+    let timeout = timeout
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .and_then(|t| std::time::Duration::try_from_secs_f64(t.clamp(1.0, 300.0)).ok());
+    let run = async move { server.plugin_request(method, &path, body, None, &[], timeout).await };
     match opencode_kit::async_task::block_on_fast(run) {
-        Ok(json) => json!({"ok": true, "status": 200, "json": json, "text": "", "error": null}),
-        Err(e) => json!({"ok": false, "status": 0, "json": null, "text": "", "error": e.to_string()}),
+        Ok((status, json, text)) => {
+            let ok = (200..300).contains(&status);
+            let error = (!ok).then(|| {
+                json.as_ref()
+                    .and_then(|v| v["message"].as_str().or_else(|| v["error"].as_str()))
+                    .map_or_else(|| format!("HTTP {status}"), str::to_owned)
+            });
+            json!({"ok": ok, "status": status, "json": json, "text": text, "error": error})
+        }
+        Err(e) => json!({"ok": false, "status": 0, "json": null, "text": "", "error": e}),
     }
 }
 
@@ -271,12 +278,16 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                     .and_then(|v| val_to_data(ctx, *v).ok())
                     .and_then(|d| decode_data::<Value>(&d).ok())
                     .unwrap_or(Value::Null);
+                let timeout = args
+                    .get(3)
+                    .and_then(|v| val_to_data(ctx, *v).ok())
+                    .and_then(|d| decode_data::<f64>(&d).ok());
                 let Some(server) = request_shared.borrow().server.clone() else {
                     done.complete(opencode_plugin_runtime::js::json_to_data(&json!({"ok": false, "status": 0, "json": null, "text": "", "error": "not connected"})));
                     return Ok(());
                 };
                 std::thread::spawn(move || {
-                    let out = request(server, method, path, body);
+                    let out = request(server, method, path, body, timeout);
                     done.complete(opencode_plugin_runtime::js::json_into_data(out));
                 });
                 Ok(())
