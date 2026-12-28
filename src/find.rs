@@ -14,6 +14,7 @@ fn timeline_visible(s: &App) -> bool {
 fn blocked(s: &App) -> bool {
     s.tag_picker.is_some()
         || s.task_picker.is_some()
+        || s.search.is_open()
         || s.dir_prompt.is_some()
         || s.rename.is_some()
         || s.filter_ui.is_some()

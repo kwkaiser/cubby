@@ -149,6 +149,10 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   and previous, `enter` to stop editing; `C-a f s` always opens it, matching `<leader>fs` live
   grep). The keys are configurable under `[keys.find]`, and the leader binding is `find`
   (`C-a f s`).
+- **Session search**: `C-a F F` (or `C-a f f`) opens a palette for searching across sessions by
+  title, tags, folder and message text; recent sessions are listed while the field is empty,
+  content matches show a snippet, and archived matches restore before opening. The action is
+  `session-search` under `[keys.leader]`.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.

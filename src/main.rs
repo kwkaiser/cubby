@@ -14,6 +14,7 @@ mod notices;
 mod filter;
 mod find;
 mod remote;
+mod search;
 mod plugins;
 mod service;
 mod steps;
@@ -66,6 +67,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= view::poll_drawer(s, tx);
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
+    changed |= search::poll(s, tx);
     changed |= connect::poll(s, tx);
     changed |= costs::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
@@ -80,8 +82,11 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.costs.open {
         return costs::capture(s, ev, tx);
     }
+    if search::capture(s, ev, tx) {
+        return true;
+    }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
-    let panel_key = s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none();
+    let panel_key = s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && !s.search.is_open();
     if panel_key && !close && s.plugin_panel_key(ev, tx) {
         return true;
     }
@@ -101,7 +106,7 @@ fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.costs.open {
+    if s.costs.open || s.search.is_open() {
         return false;
     }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
