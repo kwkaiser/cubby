@@ -570,8 +570,7 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let label = match (f.kind, title) {
         (Kind::Tags, Some(t)) => format!("Tag “{t}”"),
         (Kind::Tags, None) => "Tags".to_owned(),
-        (Kind::Workspaces, Some(t)) => format!("Workspace for “{t}”"),
-        (Kind::Workspaces, None) => "Workspaces".to_owned(),
+        (Kind::Workspaces, _) => "Workspaces".to_owned(),
     };
     let k = |id| s.keys.label(Scope::Picker, id);
     let (create, delete, close) = (k("create"), k("delete"), s.keys.label(Scope::Dialog, "close"));
