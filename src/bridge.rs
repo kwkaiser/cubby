@@ -254,10 +254,7 @@ impl App {
                 "openPanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), false, tx),
                 "togglePanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), true, tx),
                 "closePanel" => {
-                    self.panel = None;
-                    self.panel_fullscreen = false;
-                    self.plugin_field.focused = false;
-                    self.plugin_field_normal = false;
+                    self.close_panel(tx);
                 }
                 "togglePanelFullscreen" => self.toggle_panel_fullscreen(tx),
                 "openDialog" => self.plugin_dialog = Some((format!("{}:{}", a.plugin, s("id").unwrap_or_default()), a.data.get("data").cloned().unwrap_or(Value::Null))),
