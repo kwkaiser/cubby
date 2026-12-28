@@ -33,6 +33,8 @@ pub struct Tags {
     pub sessions: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tasks: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub rev: u64,
 }
 
 pub fn key(tag: &str) -> &str {
@@ -116,6 +118,7 @@ impl Tags {
         } else {
             self.sessions.insert(id.to_owned(), tags);
         }
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn task(&self, id: &str) -> Option<&str> {
@@ -160,12 +163,14 @@ impl Tags {
             list.retain(|t| t != tag);
         }
         self.sessions.retain(|_, l| !l.is_empty());
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn forget(&mut self, id: &str) {
         self.sessions.remove(id);
         self.rank.remove(id);
         self.tasks.remove(id);
+        self.rev = self.rev.wrapping_add(1);
     }
 }
 

@@ -4,6 +4,7 @@ mod autotag;
 mod bridge;
 mod config;
 mod connect;
+mod costs;
 mod dictation;
 mod keymap;
 mod keys;
@@ -63,6 +64,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
     changed |= connect::poll(s, tx);
+    changed |= costs::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
@@ -72,6 +74,9 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.costs.open {
+        return costs::capture(s, ev, tx);
+    }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
     let panel_key = s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none();
     if panel_key && !close && s.plugin_panel_key(ev, tx) {
@@ -93,6 +98,9 @@ fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.costs.open {
+        return false;
+    }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
     if close && s.view.diagram.is_open() {
         session_view::diagram::close(s, tx);
@@ -225,7 +233,11 @@ fn crowded(s: &mut App) {
 
 type Scene = (&'static str, fn(&mut App));
 
-const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("permission", permission), ("permission-menu", |s| {
+fn costs_scene(s: &mut App) {
+    costs::scene(s);
+}
+
+const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("costs", costs_scene), ("permission", permission), ("permission-menu", |s| {
     permission(s);
     s.perm_menu = Some("per_1".into());
 })];

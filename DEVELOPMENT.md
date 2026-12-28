@@ -99,6 +99,17 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   to resize it between 136 and 640 pt; the width is remembered in state while the default comes
   from `sidebar_width`. A navigation mode moves through and reorders the flat list with vim keys,
   opens sessions, edits tags, and archives or restores them.
+- **Costs breakdown**: the sidebar's Costs button (`C-a c` or `mod+shift+c`) opens a full-window
+  view of spend across every session, including subagents and archived sessions. It has range
+  presets (`24h`, `7d`, `30d`, `90d`, `All`), a clickable timeline whose buckets zoom the window
+  (`h`/`l` step, `1`–`5` pick a range), and breakdowns by session tags (subagent costs inherit
+  their parent's tags; multi-tag sessions count toward each tag), model, provider, session and
+  directory. Clicking a group filters the timeline and summary, and `g`/`b` cycle groups and
+  bucket sizes. Costs come from OpenCode's recorded session and assistant-message costs
+  (provider-reported when the provider returns a charge, as OpenRouter does); for matching
+  presets the page also shows the active OpenRouter key's reported daily, weekly, monthly or
+  lifetime usage from `/api/v1/key` and calls out spend not attributable to sessions in the
+  server's database. The view refreshes in the background every three seconds.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
   `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be

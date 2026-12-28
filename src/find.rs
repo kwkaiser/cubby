@@ -21,6 +21,7 @@ fn blocked(s: &App) -> bool {
         || s.servers_dialog.is_some()
         || s.plugin_dialog.is_some()
         || s.help
+        || s.costs.open
         || s.plugin_field.focused
         || s.panel_is_plugin()
         || s.providers.connect.is_open()
