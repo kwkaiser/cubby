@@ -110,6 +110,8 @@ fn handed_key(name: &str, ev: &KeyEvent) -> bool {
         "Mod+Enter" => ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.shift && !ev.mods.alt,
         "Ctrl+Enter" => ev.key == Key::Enter && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt,
         "Alt+Enter" => ev.key == Key::Enter && ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd,
+        "Tab" => ev.key == Key::Tab && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd,
+        "Shift+Tab" => ev.key == Key::Tab && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd,
         "Mod+S" => (ev.mods.cmd || ev.mods.ctrl || ev.key == Key::Command('s')) && text_match("s"),
         _ => false,
     }
