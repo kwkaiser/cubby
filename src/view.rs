@@ -11,6 +11,7 @@ use crate::ui;
 use crate::workspace::LineageStep;
 
 const ROW_H: f32 = 30.0;
+const TAG_RAIL_W: f32 = 140.0;
 const GLIDE: Spring = Spring::new(0.26, 0.0);
 const SIDE: Spring = Spring::new(0.3, 0.0);
 
@@ -57,6 +58,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(p.bg_deep)
         .child(sidebar(s, p, rm))
+        .children(tag_rail(s, p))
         .child(main)
         .children(side)
         .children(resize_handle(s));
@@ -533,6 +535,40 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
     inert_when(slot, !s.sidebar_open)
 }
 
+fn rail_tags(s: &App) -> Vec<String> {
+    s.active.as_deref().map_or_else(Vec::new, |id| s.tags.of(id).iter().map(|tag| format!("#{tag}")).collect())
+}
+
+fn tag_rail(s: &App, p: &Pal) -> Option<El> {
+    let labels = rail_tags(s);
+    if labels.is_empty() {
+        return None;
+    }
+    let items: Vec<El> = labels
+        .into_iter()
+        .map(|label| text(label).font(LABEL).color(p.muted).max_lines(1).shrink().min_w(0.0))
+        .collect();
+    let list = col()
+        .key("tag-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .children(items);
+    Some(
+        col()
+            .key("tag-rail")
+            .w(TAG_RAIL_W)
+            .h_full()
+            .pt(44.0)
+            .px(12.0)
+            .fill(p.bg_deep)
+            .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+            .child(list),
+    )
+}
+
 fn state_dot(p: &Pal, key: String, state: Option<crate::app::AgentState>, rm: bool) -> El {
     use crate::app::AgentState;
     let (color, label) = match state {
@@ -612,6 +648,21 @@ mod tests {
         let info = parse_session(&value);
         s.sessions.push(info.clone());
         info
+    }
+
+    #[test]
+    fn tag_rail_shows_only_active_session_tags() {
+        let mut s = app();
+        s.tags.put("ses_a", "spike".into());
+        s.tags.put("ses_b", "docs".into());
+        s.tags.put("ses_b", "prio=high".into());
+        s.active = Some("ses_b".into());
+        assert_eq!(rail_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned()]);
+        let pal = session_view::palette::pal(true);
+        assert!(tag_rail(&s, &pal).is_some());
+        s.active = Some("ses_c".into());
+        assert!(rail_tags(&s).is_empty());
+        assert!(tag_rail(&s, &pal).is_none());
     }
 
     #[test]
