@@ -355,9 +355,10 @@ fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Walk::Done(id) => {
+            let shifted = ev.mods.shift;
             s.strokes.clear();
             tx.animated();
-            leader_command(s, id, tx);
+            leader_command(s, id, shifted, tx);
             true
         }
     }
@@ -420,7 +421,7 @@ fn reveal_nav(s: &App, tx: &mut Tx) {
     }
 }
 
-fn leader_command(s: &mut App, id: &str, tx: &mut Tx) {
+fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
     if s.tag_picker.is_some() {
         s.close_tag_picker(tx);
     }
@@ -501,7 +502,11 @@ fn leader_command(s: &mut App, id: &str, tx: &mut Tx) {
         "help" => s.toggle_help(tx),
         tab => {
             if let Some(n) = tab.strip_prefix("tab-").and_then(|n| n.parse::<u8>().ok()) {
-                crate::term::goto_tab(s, n, tx);
+                if shifted {
+                    crate::term::goto_tmt_tab(s, n, tx);
+                } else {
+                    crate::term::goto_tab(s, n, tx);
+                }
             }
         }
     }

@@ -11,13 +11,19 @@ use ts::{TerminalJob, TerminalPane, TerminalReply, TerminalSurfaceHost, Terminal
 
 use crate::app::App;
 
+#[derive(Clone, Copy)]
+pub struct Goto {
+    pub n: u8,
+    pub worktree: bool,
+}
+
 pub struct Terminals {
     pub pane: TerminalPane,
     pub shown: std::collections::HashMap<String, String>,
-    pub pending: Option<(String, u8)>,
-    pub queued: Option<u8>,
+    pub pending: Option<(String, Goto)>,
+    pub queued: Option<Goto>,
     pub naming: std::collections::HashMap<String, (u8, Vec<String>)>,
-    pub creating: Option<(u8, Receiver<Result<SessionInfo, String>>)>,
+    pub creating: Option<(Goto, Receiver<Result<SessionInfo, String>>)>,
     pub area: (f32, f32),
     replies: (Sender<TerminalReply>, Receiver<TerminalReply>),
 }
@@ -114,17 +120,26 @@ pub fn show_chat(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn goto_tab(s: &mut App, n: u8, tx: &mut Tx) {
+    goto_tab_in(s, n, false, tx);
+}
+
+pub fn goto_tmt_tab(s: &mut App, n: u8, tx: &mut Tx) {
+    goto_tab_in(s, n, true, tx);
+}
+
+fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
     s.nav = None;
     if n <= 1 {
         return show_chat(s, tx);
     }
+    let go = Goto { n, worktree };
     if !s.sessions_loaded || s.pending_open.is_some() || s.terms.creating.is_some() {
-        s.terms.queued = Some(n);
+        s.terms.queued = Some(go);
         tx.instant();
         return;
     }
     let Some(sid) = s.active.clone().filter(|id| s.session(id).is_some()) else {
-        return create_session_for(s, n, tx);
+        return create_session_for(s, go, tx);
     };
     if let Some(t) = tabs(s, &sid).into_iter().find(|t| t.number == n) {
         return show(s, &sid, &t.id, tx);
@@ -136,13 +151,23 @@ pub fn goto_tab(s: &mut App, n: u8, tx: &mut Tx) {
     let wk = ts::terminal_workspace_key_for_session(s, &sid);
     ts::ensure_terminal_workspace_hydrated(s, &wk);
     if ts::calls::listing(s, &wk) {
-        s.terms.pending = Some((sid, n));
+        s.terms.pending = Some((sid, go));
         return;
     }
-    let directory = s.session(&sid).map(|i| i.directory.to_string()).unwrap_or_else(|| s.directory.clone());
+    let session_dir = s.session(&sid).map(|i| i.directory.to_string()).unwrap_or_else(|| s.directory.clone());
+    let directory = if worktree {
+        let Some(dir) = crate::tmt::recent_worktree(s) else {
+            s.status = Some("No TMT task worktree found".into());
+            tx.instant();
+            return;
+        };
+        dir
+    } else {
+        session_dir.clone()
+    };
     s.terms.pane.workspaces.entry(wk.clone()).or_insert_with(|| {
         let mut w = TerminalWorkspace::default();
-        w.directory = directory.clone();
+        w.directory = session_dir.clone();
         w
     });
     let create = TerminalCreate::new(n.to_string()).cwd(Some(directory));
@@ -152,14 +177,14 @@ pub fn goto_tab(s: &mut App, n: u8, tx: &mut Tx) {
     tx.instant();
 }
 
-fn create_session_for(s: &mut App, n: u8, tx: &mut Tx) {
+fn create_session_for(s: &mut App, go: Goto, tx: &mut Tx) {
     let Some(srv) = s.link().map(|l| l.server.clone()) else {
         s.status = Some("Terminals need a live opencode server".into());
         return;
     };
     let dir = s.directory.clone();
     let recv = crate::ui::background("wyrda-session", s.waker.clone(), async move { srv.create_session(&dir).await.map_err(|e| e.to_string()) });
-    s.terms.creating = Some((n, recv));
+    s.terms.creating = Some((go, recv));
     tx.instant();
 }
 
@@ -202,37 +227,37 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         ts::apply_reply(s, reply, tx);
         changed = true;
     }
-    if let Some((n, rx)) = &s.terms.creating
+    if let Some((go, rx)) = &s.terms.creating
         && let Ok(result) = rx.try_recv()
     {
-        let n = *n;
+        let go = *go;
         s.terms.creating = None;
         match result {
             Ok(info) => {
                 let id = info.id.to_string();
                 s.sessions.insert(0, info);
                 s.open_session(&id, tx);
-                goto_tab(s, n, tx);
+                goto_tab_in(s, go.n, go.worktree, tx);
             }
             Err(e) => s.status = Some(format!("Couldn't start a session: {e}")),
         }
         changed = true;
     }
-    if let Some(n) = s.terms.queued
+    if let Some(go) = s.terms.queued
         && s.sessions_loaded
         && s.pending_open.is_none()
         && s.terms.creating.is_none()
     {
         s.terms.queued = None;
-        goto_tab(s, n, tx);
+        goto_tab_in(s, go.n, go.worktree, tx);
         changed = true;
     }
-    if let Some((sid, n)) = s.terms.pending.clone() {
+    if let Some((sid, go)) = s.terms.pending.clone() {
         let wk = ts::terminal_workspace_key_for_session(s, &sid);
         if !ts::calls::listing(s, &wk) {
             s.terms.pending = None;
             if s.active.as_deref() == Some(sid.as_str()) {
-                goto_tab(s, n, tx);
+                goto_tab_in(s, go.n, go.worktree, tx);
             }
             changed = true;
         }

@@ -106,7 +106,8 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
   session in another directory. The same TOML stores the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
-  renaming. `C-a ?` lists every binding; all of them are configurable (see Configuration).
+  renaming. `C-a S-<number>` opens that terminal in the most recently used TMT task worktree.
+  `C-a ?` lists every binding; all of them are configurable (see Configuration).
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`

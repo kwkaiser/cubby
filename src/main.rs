@@ -18,6 +18,7 @@ mod tags;
 mod suggest;
 mod term;
 mod theme;
+mod tmt;
 mod ui;
 mod view;
 mod voice;

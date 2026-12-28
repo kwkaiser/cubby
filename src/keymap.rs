@@ -72,16 +72,16 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "archive", &["h"], "archive / restore session"),
     act(Leader, "toggle-archived", &["H"], "show / hide archived"),
     act(Leader, "delete", &["x"], "delete session (twice)"),
-    act(Leader, "tab-1", &["1"], "chat tab"),
-    act(Leader, "tab-2", &["2"], "terminal tab 2"),
-    act(Leader, "tab-3", &["3"], "terminal tab 3"),
-    act(Leader, "tab-4", &["4"], "terminal tab 4"),
-    act(Leader, "tab-5", &["5"], "terminal tab 5"),
-    act(Leader, "tab-6", &["6"], "terminal tab 6"),
-    act(Leader, "tab-7", &["7"], "terminal tab 7"),
-    act(Leader, "tab-8", &["8"], "terminal tab 8"),
-    act(Leader, "tab-9", &["9"], "terminal tab 9"),
-    act(Leader, "tab-10", &["0"], "terminal tab 10"),
+    act(Leader, "tab-1", &["1", "shift+1"], "chat tab"),
+    act(Leader, "tab-2", &["2", "shift+2"], "terminal tab 2"),
+    act(Leader, "tab-3", &["3", "shift+3"], "terminal tab 3"),
+    act(Leader, "tab-4", &["4", "shift+4"], "terminal tab 4"),
+    act(Leader, "tab-5", &["5", "shift+5"], "terminal tab 5"),
+    act(Leader, "tab-6", &["6", "shift+6"], "terminal tab 6"),
+    act(Leader, "tab-7", &["7", "shift+7"], "terminal tab 7"),
+    act(Leader, "tab-8", &["8", "shift+8"], "terminal tab 8"),
+    act(Leader, "tab-9", &["9", "shift+9"], "terminal tab 9"),
+    act(Leader, "tab-10", &["0", "shift+0"], "terminal tab 10"),
     act(Leader, "close-tab", &["q"], "close terminal tab"),
     act(Leader, "rename-tab", &["r w"], "rename tab"),
     act(Leader, "steps", &["s"], "steps panel"),
@@ -384,6 +384,15 @@ mod tests {
         assert_eq!(k.find(Scope::Nav, &text("J", true)), Some("move-down"));
         assert_eq!(k.find(Scope::Nav, &text("j", false)), Some("down"));
         assert_eq!(k.find(Scope::Leader, &text("?", true)), Some("help"));
+    }
+
+    #[test]
+    fn shifted_numbers_alias_tabs() {
+        let (k, _) = Keymap::new(&Overrides::new());
+        assert_eq!(k.find(Scope::Leader, &text("!", true)), Some("tab-1"));
+        assert_eq!(k.find(Scope::Leader, &text("@", true)), Some("tab-2"));
+        assert_eq!(k.find(Scope::Leader, &text(")", true)), Some("tab-10"));
+        assert!(matches!(k.walk(Scope::Leader, &[text("@", true)]), Walk::Done("tab-2")));
     }
 
     #[test]

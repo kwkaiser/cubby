@@ -1,0 +1,288 @@
+use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::app::App;
+
+pub fn recent_worktree(s: &App) -> Option<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(id) = &s.active
+        && let Some(dir) = s.session(id).map(|i| i.directory.to_string())
+        && !dir.is_empty()
+        && seen.insert(dir.clone())
+    {
+        dirs.push(dir);
+    }
+    let mut infos: Vec<&opencode_kit::model::SessionInfo> = s
+        .sessions
+        .iter()
+        .chain(s.archive.sessions.iter())
+        .chain(s.children.values().flatten())
+        .collect();
+    infos.sort_by_key(|i| Reverse(crate::workspace::activity(i)));
+    for info in infos {
+        let dir = info.directory.to_string();
+        if !dir.is_empty() && seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        if let Some(worktree) = worktree_for_session_dir(&dir) {
+            return Some(worktree);
+        }
+    }
+    let root = tmt_root()?;
+    recent_from_root(&root)
+}
+
+fn tmt_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("TMT_ROOT").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(root));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("tasks"))
+}
+
+fn worktree_for_session_dir(dir: &str) -> Option<String> {
+    let path = Path::new(dir);
+    if !path.exists() {
+        return None;
+    }
+    let task = task_containing(path)?;
+    let worktree = pick_worktree(&task, Some(path))?;
+    Some(worktree.to_string_lossy().into_owned())
+}
+
+fn task_containing(path: &Path) -> Option<PathBuf> {
+    let mut cur = if path.is_dir() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
+    loop {
+        if cur.join(".tmt").is_file() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn is_git_worktree(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+fn worktrees_in(task: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if is_git_worktree(task) {
+        out.push(task.to_path_buf());
+    }
+    let Ok(entries) = fs::read_dir(task) else { return out };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if is_git_worktree(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn pick_worktree(task: &Path, session_dir: Option<&Path>) -> Option<PathBuf> {
+    let worktrees = worktrees_in(task);
+    if worktrees.is_empty() {
+        return Some(task.to_path_buf());
+    }
+    if let Some(dir) = session_dir
+        && let Some(found) = worktrees
+            .iter()
+            .filter(|wt| dir == wt.as_path() || dir.starts_with(wt))
+            .max_by_key(|wt| wt.components().count())
+    {
+        return Some(found.clone());
+    }
+    worktrees
+        .into_iter()
+        .max_by_key(|wt| (worktree_activity(wt), Reverse(wt.clone())))
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn max_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn git_activity(wt: &Path) -> Option<SystemTime> {
+    let dotgit = wt.join(".git");
+    let meta = fs::metadata(&dotgit).ok()?;
+    let mut best = meta.modified().ok();
+    if meta.is_file()
+        && let Ok(text) = fs::read_to_string(&dotgit)
+        && let Some(rest) = text.trim().strip_prefix("gitdir:")
+    {
+        let raw = PathBuf::from(rest.trim());
+        let gitdir = if raw.is_absolute() { raw } else { wt.join(raw) };
+        for candidate in [gitdir.join("index"), gitdir.join("HEAD"), gitdir.join("logs").join("HEAD")] {
+            best = max_time(best, mtime(&candidate));
+        }
+    }
+    best
+}
+
+fn worktree_activity(wt: &Path) -> SystemTime {
+    max_time(mtime(wt), git_activity(wt)).unwrap_or(UNIX_EPOCH)
+}
+
+fn parse_utc(text: &str) -> Option<SystemTime> {
+    let text = text.trim();
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next()?.parse().ok()?;
+    let y0 = y - i64::from(m <= 2);
+    let era = if y0 >= 0 { y0 } else { y0 - 399 } / 400;
+    let yoe = y0 - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days.checked_mul(86400)?.checked_add(hh * 3600 + mm * 60 + ss)?;
+    if secs < 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+}
+
+fn status_updated(path: &Path) -> Option<SystemTime> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("updated=") {
+            return parse_utc(value);
+        }
+    }
+    None
+}
+
+fn task_activity(task: &Path) -> SystemTime {
+    let mut best = max_time(mtime(task), mtime(&task.join(".tmt")));
+    best = max_time(best, mtime(&task.join(".tmt-status")));
+    best = max_time(best, status_updated(&task.join(".tmt-status")));
+    for wt in worktrees_in(task) {
+        best = max_time(best, Some(worktree_activity(&wt)));
+    }
+    best.unwrap_or(UNIX_EPOCH)
+}
+
+fn tasks_in(root: &Path) -> Vec<PathBuf> {
+    let mut tasks = Vec::new();
+    let Ok(bases) = fs::read_dir(root) else { return tasks };
+    for base in bases.flatten() {
+        let name = base.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = base.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(base.path()) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path.join(".tmt").is_file() {
+                tasks.push(path);
+            }
+        }
+    }
+    tasks
+}
+
+fn recent_from_root(root: &Path) -> Option<String> {
+    let mut tasks: Vec<(SystemTime, PathBuf)> = tasks_in(root).into_iter().map(|task| (task_activity(&task), task)).collect();
+    tasks.sort_by_key(|(at, path)| (Reverse(*at), path.clone()));
+    let (_, task) = tasks.into_iter().next()?;
+    let worktree = pick_worktree(&task, None)?;
+    Some(worktree.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wyrda-tmt-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn task(root: &Path, base: &str, topic: &str, updated: &str) -> PathBuf {
+        let dir = root.join(base).join(topic);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".tmt"), format!("topic={topic}\nbase=/tmp/{base}\n")).unwrap();
+        fs::write(dir.join(".tmt-status"), format!("state=running\nupdated={updated}\nmessage=\n")).unwrap();
+        dir
+    }
+
+    fn worktree(task: &Path, repo: &str) -> PathBuf {
+        let wt = task.join(repo);
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /tmp/missing\n").unwrap();
+        wt
+    }
+
+    #[test]
+    fn session_dir_maps_to_containing_worktree() {
+        let root = temp_root();
+        let task = task(&root, "personal", "personal-one", "2026-12-28T00:00:00Z");
+        let repo = worktree(&task, "repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        assert_eq!(worktree_for_session_dir(&task.to_string_lossy()).as_deref(), Some(repo.to_string_lossy().as_ref()));
+        assert_eq!(worktree_for_session_dir(&repo.join("src").to_string_lossy()).as_deref(), Some(repo.to_string_lossy().as_ref()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newest_task_is_used_when_no_session_matches() {
+        let root = temp_root();
+        let old = task(&root, "personal", "personal-old", "2026-12-27T00:00:00Z");
+        let old_wt = worktree(&old, "repo");
+        let new = task(&root, "personal", "personal-new", "2026-12-28T00:00:00Z");
+        let new_wt = worktree(&new, "repo");
+        assert_eq!(recent_from_root(&root).as_deref(), Some(new_wt.to_string_lossy().as_ref()));
+        assert!(old_wt.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_timestamp_is_parsed() {
+        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+        assert_eq!(parse_utc("2026-12-28T15:57:55Z"), UNIX_EPOCH.checked_add(Duration::from_secs(1_798_473_475)));
+    }
+}
