@@ -3,6 +3,7 @@ mod archive;
 mod bridge;
 mod config;
 mod connect;
+mod dictation;
 mod keymap;
 mod keys;
 mod dock;
@@ -54,6 +55,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= remote::poll(s, tx);
     changed |= archive::poll(s);
     changed |= connect::poll(s, tx);
+    changed |= dictation::poll(s, now, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= session_view::poll(s, now, tx);
@@ -62,7 +64,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || term::key(s, ev, tx)
+    workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || dictation::key(s, ev, tx) || term::key(s, ev, tx)
 }
 
 fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
@@ -84,6 +86,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.keys.hit(keymap::Scope::Global, "new-session", ev) {
         s.new_session(tx);
+        return true;
+    }
+    if dictation::escape(s, ev, tx) {
         return true;
     }
     if close && s.confirm_delete.take().is_some() {
@@ -226,6 +231,7 @@ fn main() {
         .lazy_pua_fonts(ICON_FONTS)
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)
+        .on_visibility(dictation::visibility)
         .settle_ready(std::time::Duration::from_secs(30), App::settled)
         .run();
 }

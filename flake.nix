@@ -8,10 +8,16 @@
       url = "github:ghostty-org/ghostty/83fb95624b0439ee660c2679b43b38c8b63769cd";
       flake = false;
     };
+
+    hex = {
+      url = "github:anomalyco/hex";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "";
+    };
   };
 
   outputs =
-    { self, nixpkgs, ghostty, ... }:
+    { self, nixpkgs, ghostty, hex, ... }:
     let
       lib = nixpkgs.lib;
       eachSystem = lib.genAttrs [
@@ -56,7 +62,12 @@
         }
       );
 
-      homeModules.default = import ./nix/hm-module.nix self;
+      homeModules.default = {
+        imports = [
+          hex.homeManagerModules.default
+          (import ./nix/hm-module.nix self)
+        ];
+      };
       homeManagerModules.default = self.homeModules.default;
     };
 }

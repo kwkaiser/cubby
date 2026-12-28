@@ -64,6 +64,7 @@ unchanged.
         ├ session-view, opencode-pickers, opencode-ui      chat, composer, pickers
         ├ opencode-feature-review / -terminal-surface       review panel, terminal tabs
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
+        ├ opencode-feature-dictation                        voice dictation through Hex
         ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
         └ wyrda-only                                        tags and session tree, steps,
                                                             archive, pairing, keybindings
@@ -105,6 +106,8 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
   the vim-mode plugin uses.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in wyrda.
+- **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `mod+shift+m`
+  (`dictate` under `[keys.global]`) toggles it, or talks while held; without Hex the mic is hidden.
 
 ## Configuration
 
@@ -140,8 +143,18 @@ programs.wyrda = {
   settings.remove = "delete";
   keys.global.leader = "ctrl+b";
   keys.nav.down = [ "j" "down" "ctrl+n" ];
+  dictation = {
+    enable = true;
+    model = "parakeet_unified_en";
+    language = "en";
+  };
 };
 ```
+
+`dictation` keeps Hex running and downloads the model; `hex model list` prints the ids. On Linux it
+installs Hex through Hex's own Home Manager module. Hex has no Nix package for macOS, so install the
+`anomaly-hex` cask there (`homebrew.casks` in nix-darwin); the first launch opens Hex's setup for the
+Microphone and Accessibility permissions, and later ones stay in the menu bar.
 
 ## Build and test
 

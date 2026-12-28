@@ -17,6 +17,27 @@
         "type": "github"
       }
     },
+    "hex": {
+      "inputs": {
+        "home-manager": [],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798415758,
+        "narHash": "sha256-4ORdW1kj8trVaU4pc03oVcPCTyTgAB+2T3I9XgtiwhU=",
+        "owner": "anomalyco",
+        "repo": "hex",
+        "rev": "dc6f7271e5d9f7fe3e46b6f9d69231f184788ee9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anomalyco",
+        "repo": "hex",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1798133650,
@@ -36,6 +57,7 @@
     "root": {
       "inputs": {
         "ghostty": "ghostty",
+        "hex": "hex",
         "nixpkgs": "nixpkgs"
       }
     }

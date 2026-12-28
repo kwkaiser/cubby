@@ -28,6 +28,8 @@ let
   settings = lib.recursiveUpdate cfg.settings (lib.optionalAttrs (keys != { }) { inherit keys; });
 in
 {
+  imports = [ ./dictation.nix ];
+
   options.programs.wyrda = {
     enable = lib.mkEnableOption "wyrda, a desktop client for opencode";
 

@@ -55,6 +55,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut layers = vec![row().key("shell").w_full().h_full().fill(p.bg_deep).child(sidebar(s, p, rm)).child(main).children(side)];
     layers.extend(session_view::overlays(s, p, cx));
     layers.extend(crate::suggest::overlays(s, p, cx));
+    layers.extend(crate::dictation::overlay(s, p));
     layers.extend(picker_layer(s, p));
     layers.extend(crate::dock::menu(s, p));
     layers.extend(crate::bridge::dialog(s, p));
@@ -63,7 +64,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::connect::overlays(s, p, cx));
     layers.extend(crate::tags::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
-    el().key("root").w_full().h_full().children(layers)
+    el().key("root")
+        .w_full()
+        .h_full()
+        .on_key_up(|s: &mut App, ev, tx| crate::dictation::key_up(s, ev, tx))
+        .on_window_focus(|s: &mut App, focused, tx| crate::dictation::window_focus(s, focused, tx))
+        .children(layers)
 }
 
 fn drawer(s: &App, p: &Pal, rm: bool) -> Option<El> {
