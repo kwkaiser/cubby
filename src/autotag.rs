@@ -54,7 +54,7 @@ pub fn start(s: &mut App, session: &str, text: &str, preferred_provider: Option<
     let cfg = cfg.clone();
     let text = text.trim().to_owned();
     let preferred = preferred_provider.map(str::to_owned);
-    let rx = crate::ui::background("wyrda-autotags", s.waker.clone(), async move {
+    let rx = crate::ui::background("cubby-autotags", s.waker.clone(), async move {
         classify(&server, &cfg, &text, &candidates, preferred.as_deref()).await
     });
     s.auto_tags.pending.insert(session.to_owned(), rx);

@@ -101,7 +101,7 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
   `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
-  filtered to sessions carrying every selected tag (`C-a b t`). New sessions created in wyrda are
+  filtered to sessions carrying every selected tag (`C-a b t`). New sessions created in cubby are
   tagged once from their first message using the predefined tags and a decision model (configured
   under `[auto_tags]`); failures leave the session untagged. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
