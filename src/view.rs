@@ -12,6 +12,7 @@ use crate::workspace::LineageStep;
 
 const ROW_H: f32 = 30.0;
 const TAG_RAIL_W: f32 = 140.0;
+const TITLEBAR_CLEARANCE: f32 = 12.0;
 const GLIDE: Spring = Spring::new(0.26, 0.0);
 const SIDE: Spring = Spring::new(0.3, 0.0);
 
@@ -40,6 +41,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let p = &s.pal(cx.system_dark());
     s.note_dark(p.dark);
     let rm = s.cfg.reduced_motion || cx.system_reduced_motion();
+    let clear_lights = !s.sidebar_open && cx.titlebar_inset() > 0.0;
     let shown = sync_drawer(s);
     let shell = if s.panel_fullscreen() {
         col()
@@ -64,6 +66,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .min_w(0.0)
             .h_full()
             .fill(p.bg_base)
+            .children(clear_lights.then(|| el().key("titlebar-clearance").w_full().h(TITLEBAR_CLEARANCE)))
             .child(header(s, p))
             .children(lineage_bar(s, p, rm))
             .child(
