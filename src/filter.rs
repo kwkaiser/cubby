@@ -8,7 +8,6 @@ use session_view::palette::Pal;
 
 use crate::app::App;
 use crate::keymap::Scope;
-use crate::tags::hidden;
 
 const ROW_H: f32 = 24.0;
 const MAX_ROWS: usize = 8;
@@ -62,7 +61,7 @@ impl App {
         }
         let mut rows: Vec<String> = Vec::new();
         for t in self.tags.defined.iter().chain(self.tags.sessions.values().flatten()) {
-            if !hidden(t) && !rows.contains(t) {
+            if !rows.contains(t) {
                 rows.push(t.clone());
             }
         }

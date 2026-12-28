@@ -96,7 +96,6 @@ pub struct App {
     pub scheme: Option<rune::ColorScheme>,
     pub drawer: std::cell::Cell<Option<(Panel, Option<f64>)>>,
     pub sidebar_open: bool,
-    pub sidebar_h: f32,
     pub steps: Option<(String, Option<String>)>,
     pub steps_open: HashSet<String>,
     pub steps_stamp: u64,
@@ -107,13 +106,11 @@ pub struct App {
     pub tags: crate::tags::Tags,
     pub children: HashMap<String, Vec<SessionInfo>>,
     pub children_asked: HashSet<String>,
-    pub draft_workspace: Option<String>,
-    pub yanked: Option<String>,
-    pub nav: Option<crate::workspace::Item>,
+    pub nav: Option<String>,
     pub leader: Option<f64>,
     pub archive: crate::archive::Archive,
     pub providers: crate::connect::State,
-    pub ws_prompt: Option<crate::workspace::Prompt>,
+    pub dir_prompt: Option<crate::workspace::Prompt>,
     pub terms: crate::term::Terminals,
     pub tag_picker: Option<crate::tags::Picker>,
     pub filter: Vec<String>,
@@ -183,7 +180,6 @@ impl App {
             scheme: None,
             drawer: std::cell::Cell::new(None),
             sidebar_open: true,
-            sidebar_h: 0.0,
             steps: None,
             steps_open: HashSet::new(),
             steps_stamp: 0,
@@ -194,13 +190,11 @@ impl App {
             tags,
             children: HashMap::new(),
             children_asked: HashSet::new(),
-            draft_workspace: None,
-            yanked: None,
             nav: None,
             leader: None,
             archive: Default::default(),
             providers,
-            ws_prompt: None,
+            dir_prompt: None,
             terms: Default::default(),
             tag_picker: None,
             filter: Vec::new(),
@@ -331,6 +325,7 @@ impl App {
             self.view.ends.reopen(id);
         }
         self.land_place(id, tx);
+        self.want_children();
         tx.instant();
     }
 
@@ -350,24 +345,6 @@ impl App {
             return Some(AgentState::Working);
         }
         self.unseen.contains(id).then_some(AgentState::Done)
-    }
-
-    pub fn workspace_state(&self, name: &str) -> Option<AgentState> {
-        let mut ids: Vec<&str> = self.sessions.iter().map(|i| &*i.id).collect();
-        ids.extend(self.children.values().flatten().map(|i| &*i.id));
-        ids.into_iter().filter(|id| self.workspace_of(id) == name).filter_map(|id| self.agent_state(id)).max()
-    }
-
-    pub fn workspace_cost(&self, name: &str) -> f64 {
-        let mut seen = std::collections::HashSet::new();
-        self.sessions
-            .iter()
-            .chain(self.children.values().flatten())
-            .chain(&self.archive.sessions)
-            .filter(|i| seen.insert(&*i.id))
-            .filter(|i| self.workspace_of(&i.id) == name)
-            .map(|i| i.cost)
-            .sum()
     }
 
     pub fn zoom(&mut self, id: &str) {
@@ -393,14 +370,6 @@ impl App {
     }
 
     pub fn new_session(&mut self, tx: &mut Tx) {
-        let ws = match self.nav.clone() {
-            Some(crate::workspace::Item::Workspace(w)) => Some(w),
-            Some(crate::workspace::Item::Session(id)) => Some(self.workspace_of(&id)),
-            None => self.active.clone().filter(|id| self.session(id).is_some()).map(|id| self.workspace_of(&id)),
-        };
-        if let Some(ws) = ws {
-            self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
-        }
         crate::dictation::cancel(self);
         self.park_draft();
         self.drafts.remove(DRAFT_KEY);
@@ -413,14 +382,7 @@ impl App {
     }
 
     pub fn delete_session(&mut self, id: &str, tx: &mut Tx) {
-        let next = (self.active.as_deref() == Some(id))
-            .then(|| {
-                self.neighbor(id).into_iter().find_map(|i| match i {
-                    crate::workspace::Item::Session(id) => Some(id),
-                    _ => None,
-                })
-            })
-            .flatten();
+        let next = (self.active.as_deref() == Some(id)).then(|| self.neighbor(id).into_iter().next()).flatten();
         self.write(Write::Delete(id.to_owned()));
         self.sessions.retain(|s| &*s.id != id);
         self.archive.sessions.retain(|s| &*s.id != id);
@@ -500,7 +462,6 @@ impl App {
                 self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
                 self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
                 self.active = Some(session.clone());
-                self.adopt_draft(&session);
                 session
             }
         };
@@ -739,10 +700,7 @@ impl ComposerHost for App {
         if self.active.is_some() {
             return "Ask anything…".into();
         }
-        match &self.draft_workspace {
-            Some(w) => format!("New session in {} · {w}", short_dir(&self.directory)),
-            None => format!("New session in {}", short_dir(&self.directory)),
-        }
+        format!("New session in {}", short_dir(&self.directory))
     }
     fn composer_face(&self, p: &Pal) -> Option<Vec<rune::El>> {
         session_view::dock::face(self, p)

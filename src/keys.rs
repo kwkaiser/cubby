@@ -9,13 +9,11 @@ use crate::keymap::{ACTIONS, Scope};
 pub enum Target {
     Session(String),
     Tab { sid: String, id: String, number: u8 },
-    Workspace(String),
 }
 
 #[derive(Clone, Copy)]
 pub enum Pick {
     Tab,
-    Workspace,
 }
 
 pub struct Rename {
@@ -63,14 +61,6 @@ impl App {
                 let title = self.session(&sid).map(|i| i.title.to_string()).unwrap_or_default();
                 Some((Target::Session(sid), title))
             }
-            Pick::Workspace => {
-                let name = match &self.nav {
-                    Some(crate::workspace::Item::Workspace(w)) => w.clone(),
-                    Some(crate::workspace::Item::Session(id)) => self.workspace_of(id),
-                    None => self.current_workspace(),
-                };
-                (!name.is_empty()).then(|| (Target::Workspace(name.clone()), name))
-            }
         }
     }
 
@@ -89,7 +79,6 @@ impl App {
             None => {
                 self.status = Some(match pick {
                     Pick::Tab => "Nothing to rename yet".into(),
-                    Pick::Workspace => "This session isn't in a workspace".into(),
                 });
                 self.close_rename(tx);
             }
@@ -112,27 +101,6 @@ impl App {
         let name = r.edit.text.trim().to_owned();
         let srv = self.link().map(|l| l.server.clone());
         match r.target {
-            Target::Workspace(old) => {
-                let (from, to) = (crate::tags::workspace(&old), crate::tags::workspace(&name));
-                if name.is_empty() || name == old {
-                } else if name.chars().any(char::is_whitespace) {
-                    self.status = Some("Workspace names can't contain spaces".into());
-                } else if self.tags.defined.contains(&to) {
-                    self.status = Some(format!("{to} already exists"));
-                } else {
-                    self.tags.define(&from);
-                    self.tags.rename(&from, &to);
-                    if self.draft_workspace.as_deref() == Some(old.as_str()) {
-                        self.draft_workspace = Some(name.clone());
-                    }
-                    if let Some(crate::workspace::Item::Workspace(w)) = &mut self.nav
-                        && *w == old
-                    {
-                        *w = name.clone();
-                    }
-                    self.save_tags();
-                }
-            }
             Target::Tab { sid, id, number } => {
                 let title = if name.is_empty() { number.to_string() } else { format!("{number}:{name}") };
                 let wk = opencode_feature_terminal_surface::terminal_workspace_key_for_session(self, &sid);
@@ -243,10 +211,8 @@ fn rename_card(p: &Pal, r: &Rename) -> El {
     let title = match &r.target {
         Target::Tab { number, .. } => format!("Tab {number}"),
         Target::Session(_) => "Session".to_owned(),
-        Target::Workspace(name) => format!("Workspace {name}"),
     };
     let placeholder = match &r.target {
-        Target::Workspace(name) => name.clone(),
         Target::Tab { .. } => "terminal".to_owned(),
         Target::Session(_) => "Untitled".to_owned(),
     };

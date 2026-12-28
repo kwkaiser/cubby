@@ -10,7 +10,6 @@ use session_view::palette::Pal;
 use crate::app::App;
 use crate::config::Remove;
 use crate::ui;
-use crate::workspace::Item;
 
 const LIMIT: usize = 200;
 
@@ -45,7 +44,7 @@ impl App {
         if let Some(cur) = self.nav.clone()
             && !self.nav_items().contains(&cur)
         {
-            self.nav = Some(self.current_item());
+            self.nav = self.current_item();
         }
         self.status = Some(if self.archive.shown { "Showing archived sessions".into() } else { "Hiding archived sessions".into() });
         tx.animated();
@@ -76,7 +75,7 @@ impl App {
     pub fn ancestors(&self, id: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut cur = id.to_owned();
-        while let Some(p) = self.parent_of(&cur) {
+        while let Some(p) = self.subagent_parent(&cur) {
             if p == id || out.contains(&p) || out.len() >= 64 {
                 break;
             }
@@ -173,57 +172,6 @@ impl App {
         tx.animated();
     }
 
-    pub fn workspace_hidden(&self, name: &str) -> bool {
-        self.known_ids().iter().all(|id| self.is_archived(id) || self.workspace_of(id) != name)
-            && self.tags.sessions.values().flatten().any(|t| *t == crate::tags::swept(name))
-    }
-
-    pub fn toggle_workspace_archived(&mut self, name: &str, tx: &mut Tx) {
-        if name.is_empty() {
-            self.status = Some("Unfiled sessions can't be hidden as a workspace".into());
-            return;
-        }
-        let marker = crate::tags::swept(name);
-        let live: Vec<String> = self.known_ids().into_iter().filter(|id| !self.is_archived(id) && self.workspace_of(id) == name).collect();
-        let active_hidden = self.active.as_ref().is_some_and(|a| live.contains(a));
-        let next = self.active.as_ref().filter(|a| live.contains(a)).and_then(|a| self.next_unhidden_session(a, &live));
-        if active_hidden {
-            self.park_draft();
-        }
-        if live.is_empty() {
-            let swept: Vec<String> = self.tags.sessions.iter().filter(|(_, l)| l.contains(&marker)).map(|(id, _)| id.clone()).collect();
-            for id in &swept {
-                self.restore_one(id);
-                self.tags.drop_key(id, crate::tags::SWEPT);
-            }
-            self.status = Some(match swept.len() {
-                0 => format!("Nothing in {name} was hidden with the workspace"),
-                n => format!("Restored {name} ({n} sessions)"),
-            });
-        } else {
-            for id in &live {
-                self.archive_one(id);
-                self.tags.put(id, marker.clone());
-            }
-            self.status = Some(format!("Hid {name} ({} sessions)", live.len()));
-        }
-        self.save_tags();
-        self.confirm_delete = None;
-        if active_hidden {
-            self.edit = rune::TextEdit::new("");
-            self.edit.focused = true;
-            if let Some(next) = next {
-                self.enter_session(&next, tx);
-            }
-        }
-        if let Some(cur) = self.nav.clone()
-            && !self.nav_items().contains(&cur)
-        {
-            self.nav = Some(self.current_item());
-        }
-        tx.animated();
-    }
-
     pub fn toggle_session_archived(&mut self, id: &str, tx: &mut Tx) {
         if self.is_archived(id) { self.restore_session(id, tx) } else { self.archive_session(id, tx) }
     }
@@ -282,15 +230,13 @@ pub fn toggle(s: &App, p: &Pal) -> El {
         .child(icon(if on { &EYE } else { &OUTLINE_EYE_SLASH }, 13.0).color(if on { p.icon } else { p.icon_faint }))
 }
 
-pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {
-    let Item::Session(id) = cur else { return };
-    let id = id.clone();
-    if s.confirm_delete.as_deref() == Some(id.as_str()) {
+pub fn delete_key(s: &mut App, id: &str, next: Option<String>, tx: &mut Tx) {
+    if s.confirm_delete.as_deref() == Some(id) {
         s.nav = next;
         s.status = None;
-        s.delete_session(&id, tx);
+        s.delete_session(id, tx);
     } else {
-        s.confirm_delete = Some(id);
+        s.confirm_delete = Some(id.to_owned());
         s.status = Some(format!("Press {} again to delete permanently", s.keys.label(crate::keymap::Scope::Nav, "delete")));
     }
 }
@@ -299,12 +245,12 @@ pub fn delete_key(s: &mut App, cur: &Item, next: Option<Item>, tx: &mut Tx) {
 mod tests {
     use super::*;
 
-    fn app(ids: &[(&str, &str)], active: &str) -> App {
+    fn app(ids: &[&str], active: &str) -> App {
         let mut s = App::init();
         s.headless = true;
         s.tags = crate::tags::Tags::default();
         let dir = s.directory.clone();
-        for (i, (id, workspace)) in ids.iter().enumerate() {
+        for (i, id) in ids.iter().enumerate() {
             let info = opencode_kit::model::parse_session(&serde_json::json!({
                 "id": id,
                 "title": id,
@@ -312,8 +258,6 @@ mod tests {
                 "time": { "created": 1, "updated": 100 - i as i64 },
             }));
             s.sessions.push(info);
-            s.tags.define(&crate::tags::workspace(workspace));
-            s.tags.put(id, crate::tags::workspace(workspace));
         }
         s.active = Some(active.to_owned());
         s
@@ -321,7 +265,7 @@ mod tests {
 
     #[test]
     fn hiding_active_session_focuses_next_unhidden_session() {
-        let mut s = app(&[("ses_a", "one"), ("ses_b", "two"), ("ses_c", "two")], "ses_a");
+        let mut s = app(&["ses_a", "ses_b", "ses_c"], "ses_a");
         let mut tx = Tx::default();
         s.archive_session("ses_a", &mut tx);
         assert_eq!(s.active.as_deref(), Some("ses_b"));
@@ -329,23 +273,49 @@ mod tests {
 
     #[test]
     fn hiding_last_session_focuses_previous_unhidden_session() {
-        let mut s = app(&[("ses_a", "one"), ("ses_b", "two"), ("ses_c", "two")], "ses_c");
+        let mut s = app(&["ses_a", "ses_b", "ses_c"], "ses_c");
         let mut tx = Tx::default();
         s.archive_session("ses_c", &mut tx);
         assert_eq!(s.active.as_deref(), Some("ses_b"));
     }
 
     #[test]
-    fn hiding_workspace_focuses_next_unhidden_session() {
-        let mut s = app(&[("ses_a", "one"), ("ses_b", "two")], "ses_a");
+    fn archiving_source_keeps_fork_live() {
+        let mut s = app(&["ses_source"], "ses_source");
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_fork",
+            "title": "Fork",
+            "fork": { "sessionID": "ses_source" },
+            "location": { "directory": s.directory },
+            "time": { "created": 1, "updated": 99 },
+        })));
         let mut tx = Tx::default();
-        s.toggle_workspace_archived("one", &mut tx);
-        assert_eq!(s.active.as_deref(), Some("ses_b"));
+        s.archive_session("ses_source", &mut tx);
+        assert!(s.is_archived("ses_source"));
+        assert!(!s.is_archived("ses_fork"));
+        assert_eq!(s.active.as_deref(), Some("ses_fork"));
+    }
+
+    #[test]
+    fn archiving_parent_archives_subagents() {
+        let mut s = app(&["ses_parent"], "ses_parent");
+        let child = opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_child",
+            "title": "Child",
+            "parentID": "ses_parent",
+            "location": { "directory": s.directory },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        s.children.insert("ses_parent".into(), vec![child]);
+        let mut tx = Tx::default();
+        s.archive_session("ses_parent", &mut tx);
+        assert!(s.is_archived("ses_parent"));
+        assert!(s.is_archived("ses_child"));
     }
 
     #[test]
     fn hiding_active_session_keeps_its_draft_with_the_session() {
-        let mut s = app(&[("ses_a", "one"), ("ses_b", "two")], "ses_a");
+        let mut s = app(&["ses_a", "ses_b"], "ses_a");
         s.edit = rune::TextEdit::new("draft for a");
         s.edit.focused = true;
         let mut tx = Tx::default();

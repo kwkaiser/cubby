@@ -66,7 +66,7 @@ unchanged.
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-feature-dictation                        voice dictation through Hex
         ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
-        └ wyrda-only                                        tags and session tree, steps,
+        └ wyrda-only                                        tags and lineage breadcrumbs, steps,
                                                             archive, pairing, keybindings
 ```
 
@@ -90,18 +90,24 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
 
 ## What wyrda adds
 
-- **Tags**: sessions carry tags (`spike`, `key=value`), kept in `~/.local/state/wyrda/tags.toml`.
-  A few keys are special: `workspace=<name>` groups sessions in the sidebar tree, `parent=<id>`
-  nests a session under another (subagents and forks are nested automatically), and `archived`
-  is the server's own archive. Workspaces have their own picker (`C-a c`), separate from tags
-  (`C-a t`), and the sidebar can be filtered to sessions carrying every selected tag (`C-a b t`).
-  A navigation mode moves through the tree with vim keys.
+- **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
+  forks as their own entries; subagents are not nested under a parent row. Server lineage
+  (`parent` for subagents and `fork_source` for forks) appears above the transcript as clickable
+  breadcrumbs from root to the active session, and a parent session shows its subagent children
+  as clickable chips with status dots. A navigation mode moves through and reorders the flat
+  list with vim keys, opens sessions, edits tags, and archives or restores them.
+- **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
+  `~/.local/state/wyrda/tags.toml`; `archived` is the server's own archive and `voice` marks
+  dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
+  filtered to sessions carrying every selected tag (`C-a b t`). Legacy `workspace=`, `parent=`
+  and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
+  session in another directory.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
   renaming. `C-a ?` lists every binding; all of them are configurable (see Configuration).
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
-- **Archive**: archiving, not deleting, is the default way to get rid of a session; archived
-  sessions can be shown inline with `C-a h`.
+- **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`
+  archives or restores it); `C-a H` shows or hides archived sessions inline in the sidebar.
 - **Plugins**: OpenCode's plugin contract, with a small wyrda extension for composer keys, which
   the vim-mode plugin uses.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
@@ -121,7 +127,8 @@ chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leade
 space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
 `wyrda --print-keys` prints every action with its defaults, and the table itself is
 `ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
-are reported in the status line.
+are reported in the status line. `nav` actions work on the flat session list; `picker` binds tag
+editing, and `filter` binds the sidebar tag filter.
 
 ```toml
 [keys.global]

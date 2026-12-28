@@ -211,7 +211,6 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             Ok(info) => {
                 let id = info.id.to_string();
                 s.sessions.insert(0, info);
-                s.adopt_draft(&id);
                 s.open_session(&id, tx);
                 goto_tab(s, n, tx);
             }
@@ -318,7 +317,7 @@ impl TerminalSurfaceHost for App {
         f(self);
     }
     fn is_side_focused(&self) -> bool {
-        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.ws_prompt.is_none() && self.rename.is_none() && !self.help && self.tag_picker.is_none()
+        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.dir_prompt.is_none() && self.rename.is_none() && !self.help && self.tag_picker.is_none()
     }
     fn focused_pane_shown_tab(&self) -> Option<String> {
         shown(self).map(|(_, id)| ts::panel_key(id))

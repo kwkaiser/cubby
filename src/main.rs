@@ -146,52 +146,57 @@ fn status(s: &mut App) {
     let dir = s.directory.clone();
     let now = s.now_ms();
     for (id, title) in [("ses_a", "Refactor the event loop"), ("ses_b", "Add leader timeout"), ("ses_c", "Write docs"), ("ses_d", "Fix terminal focus")] {
-        let info = opencode_kit::model::parse_session(&serde_json::json!({
+        let mut value = serde_json::json!({
             "id": id, "title": title, "location": {"directory": dir}, "time": {"created": now, "updated": now},
-        }));
-        s.sessions.push(info);
+        });
+        if id == "ses_c" {
+            value["fork"] = serde_json::json!({ "sessionID": "ses_a" });
+        }
+        s.sessions.push(opencode_kit::model::parse_session(&value));
     }
+    let mut kids = Vec::new();
+    for (id, title) in [("ses_a_1", "Inspect callbacks"), ("ses_a_2", "Summarize diff")] {
+        kids.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": id, "parentID": "ses_a", "title": title,
+            "location": {"directory": dir}, "time": {"created": now, "updated": now},
+        })));
+    }
+    s.children.insert("ses_a".into(), kids);
+    s.active = Some("ses_a".into());
     s.busy.insert("ses_a".into());
     s.unseen.insert("ses_b".into());
     s.pending.extend(opencode_kit::model::parse_permission(&serde_json::json!({
         "id": "per_1", "sessionID": "ses_d", "action": "bash", "resources": ["rm -rf target"], "message": "Run rm -rf target",
     })));
     s.tags = tags::Tags::default();
-    s.tags.define(&tags::workspace("event-loop"));
     s.tags.define("spike");
-    s.tags.define(&tags::workspace("docs"));
-    s.tags.put("ses_a", tags::workspace("event-loop"));
-    s.tags.put("ses_b", tags::workspace("event-loop"));
-    s.tags.put("ses_b", "spike".into());
-    s.tags.put("ses_c", format!("{}=ses_a", tags::PARENT));
-    s.tags.put("ses_d", format!("{}=ses_a", tags::PARENT));
+    s.tags.define("prio=high");
+    s.tags.define("docs");
     s.tags.put("ses_a", "prio=high".into());
-    s.tags.open.insert("ses_a".into());
+    s.tags.put("ses_b", "spike".into());
+    s.tags.put("ses_c", "docs".into());
 }
 
 fn crowded(s: &mut App) {
     let dir = s.directory.clone();
     let now = s.now_ms();
     s.tags = tags::Tags::default();
-    s.tags.define(&tags::workspace("swarm"));
-    s.tags.define(&tags::workspace("quiet"));
     for i in 0..5 {
         let id = format!("ses_{i}");
         s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
             "id": id, "title": format!("Orchestrator {i}"), "cost": 1.25 * f64::from(i + 1), "location": {"directory": dir}, "time": {"created": now, "updated": now - i64::from(i)},
         })));
-        s.tags.put(&id, tags::workspace("swarm"));
-        s.tags.open.insert(id.clone());
+        let mut kids = Vec::new();
         for j in 0..40 {
-            s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            kids.push(opencode_kit::model::parse_session(&serde_json::json!({
                 "id": format!("{id}_{j}"), "parentID": id, "title": format!("Subagent {i}.{j}"), "cost": 0.05, "location": {"directory": dir}, "time": {"created": now, "updated": now - i64::from(j)},
             })));
         }
+        s.children.insert(id, kids);
     }
     s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
         "id": "ses_q", "title": "Lone session", "cost": 0.004, "location": {"directory": dir}, "time": {"created": now, "updated": now},
     })));
-    s.tags.put("ses_q", tags::workspace("quiet"));
     s.active = Some("ses_2".into());
 }
 
