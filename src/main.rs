@@ -10,6 +10,7 @@ mod keymap;
 mod keys;
 mod dock;
 mod events;
+mod notices;
 mod filter;
 mod find;
 mod remote;
