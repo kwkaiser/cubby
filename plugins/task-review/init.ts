@@ -1063,8 +1063,14 @@ export default plugin.defineWindow((ctx) => {
     }
 
     function handleKey(ev: ComposerKeyEvent): boolean {
-        if (st.editing) return false;
         const key = ev.key;
+        if (st.editing) {
+            if (key === "Escape") {
+                cancelEditor();
+                return true;
+            }
+            return false;
+        }
         const lower = key.toLowerCase();
         const ctrl = ev.ctrl;
         const alt = ev.alt;
@@ -1161,9 +1167,11 @@ export default plugin.defineWindow((ctx) => {
             return true;
         }
         if (key === "Escape") {
+            if (st.pending === "" && st.visualAnchor === null && st.message === "" && st.focus === "diff") return false;
             st.pending = "";
             st.visualAnchor = null;
             st.message = "";
+            st.focus = "diff";
             fire();
             return true;
         }

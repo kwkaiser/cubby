@@ -72,10 +72,20 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && s.plugin_panel_key(ev, tx) {
+    let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
+    let panel_key = s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none();
+    if panel_key && !close && s.plugin_panel_key(ev, tx) {
         return true;
     }
-    find::capture(s, ev, tx) || workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || dictation::key(s, ev, tx) || term::key(s, ev, tx)
+    if find::capture(s, ev, tx)
+        || workspace::capture(s, ev, tx)
+        || connect::key(s, ev, tx)
+        || dictation::key(s, ev, tx)
+        || term::key(s, ev, tx)
+    {
+        return true;
+    }
+    panel_key && close && s.plugin_panel_key(ev, tx)
 }
 
 fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
@@ -105,6 +115,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if close && s.confirm_delete.take().is_some() {
         tx.instant();
         return true;
+    }
+    if close && s.panel.is_some() {
+        return s.close_panel(tx);
     }
     false
 }
@@ -250,4 +263,158 @@ fn main() {
         .on_visibility(dictation::visibility)
         .settle_ready(std::time::Duration::from_secs(30), App::settled)
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::Panel;
+    use rune::{Key, Mods};
+
+    fn app() -> App {
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.keys = crate::keymap::Keymap::new(&Default::default()).0;
+        s
+    }
+
+    fn escape() -> KeyEvent {
+        KeyEvent { key: Key::Escape, mods: Mods::NONE }
+    }
+
+    fn text(name: &str) -> KeyEvent {
+        KeyEvent { key: Key::Text(name.into()), mods: Mods::NONE }
+    }
+
+    fn press(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if on_key_capture(s, ev, tx) {
+            return true;
+        }
+        on_key(s, ev, tx)
+    }
+
+    fn task_review_panel(s: &mut App) -> Panel {
+        let disabled = s.cfg.disabled_plugins.clone();
+        let options = s.cfg.plugins.clone();
+        s.plugins.boot(&disabled, options, None);
+        let pi = s.plugins.find("task-review").expect("task-review plugin");
+        let si = s.plugins.list[pi].panels.iter().position(|p| p.id == "task").expect("task panel");
+        Panel::Plugin(pi as u16, si as u16)
+    }
+
+    #[test]
+    fn escape_closes_side_panel_and_fullscreen_then_returns_to_session() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.panel = Some(Panel::Steps);
+        s.panel_fullscreen = true;
+        s.edit.focused = false;
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+        assert!(!s.panel_fullscreen);
+        assert!(s.edit.focused);
+        assert!(!press(&mut s, &escape(), &mut tx));
+    }
+
+    #[test]
+    fn escape_closes_plugin_dialog_before_panel() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        s.panel = Some(panel);
+        s.panel_fullscreen = true;
+        s.plugin_dialog = Some(("context:raw".into(), serde_json::Value::Null));
+        s.edit.focused = false;
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert!(s.plugin_dialog.is_none());
+        assert_eq!(s.panel, Some(panel));
+        assert!(s.panel_fullscreen);
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+        assert!(!s.panel_fullscreen);
+    }
+
+    #[test]
+    fn task_review_escape_clears_inner_state_then_closes_drawer() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        s.panel = Some(panel);
+        s.edit.focused = false;
+        assert!(press(&mut s, &text("v"), &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+        assert!(s.edit.focused);
+    }
+
+    #[test]
+    fn task_review_escape_closes_drawer_when_nothing_inner_is_open() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        s.panel = Some(panel);
+        s.panel_fullscreen = true;
+        s.edit.focused = false;
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+        assert!(!s.panel_fullscreen);
+    }
+
+    #[test]
+    fn inner_dialog_wins_over_task_review_escape_state() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        s.panel = Some(panel);
+        s.edit.focused = false;
+        assert!(press(&mut s, &text("v"), &mut tx));
+        s.plugin_dialog = Some(("context:raw".into(), serde_json::Value::Null));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert!(s.plugin_dialog.is_none());
+        assert_eq!(s.panel, Some(panel));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+    }
+
+    #[test]
+    fn nav_mode_consumes_escape_before_panel_close() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_a",
+            "title": "A",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 100 },
+        })));
+        s.active = Some("ses_a".into());
+        s.panel = Some(Panel::Steps);
+        s.edit.focused = false;
+        s.nav = s.current_item();
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert!(s.nav.is_none());
+        assert_eq!(s.panel, Some(Panel::Steps));
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+    }
+
+    #[test]
+    fn focused_plugin_field_and_pickers_own_escape_before_panel_close() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        s.panel = Some(panel);
+        s.edit.focused = false;
+        s.plugin_field.focused = true;
+        assert!(!on_key_capture(&mut s, &escape(), &mut tx));
+        s.plugin_field.focused = false;
+
+        s.open_tag_picker("", &mut tx);
+        assert!(!on_key_capture(&mut s, &escape(), &mut tx));
+    }
 }

@@ -552,6 +552,25 @@ impl App {
         tx.animated();
     }
 
+    pub fn close_panel(&mut self, tx: &mut Tx) -> bool {
+        let open = self.panel.take().is_some();
+        self.panel_fullscreen = false;
+        self.panel_dragging = false;
+        self.plugin_field.focused = false;
+        self.plugin_field_normal = false;
+        if !open {
+            return false;
+        }
+        if crate::term::shown(self).is_some() {
+            tx.focus(opencode_feature_terminal_surface::grid::SCREEN_KEY, tx.focus_visible());
+        } else {
+            self.edit.focused = true;
+            tx.focus("prompt", tx.focus_visible());
+        }
+        tx.animated();
+        true
+    }
+
     pub fn new_session(&mut self, tx: &mut Tx) {
         crate::dictation::cancel(self);
         self.park_draft();
