@@ -123,7 +123,8 @@ interface CubbyActions {
     focus: Record<string, never>;
     mode: { mode: string | null };
     send: Record<string, never>;
-    pluginField: { text: string; focus?: boolean };
+    pluginField: { text: string; focus?: boolean; selAnchor?: number; selFocus?: number };
+    pluginFieldMode: { normal: boolean };
     pluginFieldBlur: Record<string, never>;
     blurComposer: Record<string, never>;
     refreshTask: Record<string, never>;
@@ -143,6 +144,11 @@ interface CubbyNative {
     review(dirs: string[], mode: string): Promise<CubbyReview>;
     readFile(dir: string, path: string): Promise<CubbyReadFile>;
     definitions(dirs: string[], word: string): Promise<CubbyDefinitions>;
+}
+
+interface UiEvent {
+    selAnchor?: number;
+    selFocus?: number;
 }
 
 interface UiFieldProps {

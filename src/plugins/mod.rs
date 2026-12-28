@@ -33,7 +33,10 @@ const VIM: &[(&str, &str)] = &[
     ("init.ts", include_str!("../../plugins/vim/init.ts")),
     ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
 ];
-const TASK_REVIEW: &[(&str, &str)] = &[("init.ts", include_str!("../../plugins/task-review/init.ts"))];
+const TASK_REVIEW: &[(&str, &str)] = &[
+    ("init.ts", include_str!("../../plugins/task-review/init.ts")),
+    ("vim.ts", include_str!("../../plugins/task-review/vim.ts")),
+];
 
 const CONTEXT_CATALOG: &str = include_str!("../../plugins/context/locales/en.json");
 

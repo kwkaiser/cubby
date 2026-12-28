@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import native from "@cubby/native";
+import * as vim from "./vim";
 
 const T_TITLE = { size: 14, weight: "medium", color: "text-strong" } as const;
 const T_MED = { size: 13, weight: "medium", color: "text-strong" } as const;
@@ -135,6 +136,20 @@ const st: State = {
     pending: "",
     jumps: [],
     jumpIndex: -1,
+};
+
+const vimBuf: vim.Buffer = {
+    mode: "insert",
+    cursor: 0,
+    count: "",
+    op: null,
+    obj: null,
+    pending: null,
+    gPrefix: false,
+    reg: { text: "", linewise: false },
+    undo: [],
+    redo: [],
+    insertBase: null,
 };
 
 function parsePatch(worktree: string, worktreeName: string, patch: string): ReviewFile[] {
@@ -619,7 +634,7 @@ export default plugin.defineWindow((ctx) => {
         };
         st.visualAnchor = null;
         st.pending = "";
-        native.act("pluginField", { text: "", focus: true });
+        startEditor("");
         fire();
     }
 
@@ -635,8 +650,48 @@ export default plugin.defineWindow((ctx) => {
             commentId: comment.id,
         };
         st.visualAnchor = null;
-        native.act("pluginField", { text: comment.comment, focus: true });
+        startEditor(comment.comment);
         fire();
+    }
+
+    function startEditor(text: string): void {
+        vim.reset(vimBuf, text, text.length);
+        native.act("pluginFieldMode", { normal: false });
+        native.act("pluginField", { text, focus: true, selAnchor: text.length, selFocus: text.length });
+    }
+
+    function vimLabel(): string {
+        return vimBuf.mode === "normal" ? "NORMAL" : "INSERT";
+    }
+
+    function handleEditorKey(ev: UiEvent): void {
+        if (!st.editing) return;
+        const result = vim.handle(vimBuf, {
+            key: ev.keyName || "",
+            text: ev.text || "",
+            shift: ev.shift === true,
+            ctrl: ev.ctrl === true,
+            alt: ev.alt === true,
+            meta: ev.meta === true,
+            selAnchor: typeof ev.selAnchor === "number" ? ev.selAnchor : 0,
+            selFocus: typeof ev.selFocus === "number" ? ev.selFocus : (ev.text || "").length,
+        });
+        if (result.kind === "commit") {
+            commitEditor(result.text);
+            return;
+        }
+        if (result.kind === "cancel") {
+            cancelEditor();
+            return;
+        }
+        if (result.kind === "sync") {
+            const text = result.text;
+            const cursor = Math.max(0, Math.min(result.cursor, text.length));
+            const end = result.mode === "normal" && cursor < text.length && text[cursor] !== "\n" ? cursor + 1 : cursor;
+            native.act("pluginFieldMode", { normal: result.mode === "normal" });
+            native.act("pluginField", { text, focus: true, selAnchor: cursor, selFocus: end });
+            fire();
+        }
     }
 
     function commitEditor(text: string): void {
@@ -663,15 +718,21 @@ export default plugin.defineWindow((ctx) => {
             });
             st.message = `Comment added at ${editing.path}:${editing.lineStart}`;
         }
+        vimBuf.mode = "insert";
+        vimBuf.insertBase = null;
         st.editing = null;
         st.pending = "";
+        native.act("pluginFieldMode", { normal: false });
         native.act("pluginFieldBlur", {});
         fire();
     }
 
     function cancelEditor(): void {
+        vimBuf.mode = "insert";
+        vimBuf.insertBase = null;
         st.editing = null;
         st.pending = "";
+        native.act("pluginFieldMode", { normal: false });
         native.act("pluginFieldBlur", {});
         fire();
     }
@@ -1075,6 +1136,7 @@ export default plugin.defineWindow((ctx) => {
                             grow: 1,
                             truncate: true,
                         }),
+                        isEditing ? ui.text(vimLabel(), { ...T_FAINT, mono: true }) : null,
                         ui.box(
                             { role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(() => editComment(comment)) },
                             [ui.text("Edit", T_SMALL)],
@@ -1107,12 +1169,12 @@ export default plugin.defineWindow((ctx) => {
                           w: "full",
                           multiline: true,
                           mono: true,
-                          placeholder: "Write feedback…",
-                          keys: ["Escape", "Mod+Enter"],
-                          onKey: view.Handler((ev: UiEvent) => {
-                              if (ev.keyName === "Escape") cancelEditor();
-                              else if (ev.keyName === "Mod+Enter") commitEditor(ev.text || "");
-                          }),
+                          placeholder:
+                              vimBuf.mode === "normal"
+                                  ? "NORMAL · Enter: save · Esc: discard · i: edit"
+                                  : "Write feedback… (Esc: normal · Mod+Enter: save)",
+                          keys: ["Escape", "Mod+Enter", "Any"],
+                          onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
                       })
                     : ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" }),
             ],
@@ -1137,19 +1199,28 @@ export default plugin.defineWindow((ctx) => {
                 shadow: "raised",
             },
             [
-                ui.text(`New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`, T_SMALL),
+                ui.row(
+                    { w: "full", gap: 8, align: "center" },
+                    [
+                        ui.text(
+                            `New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`,
+                            { ...T_SMALL, grow: 1, truncate: true },
+                        ),
+                        ui.text(vimLabel(), { ...T_FAINT, mono: true }),
+                    ],
+                ),
                 ui.field({
                     editor,
                     key: `${key}-field`,
                     w: "full",
                     multiline: true,
                     mono: true,
-                    placeholder: "Write feedback… (Mod+Enter to save, Esc to cancel)",
-                    keys: ["Escape", "Mod+Enter"],
-                    onKey: view.Handler((ev: UiEvent) => {
-                        if (ev.keyName === "Escape") cancelEditor();
-                        else if (ev.keyName === "Mod+Enter") commitEditor(ev.text || "");
-                    }),
+                    placeholder:
+                        vimBuf.mode === "normal"
+                            ? "NORMAL · Enter: save · Esc: discard · i: edit"
+                            : "Write feedback… (Esc: normal · Mod+Enter: save)",
+                    keys: ["Escape", "Mod+Enter", "Any"],
+                    onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
                 }),
             ],
         );
