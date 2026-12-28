@@ -110,6 +110,7 @@ interface State {
     focus: Focus;
     fileCursor: number;
     worktrees: ReviewWorktree[];
+    collapsed: Set<string>;
     selected: { worktree: string; path: string } | null;
     line: number;
     col: number;
@@ -135,6 +136,7 @@ const st: State = {
     focus: "diff",
     fileCursor: 0,
     worktrees: [],
+    collapsed: new Set<string>(),
     selected: null,
     line: 0,
     col: 0,
@@ -255,6 +257,11 @@ function taskKey(task: CubbyTask | null, mode: Mode): string {
 
 function findWorktree(path: string): ReviewWorktree | null {
     return st.worktrees.find((w) => w.path === path) || null;
+}
+
+function toggleCollapsed(path: string): void {
+    if (st.collapsed.has(path)) st.collapsed.delete(path);
+    else st.collapsed.add(path);
 }
 
 function currentFile(): ReviewFile | null {
@@ -429,14 +436,14 @@ export default plugin.defineWindow((ctx) => {
                 return;
             }
         }
-        for (const wt of st.worktrees) {
-            if (wt.files.length > 0) {
-                st.selected = { worktree: wt.path, path: wt.files[0].path };
-                st.line = 0;
-                st.col = 0;
-                st.visualAnchor = null;
-                return;
-            }
+        const visible = st.worktrees.filter((wt) => !st.collapsed.has(wt.path) && wt.files.length > 0);
+        const candidates = visible.length > 0 ? visible : st.worktrees.filter((wt) => wt.files.length > 0);
+        for (const wt of candidates) {
+            st.selected = { worktree: wt.path, path: wt.files[0].path };
+            st.line = 0;
+            st.col = 0;
+            st.visualAnchor = null;
+            return;
         }
         st.selected = null;
         st.fileCursor = 0;
@@ -719,6 +726,7 @@ export default plugin.defineWindow((ctx) => {
         if (!wt) return;
         const file = wt.files.find((f) => f.path === j.path);
         if (!file) return;
+        st.collapsed.delete(j.worktree);
         st.selected = { worktree: j.worktree, path: j.path };
         let index = file.lines.findIndex((l) => (l.newNo ?? l.oldNo) === j.line);
         if (index < 0) index = Math.max(0, Math.min(j.line - 1, file.lines.length - 1));
@@ -998,6 +1006,7 @@ export default plugin.defineWindow((ctx) => {
             target = synthetic;
             index = Math.max(0, Math.min(match.line - 1, synthetic.lines.length - 1));
         }
+        st.collapsed.delete(match.worktree);
         st.selected = { worktree: match.worktree, path: match.path };
         st.line = index;
         st.col = 0;
@@ -1866,11 +1875,55 @@ export default plugin.defineWindow((ctx) => {
         const indices = new Map<string, number>();
         for (let i = 0; i < entries.length; i++) indices.set(`${entries[i].worktree}\u0000${entries[i].path}`, i);
         for (const wt of st.worktrees) {
+            const canCollapse = wt.ok && wt.files.length > 0;
+            const collapsed = canCollapse && st.collapsed.has(wt.path);
+            const active = st.selected !== null && st.selected.worktree === wt.path;
+            const additions = wt.files.reduce((n, f) => n + f.additions, 0);
+            const deletions = wt.files.reduce((n, f) => n + f.deletions, 0);
+            const countLabel = `${wt.files.length} file${wt.files.length === 1 ? "" : "s"}`;
+            const summary = canCollapse
+                ? ui.row({ w: "full", gap: 6, align: "center", pl: 16 }, [
+                      wt.branch
+                          ? ui.text(wt.branch, { ...T_FAINT, grow: 1, shrink: true, minW: 0, truncate: true })
+                          : ui.box({ grow: 1 }),
+                      ui.text(`+${additions}`, { ...T_FAINT, color: "status-success", tabular: true, noWrap: true, shrink: false }),
+                      ui.text(`-${deletions}`, { ...T_FAINT, color: "status-danger", tabular: true, noWrap: true, shrink: false }),
+                  ])
+                : wt.branch
+                  ? ui.text(wt.branch, { ...T_FAINT, truncate: true })
+                  : null;
             rows.push(
-                ui.col({ key: `wt-${wt.path}`, w: "full", px: 6, py: 5, gap: 2, fill: "surface-1", radius: 6 }, [
-                    ui.text(wt.name, { ...T_MED, truncate: true }),
-                    wt.branch ? ui.text(wt.branch, { ...T_FAINT, truncate: true }) : null,
-                ]),
+                ui.col(
+                    {
+                        key: `wt-${wt.path}`,
+                        w: "full",
+                        px: 6,
+                        py: 5,
+                        gap: 2,
+                        fill: collapsed && active ? "surface-selected" : "surface-1",
+                        radius: 6,
+                        role: canCollapse ? "button" : undefined,
+                        label: canCollapse ? `${collapsed ? "Expand" : "Collapse"} ${wt.name}` : undefined,
+                        hover: canCollapse ? "surface-hover" : undefined,
+                        hoverTransition: canCollapse ? "instant" : undefined,
+                        cursor: canCollapse ? "pointer" : undefined,
+                        onPress: canCollapse
+                            ? view.Handler(() => {
+                                  native.act("blurComposer", {});
+                                  toggleCollapsed(wt.path);
+                                  fire();
+                              })
+                            : undefined,
+                    },
+                    [
+                        ui.row({ w: "full", gap: 4, align: "center" }, [
+                            canCollapse ? ui.icon(collapsed ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }) : null,
+                            ui.text(wt.name, { ...T_MED, grow: 1, shrink: true, minW: 0, truncate: true }),
+                            canCollapse ? ui.text(countLabel, { ...T_FAINT, tabular: true, noWrap: true, shrink: false }) : null,
+                        ]),
+                        summary,
+                    ],
+                ),
             );
             if (!wt.ok) {
                 rows.push(ui.text(wt.error || "Failed to read changes", { ...T_SMALL, color: "status-danger", px: 8, py: 6, wrap: true }));
@@ -1880,6 +1933,7 @@ export default plugin.defineWindow((ctx) => {
                 rows.push(ui.text("No changes", { ...T_FAINT, px: 8, py: 6 }));
                 continue;
             }
+            if (collapsed) continue;
             for (const file of wt.files) {
                 const active = st.selected !== null && st.selected.worktree === wt.path && st.selected.path === file.path;
                 const index = indices.get(`${wt.path}\u0000${file.path}`);
