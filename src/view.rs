@@ -546,7 +546,12 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
 }
 
 fn rail_tags(s: &App) -> Vec<String> {
-    s.active.as_deref().map_or_else(Vec::new, |id| s.tags.of(id).iter().map(|tag| format!("#{tag}")).collect())
+    let Some(id) = s.active.as_deref() else {
+        return Vec::new();
+    };
+    let mut labels: Vec<String> = s.tags.of(id).iter().map(|tag| format!("#{tag}")).collect();
+    labels.sort();
+    labels
 }
 
 fn tag_rail(s: &App, p: &Pal) -> Option<El> {
@@ -658,10 +663,11 @@ mod tests {
     fn tag_rail_shows_only_active_session_tags() {
         let mut s = app();
         s.tags.put("ses_a", "spike".into());
-        s.tags.put("ses_b", "docs".into());
+        s.tags.put("ses_b", "zebra".into());
         s.tags.put("ses_b", "prio=high".into());
+        s.tags.put("ses_b", "docs".into());
         s.active = Some("ses_b".into());
-        assert_eq!(rail_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned()]);
+        assert_eq!(rail_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned(), "#zebra".to_owned()]);
         let pal = session_view::palette::pal(true);
         assert!(tag_rail(&s, &pal).is_some());
         s.active = Some("ses_c".into());
