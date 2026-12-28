@@ -462,11 +462,6 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let [_, win_h] = opencode_ui::widgets::dialog_window(cx, s.cfg.zoom);
     let h = (win_h * 0.6).max(280.0);
     let query = f.edit.text.trim().to_owned();
-    let title = f.target.as_deref().map(|id| s.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into()));
-    let label = match title {
-        Some(t) => format!("Tag “{t}”"),
-        None => "Tags".to_owned(),
-    };
     let k = |id| s.keys.label(Scope::Picker, id);
     let (create, delete, close) = (k("create"), k("delete"), s.keys.label(Scope::Dialog, "close"));
     let hints = if f.target.is_some() {
@@ -483,8 +478,6 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(text(label).font(opencode_ui::dialog::TITLE).color(p.text).max_lines(1).shrink().min_w(0.0))
-        .child(text("❯").font(LABEL).color(p.accent))
         .child(el().grow(1.0).shrink().min_w(0.0).child(field))
         .child(text(format!("{}/{}", shown.len(), f.rows.len())).font(LABEL).color(p.faint));
     let mut items: Vec<El> = shown.iter().enumerate().map(|(at, &i)| row_el(s, f, p, at, i, &query)).collect();
