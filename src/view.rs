@@ -12,7 +12,6 @@ use crate::workspace::LineageStep;
 
 const ROW_H: f32 = 30.0;
 const TAG_RAIL_W: f32 = 140.0;
-const TITLEBAR_CLEARANCE: f32 = 12.0;
 const GLIDE: Spring = Spring::new(0.26, 0.0);
 const SIDE: Spring = Spring::new(0.3, 0.0);
 
@@ -41,7 +40,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let p = &s.pal(cx.system_dark());
     s.note_dark(p.dark);
     let rm = s.cfg.reduced_motion || cx.system_reduced_motion();
-    let clear_lights = !s.sidebar_open && cx.titlebar_inset() > 0.0;
+    let titlebar_inset = cx.titlebar_inset();
     let shown = sync_drawer(s);
     let shell = if s.panel_fullscreen() {
         col()
@@ -55,7 +54,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .children(shown.map(|shown| fullscreen_panel(s, p, rm, shown))),
+                    .children(shown.map(|shown| fullscreen_panel(s, p, rm, shown, titlebar_inset))),
             )
     } else {
         let main = col()
@@ -66,8 +65,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .min_w(0.0)
             .h_full()
             .fill(p.bg_base)
-            .children(clear_lights.then(|| el().key("titlebar-clearance").w_full().h(TITLEBAR_CLEARANCE)))
-            .child(header(s, p))
+            .child(header(s, p, if s.sidebar_open { 0.0 } else { titlebar_inset }))
             .children(lineage_bar(s, p, rm))
             .child(
                 row()
@@ -104,7 +102,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::tags::overlays(s, p, cx));
     layers.extend(crate::tasks::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
-    layers.extend(crate::costs::page(s, p));
+    layers.extend(crate::costs::page(s, p, titlebar_inset));
     el().key("root")
         .w_full()
         .h_full()
@@ -130,7 +128,7 @@ fn panel_body(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
     }
 }
 
-fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
+fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel, titlebar_inset: f32) -> El {
     col()
         .key("side-panel")
         .w_full()
@@ -139,7 +137,7 @@ fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
         .min_h(0.0)
         .h_full()
         .fill(p.bg_base)
-        .child(panel_tabs(s, p))
+        .child(panel_tabs(s, p, titlebar_inset))
         .child(panel_body(s, p, rm, shown))
 }
 
@@ -151,7 +149,7 @@ fn drawer(s: &App, p: &Pal, rm: bool, shown: Option<Panel>) -> Option<El> {
             .h_full()
             .fill(p.bg_base)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            .child(panel_tabs(s, p))
+            .child(panel_tabs(s, p, 0.0))
             .child(panel_body(s, p, rm, shown));
         if s.panel_dragging {
             panel.live_width(&s.panel_live)
@@ -223,7 +221,7 @@ pub fn cost_label(cost: f64) -> Option<String> {
     }
 }
 
-fn header(s: &App, p: &Pal) -> El {
+fn header(s: &App, p: &Pal, titlebar_inset: f32) -> El {
     let status: Option<El> = match &s.conn {
         Conn::Connecting(_) => Some(text("Connecting to opencode…").font(LABEL).color(p.muted)),
         Conn::Failed(e) => Some(text(e.clone()).font(LABEL).color(p.danger).max_lines(1)),
@@ -252,7 +250,8 @@ fn header(s: &App, p: &Pal) -> El {
         .key("header")
         .w_full()
         .h(44.0)
-        .px(16.0)
+        .pl(16.0 + titlebar_inset)
+        .pr(16.0)
         .gap(10.0)
         .center_y()
         .child(tab_strip(s, p))
@@ -467,7 +466,7 @@ fn directory_prompt(s: &App, p: &Pal) -> Vec<El> {
     ui::dialog("directory", p, card, Some(120.0), App::close_directory_prompt)
 }
 
-fn panel_tabs(s: &App, p: &Pal) -> El {
+fn panel_tabs(s: &App, p: &Pal, titlebar_inset: f32) -> El {
     let tabs: Vec<El> = crate::bridge::panel_tabs(s, p)
         .into_iter()
         .enumerate()
@@ -497,7 +496,8 @@ fn panel_tabs(s: &App, p: &Pal) -> El {
         .key("panel-tabs")
         .w_full()
         .h(44.0)
-        .px(10.0)
+        .pl(10.0 + titlebar_inset)
+        .pr(10.0)
         .gap(4.0)
         .center_y()
         .border_sides([0.0, 0.0, 0.0, 1.0], p.border)
