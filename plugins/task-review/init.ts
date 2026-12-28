@@ -1162,7 +1162,7 @@ export default plugin.defineWindow((ctx) => {
         }
         if (ctrl || alt || meta) return false;
         if (key === "?") {
-            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c d gd []c · r or Space r: c/d/C/r/l/h/o/i · z fullscreen · q abort · Q submit";
+            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c d gd []c · r or Space r: c/d/C/r/l/h/o/i · leader shift F fullscreen · q abort · Q submit";
             fire();
             return true;
         }
@@ -1181,10 +1181,6 @@ export default plugin.defineWindow((ctx) => {
         }
         if (key === "q") {
             abort(true);
-            return true;
-        }
-        if (key === "z") {
-            native.act("togglePanelFullscreen", {});
             return true;
         }
         if (key === "R" || (lower === "r" && shifted)) {
@@ -1783,7 +1779,7 @@ export default plugin.defineWindow((ctx) => {
         return ui.col({ key: "review-file-lines-split", w: "full", gap: 0 }, children);
     }
 
-    function renderHeader(view: View, task: CubbyTask | null, fullscreen: boolean): UiNode {
+    function renderHeader(view: View, task: CubbyTask | null): UiNode {
         const fileCount = st.worktrees.reduce((n, w) => n + w.files.length, 0);
         const additions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.additions, 0), 0);
         const deletions = st.worktrees.reduce((n, w) => n + w.files.reduce((a, f) => a + f.deletions, 0), 0);
@@ -1866,9 +1862,6 @@ export default plugin.defineWindow((ctx) => {
                         st.highlight = !st.highlight;
                         fire();
                     }, st.highlight),
-                    chip("fullscreen-toggle", fullscreen ? "Exit full screen" : "Full screen", () => {
-                        native.act("togglePanelFullscreen", {});
-                    }, fullscreen),
                 ]),
                 st.message ? ui.text(st.message, { key: "task-review-message", ...T_SMALL, wrap: true }) : null,
             ],
@@ -2106,7 +2099,7 @@ export default plugin.defineWindow((ctx) => {
                     }),
                 },
                 [
-                    renderHeader(view, task, fullscreen),
+                    renderHeader(view, task),
                     ui.row({ key: "task-review-body", w: "full", grow: 1, minH: 0 }, [
                         renderSidebar(view, panelWidth, fullscreen),
                         ui.col({ key: "task-review-diff", grow: 1, minH: 0, minW: 0 }, [body]),

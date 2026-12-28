@@ -366,6 +366,40 @@ mod tests {
     }
 
     #[test]
+    fn leader_shift_f_toggles_review_fullscreen() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let panel = task_review_panel(&mut s);
+        let leader = KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods { ctrl: true, cmd: rune::KeyPlatform::current() != rune::KeyPlatform::Mac, ..Mods::NONE },
+        };
+        let shift_f = KeyEvent { key: Key::Text("F".into()), mods: Mods { shift: true, ..Mods::NONE } };
+        assert!(press(&mut s, &leader, &mut tx));
+        assert!(press(&mut s, &shift_f, &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(s.panel_fullscreen());
+        assert!(!s.edit.focused);
+        assert!(press(&mut s, &leader, &mut tx));
+        assert!(press(&mut s, &shift_f, &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(!s.panel_fullscreen());
+        assert!(press(&mut s, &leader, &mut tx));
+        assert!(press(&mut s, &shift_f, &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(s.panel_fullscreen());
+        assert!(press(&mut s, &escape(), &mut tx));
+        assert_eq!(s.panel, None);
+        assert!(!s.panel_fullscreen());
+        s.panel = Some(panel);
+        s.edit.focused = false;
+        assert!(press(&mut s, &leader, &mut tx));
+        assert!(press(&mut s, &shift_f, &mut tx));
+        assert_eq!(s.panel, Some(panel));
+        assert!(s.panel_fullscreen());
+    }
+
+    #[test]
     fn escape_closes_plugin_dialog_before_panel() {
         let mut s = app();
         let mut tx = Tx::default();
