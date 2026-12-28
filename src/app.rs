@@ -387,6 +387,9 @@ impl App {
     }
 
     pub fn open_session(&mut self, id: &str, tx: &mut Tx) {
+        if self.nav.is_some() && self.nav_items().iter().any(|item| item == id) {
+            self.nav = Some(id.to_owned());
+        }
         if self.active.as_deref() == Some(id) {
             return;
         }

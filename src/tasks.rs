@@ -64,8 +64,15 @@ impl TaskPicker {
 }
 
 impl App {
+    pub fn task_target(&self) -> Option<String> {
+        self.active
+            .clone()
+            .filter(|id| self.session(id).is_some())
+            .or_else(|| self.tag_target())
+    }
+
     pub fn open_task_picker(&mut self, tx: &mut Tx) {
-        let target = self.tag_target();
+        let target = self.task_target();
         let current = target.as_deref().and_then(|id| self.tags.task(id)).map(str::to_owned);
         let rows = crate::tmt::list_tasks();
         let active = current.and_then(|dir| rows.iter().position(|t| t.dir == dir)).unwrap_or(0);
@@ -257,6 +264,29 @@ mod tests {
         let mut ev = key("G");
         ev.mods.shift = true;
         assert_eq!(k.find(Scope::Leader, &ev), Some("task"));
+    }
+
+    #[test]
+    fn task_picker_targets_the_active_session() {
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        for (id, title) in [("ses_a", "A"), ("ses_b", "B")] {
+            s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+                "id": id,
+                "title": title,
+                "location": { "directory": "/tmp" },
+                "time": { "created": 1, "updated": 100 },
+            })));
+        }
+        s.active = Some("ses_a".into());
+        s.nav = Some("ses_b".into());
+        assert_eq!(s.task_target().as_deref(), Some("ses_a"));
+        s.open_session("ses_b", &mut Tx::default());
+        assert_eq!(s.nav.as_deref(), Some("ses_b"));
+        assert_eq!(s.task_target().as_deref(), Some("ses_b"));
+        s.active = None;
+        assert_eq!(s.task_target().as_deref(), Some("ses_b"));
     }
 
     #[test]

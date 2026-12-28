@@ -133,8 +133,9 @@ impl App {
             .map(|i| i.directory.to_string())
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| self.directory.clone());
+        let active = self.active.as_deref().unwrap_or("");
         let associated = self.active.as_deref().and_then(|id| self.tags.task(id)).unwrap_or("");
-        let key = format!("{directory}\0{associated}");
+        let key = format!("{active}\0{directory}\0{associated}");
         {
             let cache = self.plugin_task.borrow();
             if let Some((cached, task)) = cache.as_ref()
@@ -144,7 +145,7 @@ impl App {
             }
         }
         let task = crate::tmt::active_task(self)
-            .or_else(|| crate::tmt::task_for_dir(&self.directory))
+            .or_else(|| if self.active.is_none() { crate::tmt::task_for_dir(&self.directory) } else { None })
             .map(|t| t.to_json())
             .unwrap_or(Value::Null);
         *self.plugin_task.borrow_mut() = Some((key, task.clone()));
@@ -488,4 +489,70 @@ pub fn mode_badge(s: &App, p: &Pal) -> Option<El> {
             .fill(p.row_active)
             .child(text(mode.clone()).font(opencode_ui::widgets::LABEL).color(p.text)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cubby-bridge-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_task(root: &Path, base: &Path, topic: &str, updated: &str) -> PathBuf {
+        let dir = root.join("a").join(topic);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".tmt"), format!("topic={topic}\nbase={}\nbranch=u/me/{topic}-1\n", base.display())).unwrap();
+        fs::write(dir.join(".tmt-status"), format!("state=running\nupdated={updated}\nmessage=\n")).unwrap();
+        let wt = dir.join("repo");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /tmp/missing\n").unwrap();
+        dir
+    }
+
+    fn add_session(s: &mut App, id: &str, title: &str, directory: &Path) {
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": id,
+            "title": title,
+            "location": { "directory": directory },
+            "time": { "created": 1, "updated": 100 },
+        })));
+    }
+
+    #[test]
+    fn current_task_tracks_active_session_and_association_changes() {
+        let root = temp_root();
+        let base = root.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let old = make_task(&root, &base, "old", "2026-12-27T00:00:00Z");
+        let new = make_task(&root, &base, "new", "2026-12-28T00:00:00Z");
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        add_session(&mut s, "ses_a", "A", &base);
+        add_session(&mut s, "ses_b", "B", &base);
+        s.active = Some("ses_a".into());
+
+        assert_eq!(s.current_task()["topic"], Value::Null);
+        s.tags.set_task("ses_a", Some(old.to_string_lossy().into_owned()));
+        assert_eq!(s.current_task()["topic"], "old");
+        s.tags.set_task("ses_a", Some(new.to_string_lossy().into_owned()));
+        assert_eq!(s.current_task()["topic"], "new");
+        s.tags.set_task("ses_b", Some(old.to_string_lossy().into_owned()));
+        s.active = Some("ses_b".into());
+        assert_eq!(s.current_task()["topic"], "old");
+        s.tags.set_task("ses_b", None);
+        assert_eq!(s.current_task(), Value::Null);
+        s.tags.set_task("ses_b", Some(root.join("missing").to_string_lossy().into_owned()));
+        assert_eq!(s.current_task(), Value::Null);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
