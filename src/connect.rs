@@ -201,8 +201,16 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     !matches!(s.providers.connect.modal, connect::Modal::Closed) && connect::key(s, ev, tx)
 }
 
+const DIALOG_TOP: f32 = 96.0;
+
 pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let mut out = connect::view::layer(s, p, cx);
+    if out.len() > 1 {
+        let [safe_top, ..] = opencode_ui::style::safe_area();
+        let top = (opencode_ui::style::dialog_top_inset() - safe_top).max(0.0) + DIALOG_TOP;
+        let layer = out.remove(1).absolute(0.0, top);
+        out.insert(1, layer);
+    }
     out.extend(connect::welcome::layer(s, p, cx));
     out.extend(connect::usage_limit::layer(s, p, cx));
     out
