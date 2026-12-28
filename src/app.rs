@@ -471,11 +471,6 @@ impl App {
         self.confirm_delete = None;
         self.prefetched.retain(|s| s != id);
         self.view.expanded.clear();
-        if let Some(dir) = self.session_dir(id)
-            && !self.is_archived(id)
-        {
-            self.set_directory(dir);
-        }
         if let Some(t) = self.transcripts.get(id) {
             self.view.media.transcript_ready(t);
         } else {
@@ -1336,8 +1331,27 @@ mod tests {
         s.new_session_in(Some("/tmp".into()), &mut tx);
         assert_eq!(s.active, None);
         assert_eq!(s.edit.text, "");
+        assert_eq!(s.directory, "/tmp");
+        assert_eq!(s.tags.current.as_deref(), Some("/tmp"));
         s.open_session("ses_a", &mut tx);
         assert_eq!(s.edit.text, "draft for a");
+    }
+
+    #[test]
+    fn opening_sessions_keeps_the_selected_new_session_directory() {
+        let mut s = app(&["ses_a"]);
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_other",
+            "title": "ses_other",
+            "location": { "directory": "/tmp/other" },
+            "time": { "created": 2, "updated": 2 },
+        })));
+        let mut tx = Tx::default();
+        s.new_session_in(Some("/tmp/picked".into()), &mut tx);
+        s.open_session("ses_other", &mut tx);
+        assert_eq!(s.active.as_deref(), Some("ses_other"));
+        assert_eq!(s.directory, "/tmp/picked");
+        assert_eq!(s.tags.current.as_deref(), Some("/tmp/picked"));
     }
 
     #[test]
