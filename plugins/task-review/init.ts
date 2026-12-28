@@ -262,6 +262,7 @@ function findWorktree(path: string): ReviewWorktree | null {
 function toggleCollapsed(path: string): void {
     if (st.collapsed.has(path)) st.collapsed.delete(path);
     else st.collapsed.add(path);
+    clampFileCursor();
 }
 
 function currentFile(): ReviewFile | null {
@@ -280,7 +281,7 @@ function currentLine(): DiffLine | null {
 function fileEntries(): FileEntry[] {
     const out: FileEntry[] = [];
     for (const wt of st.worktrees) {
-        if (!wt.ok) continue;
+        if (!wt.ok || st.collapsed.has(wt.path)) continue;
         for (const file of wt.files) out.push({ worktree: wt.path, path: file.path });
     }
     return out;
