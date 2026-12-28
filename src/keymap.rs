@@ -69,6 +69,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "dictate", &["M"], "dictate (hold to talk)"),
     act(Leader, "new-session-in-directory", &["C"], "new session in directory"),
     act(Leader, "tags", &["t"], "tags"),
+    act(Leader, "task", &["G"], "select task"),
     act(Leader, "archive", &["h"], "archive / restore session"),
     act(Leader, "toggle-archived", &["H"], "show / hide archived"),
     act(Leader, "delete", &["x"], "delete session (twice)"),

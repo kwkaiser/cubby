@@ -345,7 +345,7 @@ impl TerminalSurfaceHost for App {
         f(self);
     }
     fn is_side_focused(&self) -> bool {
-        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.dir_prompt.is_none() && self.rename.is_none() && !self.help && self.tag_picker.is_none()
+        shown(self).is_some() && !self.edit.focused && self.nav.is_none() && self.dir_prompt.is_none() && self.rename.is_none() && !self.help && self.tag_picker.is_none() && self.task_picker.is_none()
     }
     fn focused_pane_shown_tab(&self) -> Option<String> {
         shown(self).map(|(_, id)| ts::panel_key(id))

@@ -396,7 +396,7 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_remote(tx);
         return true;
     }
-    if s.tag_picker.is_some() || s.filter_ui.is_some() && s.nav.is_none() {
+    if s.tag_picker.is_some() || s.task_picker.is_some() || s.filter_ui.is_some() && s.nav.is_none() {
         return false;
     }
     if s.nav.is_some() {
@@ -424,6 +424,9 @@ fn reveal_nav(s: &App, tx: &mut Tx) {
 fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
     if s.tag_picker.is_some() {
         s.close_tag_picker(tx);
+    }
+    if s.task_picker.is_some() {
+        s.close_task_picker(tx);
     }
     if id != "delete" {
         s.confirm_delete = None;
@@ -455,6 +458,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
             tx.focus("prompt", tx.focus_visible());
         }
         "tags" => s.open_tag_picker("", tx),
+        "task" => s.open_task_picker(tx),
         "toggle-archived" => s.toggle_archived(tx),
         "archive" => match s.tag_target() {
             Some(id) => {

@@ -133,16 +133,21 @@ impl App {
             .map(|i| i.directory.to_string())
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| self.directory.clone());
+        let associated = self.active.as_deref().and_then(|id| self.tags.task(id)).unwrap_or("");
+        let key = format!("{directory}\0{associated}");
         {
             let cache = self.plugin_task.borrow();
             if let Some((cached, task)) = cache.as_ref()
-                && *cached == directory
+                && *cached == key
             {
                 return task.clone();
             }
         }
-        let task = crate::tmt::task_for_dir(&directory).map(|t| t.to_json()).unwrap_or(Value::Null);
-        *self.plugin_task.borrow_mut() = Some((directory, task.clone()));
+        let task = crate::tmt::active_task(self)
+            .or_else(|| crate::tmt::task_for_dir(&self.directory))
+            .map(|t| t.to_json())
+            .unwrap_or(Value::Null);
+        *self.plugin_task.borrow_mut() = Some((key, task.clone()));
         task
     }
 

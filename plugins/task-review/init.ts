@@ -1500,7 +1500,7 @@ export default plugin.defineWindow((ctx) => {
 
     function renderEmpty(task: CubbyTask | null): UiNode {
         let text = "Open a session inside a tmt task to review its worktrees.";
-        if (!task) text = "This session is not inside a tmt task. Open a tmt task session to review all its worktrees.";
+        if (!task) text = "No tmt task selected for this session. Press leader shift G to select one.";
         else if (st.loading) text = "Loading task changes…";
         else if (st.error) text = st.error;
         else if (task.worktrees.length === 0) text = "This task has no git worktrees.";

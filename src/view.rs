@@ -81,6 +81,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::remote::overlays(s, p));
     layers.extend(crate::connect::overlays(s, p, cx));
     layers.extend(crate::tags::overlays(s, p, cx));
+    layers.extend(crate::tasks::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
     el().key("root")
         .w_full()

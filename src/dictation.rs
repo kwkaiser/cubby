@@ -64,6 +64,7 @@ impl App {
             && self.servers_dialog.is_none()
             && self.dir_prompt.is_none()
             && self.tag_picker.is_none()
+            && self.task_picker.is_none()
             && self.filter_ui.is_none()
             && self.plugin_dialog.is_none()
             && self.perm_menu.is_none()

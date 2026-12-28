@@ -50,14 +50,12 @@ fn read_meta(task: &Path) -> (String, String, String) {
     (topic, base, branch)
 }
 
-pub fn task_for_dir(dir: &str) -> Option<TaskContext> {
-    let path = Path::new(dir);
-    if !path.exists() {
+fn context_for_task(task: &Path) -> Option<TaskContext> {
+    if !task.join(".tmt").is_file() {
         return None;
     }
-    let task = task_containing(path)?;
-    let (topic, base, branch) = read_meta(&task);
-    let mut worktrees: Vec<TaskWorktree> = worktrees_in(&task)
+    let (topic, base, branch) = read_meta(task);
+    let mut worktrees: Vec<TaskWorktree> = worktrees_in(task)
         .into_iter()
         .map(|path| TaskWorktree {
             name: path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
@@ -68,13 +66,54 @@ pub fn task_for_dir(dir: &str) -> Option<TaskContext> {
     Some(TaskContext { dir: task.to_string_lossy().into_owned(), topic, base, branch, worktrees })
 }
 
+pub fn task_for_dir(dir: &str) -> Option<TaskContext> {
+    let path = Path::new(dir);
+    if !path.exists() {
+        return None;
+    }
+    let task = task_containing(path)?;
+    context_for_task(&task)
+}
+
+pub fn list_tasks() -> Vec<TaskContext> {
+    let Some(root) = tmt_root() else { return Vec::new() };
+    let mut tasks: Vec<(SystemTime, PathBuf)> = tasks_in(&root).into_iter().map(|task| (task_activity(&task), task)).collect();
+    tasks.sort_by_key(|(at, path)| (Reverse(*at), path.clone()));
+    tasks.into_iter().filter_map(|(_, task)| context_for_task(&task)).collect()
+}
+
+pub fn associated_task(s: &App) -> Option<TaskContext> {
+    let id = s.active.as_deref()?;
+    let dir = s.tags.task(id)?;
+    context_for_task(Path::new(dir))
+}
+
+pub fn active_task(s: &App) -> Option<TaskContext> {
+    if let Some(task) = associated_task(s) {
+        return Some(task);
+    }
+    let id = s.active.as_deref()?;
+    let dir = s.session(id).map(|i| i.directory.to_string()).filter(|dir| !dir.is_empty())?;
+    if let Some(task) = task_for_dir(&dir) {
+        return Some(task);
+    }
+    let root = tmt_root()?;
+    let task = task_for_session(&root, Path::new(&dir))?;
+    context_for_task(&task)
+}
+
 pub fn recent_worktree(s: &App) -> Option<String> {
-    let dir = s
+    let session_dir = s
         .active
         .as_deref()
         .and_then(|id| s.session(id))
         .map(|i| i.directory.to_string())
-        .filter(|dir| !dir.is_empty())?;
+        .filter(|dir| !dir.is_empty());
+    if let Some(task) = associated_task(s) {
+        let worktree = pick_worktree(Path::new(&task.dir), session_dir.as_deref().map(Path::new))?;
+        return Some(worktree.to_string_lossy().into_owned());
+    }
+    let dir = session_dir?;
     if let Some(worktree) = worktree_for_session_dir(&dir) {
         return Some(worktree);
     }
@@ -399,6 +438,40 @@ mod tests {
         assert_eq!(names, vec!["alpha", "zeta"]);
         assert_eq!(ctx.worktrees[0].path, a.to_string_lossy());
         assert_eq!(ctx.worktrees[1].path, z.to_string_lossy());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn associated_task_overrides_base_match() {
+        let root = temp_root();
+        let base = root.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let old = root.join("a").join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(".tmt"), format!("topic=old\nbase={}\nbranch=u/me/old-1\n", base.display())).unwrap();
+        fs::write(old.join(".tmt-status"), "state=running\nupdated=2026-12-27T00:00:00Z\nmessage=\n").unwrap();
+        let old_wt = worktree(&old, "old-repo");
+        let new = root.join("a").join("new");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join(".tmt"), format!("topic=new\nbase={}\nbranch=u/me/new-1\n", base.display())).unwrap();
+        fs::write(new.join(".tmt-status"), "state=running\nupdated=2026-12-28T00:00:00Z\nmessage=\n").unwrap();
+        let new_wt = worktree(&new, "new-repo");
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.tags.set_task("ses_a", Some(old.to_string_lossy().into_owned()));
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_a",
+            "title": "A",
+            "location": { "directory": base },
+            "time": { "created": 1, "updated": 100 },
+        })));
+        s.active = Some("ses_a".into());
+        assert_eq!(associated_task(&s).map(|t| t.topic), Some("old".to_owned()));
+        assert_eq!(recent_worktree(&s).as_deref(), Some(old_wt.to_string_lossy().as_ref()));
+        assert!(new_wt.exists());
+        s.tags.set_task("ses_a", None);
+        assert_eq!(associated_task(&s), None);
         let _ = fs::remove_dir_all(&root);
     }
 

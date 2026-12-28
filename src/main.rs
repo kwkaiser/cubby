@@ -16,6 +16,7 @@ mod plugins;
 mod service;
 mod steps;
 mod tags;
+mod tasks;
 mod task_review;
 mod suggest;
 mod term;
@@ -70,7 +71,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.plugin_panel_key(ev, tx) {
+    if s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && s.plugin_panel_key(ev, tx) {
         return true;
     }
     workspace::capture(s, ev, tx) || connect::key(s, ev, tx) || dictation::key(s, ev, tx) || term::key(s, ev, tx)

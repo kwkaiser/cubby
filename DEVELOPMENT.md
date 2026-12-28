@@ -101,16 +101,18 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
   `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
-  filtered to sessions carrying every selected tag (`C-a b t`). New sessions created in cubby are
+  filtered to sessions carrying every selected tag (`C-a b t`). The task picker (`C-a G`) stores
+  a per-session TMT task association in the same state file. New sessions created in cubby are
   tagged once from their first message using the predefined tags and a decision model (configured
   under `[auto_tags]`); failures leave the session untagged. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
   session in another directory. The same TOML stores the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
-  renaming. `C-a S-<number>` opens that terminal in the most recently used TMT task worktree
-  for the active session.
-  `C-a ?` lists every binding; all of them are configurable (see Configuration).
+  renaming. `C-a G` picks the TMT task associated with a session; `C-a S-<number>` opens that
+  terminal in the associated task's worktree, falling back to the active session's task worktree,
+  then the most recent task for its base. `C-a ?` lists every binding; all of them are configurable
+  (see Configuration).
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`
@@ -118,7 +120,8 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 - **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys, which
   the vim-mode plugin uses.
 - **Task Review plugin**: the built-in `task-review` plugin reviews changes across every git
-  worktree in the active session's tmt task (working tree or branch vs the default branch), with
+  worktree in the active session's associated or containing tmt task (working tree or branch vs
+  the default branch), with
   inline line/range comments, Neovim-style modal keys (`j`/`k`, `gg`/`G`, `v`, `c`, `d`, `gd`,
   `<leader>rc`/`rd`/`rC`/`rr`/`rl`/`rh`, `q`, `Q`, `R`, `<C-o>`/`<M-i>`), optional split layout,
   and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
