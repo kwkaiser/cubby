@@ -83,6 +83,25 @@ impl App {
         self.children.get(id).map_or(&[], Vec::as_slice)
     }
 
+    pub fn running_subagents(&self, id: &str) -> usize {
+        let mut seen = HashSet::from([id.to_owned()]);
+        let mut stack = vec![id.to_owned()];
+        let mut count = 0;
+        while let Some(parent) = stack.pop() {
+            for child in self.subagent_children(&parent) {
+                let child = child.id.to_string();
+                if !seen.insert(child.clone()) {
+                    continue;
+                }
+                if self.busy.contains(&child) {
+                    count += 1;
+                }
+                stack.push(child);
+            }
+        }
+        count
+    }
+
     pub fn descends(&self, id: &str, ancestor: &str) -> bool {
         let mut cur = id.to_owned();
         for _ in 0..64 {
@@ -781,5 +800,42 @@ mod tests {
         assert_eq!(s.subagent_children("ses_missing").len(), 0);
         s.open_session("ses_child", &mut Tx::default());
         assert_eq!(s.active.as_deref(), Some("ses_child"));
+    }
+
+    #[test]
+    fn running_subagents_counts_busy_descendants() {
+        let mut s = app(&["ses_root"]);
+        let child = parse_session(&serde_json::json!({
+            "id": "ses_child",
+            "title": "Child",
+            "parentID": "ses_root",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        let grandchild = parse_session(&serde_json::json!({
+            "id": "ses_grand",
+            "title": "Grandchild",
+            "parentID": "ses_child",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        let sibling = parse_session(&serde_json::json!({
+            "id": "ses_sibling",
+            "title": "Sibling",
+            "parentID": "ses_root",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        s.children.insert("ses_root".into(), vec![child.clone(), sibling]);
+        s.children.insert("ses_child".into(), vec![grandchild]);
+        assert_eq!(s.running_subagents("ses_root"), 0);
+        s.busy.insert("ses_root".into());
+        assert_eq!(s.running_subagents("ses_root"), 0);
+        s.busy.insert("ses_child".into());
+        assert_eq!(s.running_subagents("ses_root"), 1);
+        s.busy.insert("ses_grand".into());
+        assert_eq!(s.running_subagents("ses_root"), 2);
+        assert_eq!(s.running_subagents("ses_child"), 1);
+        assert_eq!(s.running_subagents("ses_missing"), 0);
     }
 }

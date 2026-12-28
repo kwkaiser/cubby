@@ -212,6 +212,7 @@ fn status(s: &mut App) {
     s.children.insert("ses_a".into(), kids);
     s.active = Some("ses_a".into());
     s.busy.insert("ses_a".into());
+    s.busy.insert("ses_a_1".into());
     s.unseen.insert("ses_b".into());
     s.pending.extend(opencode_kit::model::parse_permission(&serde_json::json!({
         "id": "per_1", "sessionID": "ses_d", "action": "bash", "resources": ["rm -rf target"], "message": "Run rm -rf target",
