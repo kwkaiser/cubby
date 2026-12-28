@@ -50,7 +50,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg_base)
         .child(header(s, p))
         .children(lineage_bar(s, p, rm))
-        .child(body(s, p, cx, rm));
+        .child(
+            row()
+                .key("main-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .children(tag_rail(s, p))
+                .child(body(s, p, cx, rm)),
+        );
     let side = drawer(s, p, rm);
     let shell = row()
         .key("shell")
@@ -58,7 +66,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(p.bg_deep)
         .child(sidebar(s, p, rm))
-        .children(tag_rail(s, p))
         .child(main)
         .children(side)
         .children(resize_handle(s));
@@ -434,8 +441,9 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
     if let Some((sid, id)) = crate::term::shown(s) {
         return col()
             .key("body")
-            .w_full()
             .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .min_h(0.0)
             .on_layout(|s: &mut App, r: [f32; 4]| s.terms.area = (r[2], r[3]))
             .child(crate::term::surface(s, p, cx, sid, id));
@@ -448,8 +456,9 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
     };
     col()
         .key("body")
-        .w_full()
         .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .min_h(0.0)
         .on_layout(|s: &mut App, r: [f32; 4]| s.terms.area = (r[2], r[3]))
         .center()
@@ -561,10 +570,8 @@ fn tag_rail(s: &App, p: &Pal) -> Option<El> {
             .key("tag-rail")
             .w(TAG_RAIL_W)
             .h_full()
-            .pt(44.0)
+            .pt(12.0)
             .px(12.0)
-            .fill(p.bg_deep)
-            .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
             .child(list),
     )
 }
@@ -624,10 +631,6 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
     let tone = if archived { p.faint } else if active { p.text } else { p.muted };
     let label = if busy && !active { session_view::working::shimmer(s, p, &title, LABEL) } else { text(title).font(LABEL).color(tone) };
     r = r.child(row().key("title").grow(1.0).shrink().min_w(0.0).clip_x().motion(glide(rm)).child(label.max_lines(1).shrink().min_w(0.0)));
-    let chips: Vec<String> = s.tags.of(&id).to_vec();
-    if !chips.is_empty() {
-        r = r.child(text(chips.join(" ")).key("tags").font(LABEL).color(p.faint).max_lines(1).shrink().min_w(0.0));
-    }
     let r = r.children(confirming.then(|| crate::archive::confirm_chip(p, &id).transition(fade(rm))));
     nav_ring(s, p, &id, r)
 }
