@@ -722,6 +722,19 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
     let tone = if archived { p.faint } else if active { p.text } else { p.muted };
     let label = if busy && !active { session_view::working::shimmer(s, p, &title, LABEL) } else { text(title).font(LABEL).color(tone) };
     r = r.child(row().key("title").grow(1.0).shrink().min_w(0.0).clip_x().motion(glide(rm)).child(label.max_lines(1).shrink().min_w(0.0)));
+    let running = s.running_subagents(&id);
+    r = r.children((running > 0).then(|| {
+        let label = if running == 1 { "1 running subagent".to_owned() } else { format!("{running} running subagents") };
+        let color = if archived { p.faint } else { p.accent };
+        text(format!("· {running}"))
+            .key(format!("subagents-{id}"))
+            .font(LABEL)
+            .color(color)
+            .max_lines(1)
+            .shrink()
+            .role("img")
+            .label(label)
+    }));
     let r = r.children(confirming.then(|| crate::archive::confirm_chip(p, &id).transition(fade(rm))));
     nav_ring(s, p, &id, r)
 }
@@ -791,6 +804,30 @@ mod tests {
         assert!(lineage_bar(&s, &pal, false).is_some());
         s.active = Some("ses_root".into());
         assert!(lineage_bar(&s, &pal, false).is_none());
+    }
+
+    fn has_key(el: &El, key: &str) -> bool {
+        el.key_ref() == Some(key) || el.children.iter().any(|child| has_key(child, key))
+    }
+
+    #[test]
+    fn session_row_shows_running_subagent_count() {
+        let mut s = app();
+        let root = push(&mut s, serde_json::json!({
+            "id": "ses_root", "title": "Root",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        let child = push(&mut s, serde_json::json!({
+            "id": "ses_child", "title": "Child", "parentID": "ses_root",
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": 10 },
+        }));
+        s.children.insert("ses_root".into(), vec![child]);
+        let pal = session_view::palette::pal(true);
+        assert!(!has_key(&session_row(&s, &pal, &root, false), "subagents-ses_root"));
+        s.busy.insert("ses_child".into());
+        assert!(has_key(&session_row(&s, &pal, &root, false), "subagents-ses_root"));
     }
 
     #[test]
