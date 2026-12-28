@@ -22,6 +22,20 @@ pub enum Remove {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+pub struct AutoTags {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub threshold: f64,
+}
+
+impl Default for AutoTags {
+    fn default() -> Self {
+        Self { enabled: true, model: None, threshold: 0.5 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub server: Option<String>,
     pub password: Option<String>,
@@ -41,6 +55,7 @@ pub struct Config {
     pub detail: String,
     pub timeline: std::collections::HashMap<String, String>,
     pub keys: crate::keymap::Overrides,
+    pub auto_tags: AutoTags,
 }
 
 impl Default for Config {
@@ -64,6 +79,7 @@ impl Default for Config {
             detail: "compact".into(),
             timeline: Default::default(),
             keys: Default::default(),
+            auto_tags: AutoTags::default(),
         }
     }
 }

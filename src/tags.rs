@@ -39,11 +39,11 @@ pub fn value(tag: &str) -> Option<&str> {
     tag.split_once('=').map(|(_, v)| v)
 }
 
-fn structural(tag: &str) -> bool {
+pub fn structural(tag: &str) -> bool {
     matches!(key(tag), "workspace" | "parent" | "swept")
 }
 
-fn selectable(tag: &str) -> bool {
+pub fn selectable(tag: &str) -> bool {
     !matches!(key(tag), ARCHIVED | VOICE)
 }
 

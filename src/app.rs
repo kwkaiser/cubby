@@ -107,6 +107,7 @@ pub struct App {
     pub pair: Option<crate::remote::PairDialog>,
     pub servers_dialog: Option<crate::remote::ServersDialog>,
     pub tags: crate::tags::Tags,
+    pub auto_tags: crate::autotag::State,
     pub children: HashMap<String, Vec<SessionInfo>>,
     pub children_asked: HashSet<String>,
     pub nav: Option<String>,
@@ -199,6 +200,7 @@ impl App {
             pair: None,
             servers_dialog: None,
             tags,
+            auto_tags: Default::default(),
             children: HashMap::new(),
             children_asked: HashSet::new(),
             nav: None,
@@ -415,6 +417,7 @@ impl App {
             list.retain(|s| &*s.id != id);
         }
         self.tags.forget(id);
+        self.auto_tags.forget(id);
         self.save_tags();
         self.transcripts.remove(id);
         self.drafts.remove(id);
@@ -478,6 +481,8 @@ impl App {
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);
         let draft_key = self.active.is_none().then(|| self.draft_key());
+        let first_message = raw.trim().to_owned();
+        let preferred_provider = prompt.model.as_ref().map(|model| model.provider.clone());
         let session = match self.active.clone() {
             Some(session) => {
                 self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
@@ -488,6 +493,7 @@ impl App {
                 self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
                 self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
                 self.active = Some(session.clone());
+                crate::autotag::start(self, &session, &first_message, preferred_provider.as_deref());
                 session
             }
         };
