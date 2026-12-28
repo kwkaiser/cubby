@@ -348,6 +348,12 @@ fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.instant();
             crate::term::send_leader(s, ev, tx)
         }
+        Walk::Done("dictate") => {
+            s.strokes.clear();
+            tx.animated();
+            crate::dictation::leader(s, ev, tx);
+            true
+        }
         Walk::Done(id) => {
             s.strokes.clear();
             tx.animated();

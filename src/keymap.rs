@@ -61,12 +61,12 @@ pub const ACTIONS: &[Action] = &[
     act(Global, "leader", &["ctrl+a"], "leader"),
     act(Global, "new-session", &["mod+n"], "new session"),
     act(Global, "review", &["mod+shift+r"], "review panel"),
-    act(Global, "dictate", &["mod+shift+m"], "dictate (hold to talk)"),
     act(Global, "zoom-in", &["mod+=", "mod+plus"], "zoom in"),
     act(Global, "zoom-out", &["mod+minus"], "zoom out"),
     act(Global, "zoom-reset", &["mod+0"], "reset zoom"),
     act(Leader, "navigate", &["w"], "navigation mode"),
     act(Leader, "new-session", &["n"], "new session"),
+    act(Leader, "dictate", &["M"], "dictate (hold to talk)"),
     act(Leader, "new-session-in-directory", &["C"], "new session in directory"),
     act(Leader, "tags", &["t"], "tags"),
     act(Leader, "archive", &["h"], "archive / restore session"),
@@ -393,6 +393,7 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("t", false)]), Walk::Done("tag-filter")));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("z", false)]), Walk::Miss));
+        assert!(matches!(k.walk(Scope::Leader, &[text("M", true)]), Walk::Done("dictate")));
     }
 
     #[test]

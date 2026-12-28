@@ -115,8 +115,8 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
   the vim-mode plugin uses.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in wyrda.
-- **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `mod+shift+m`
-  (`dictate` under `[keys.global]`) toggles it, or talks while held; without Hex the mic is hidden.
+- **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
+  (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
 
 ## Configuration
 

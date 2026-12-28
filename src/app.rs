@@ -90,6 +90,7 @@ pub struct App {
     pub plugin_dialog: Option<(String, serde_json::Value)>,
     pub composer_mode: Option<String>,
     pub dictation: opencode_feature_dictation::Dictation,
+    pub leader_dictate: bool,
     pub blurred: bool,
     pub dark: bool,
     pub dark_seen: std::cell::Cell<bool>,
@@ -181,6 +182,7 @@ impl App {
             plugin_dialog: None,
             composer_mode: None,
             dictation: Default::default(),
+            leader_dictate: false,
             blurred: false,
             dark: true,
             dark_seen: std::cell::Cell::new(true),
@@ -475,6 +477,7 @@ impl App {
         crate::suggest::command(self, &mut prompt);
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);
+        let draft_key = self.active.is_none().then(|| self.draft_key());
         let session = match self.active.clone() {
             Some(session) => {
                 self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
@@ -493,7 +496,9 @@ impl App {
         }
         self.busy.insert(session.clone());
         self.drafts.remove(&session);
-        self.drafts.remove(DRAFT_KEY);
+        if let Some(key) = draft_key {
+            self.drafts.remove(&key);
+        }
         let focused = self.edit.focused;
         self.edit = TextEdit::new("");
         self.edit.focused = focused;
@@ -956,6 +961,19 @@ mod tests {
         type_text(&mut s, "draft for a");
         let mut tx = Tx::default();
         s.new_session(&mut tx);
+        assert_eq!(s.active, None);
+        assert_eq!(s.edit.text, "");
+        s.open_session("ses_a", &mut tx);
+        assert_eq!(s.edit.text, "draft for a");
+    }
+
+    #[test]
+    fn new_session_in_directory_keeps_the_active_session_draft() {
+        let mut s = app(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        type_text(&mut s, "draft for a");
+        let mut tx = Tx::default();
+        s.new_session_in(Some("/tmp".into()), &mut tx);
         assert_eq!(s.active, None);
         assert_eq!(s.edit.text, "");
         s.open_session("ses_a", &mut tx);

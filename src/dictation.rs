@@ -13,6 +13,13 @@ use crate::keymap::Scope;
 
 pub use dictation::{cancel, dismiss_error, key, key_up, overlay, poll, preview, toolbar};
 
+pub fn leader(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.leader_dictate = true;
+    let took = key(s, ev, tx);
+    s.leader_dictate = false;
+    took
+}
+
 pub fn submit(s: &mut App, tx: &mut Tx) -> bool {
     dictation::submit(s, SubmitKind::Default, tx)
 }
@@ -148,7 +155,10 @@ impl DictationHost for App {
     }
 
     fn dictate_bind_key(&self, ev: &KeyEvent, tx: &Tx) -> Option<HoldKey> {
-        let chord = self.keys.chords(Scope::Global, "dictate").find(|c| c.matches_tx(ev, tx))?;
+        if !self.leader_dictate && !(tx.key_repeat() && self.dictation.active()) {
+            return None;
+        }
+        let chord = self.keys.chords(Scope::Leader, "dictate").find(|c| c.matches_tx(ev, tx))?;
         if !self.dictation.active() && !self.composer_visible() {
             return None;
         }
@@ -156,11 +166,10 @@ impl DictationHost for App {
     }
 
     fn dictate_keycaps(&self) -> Vec<String> {
-        self.keys
-            .chords(Scope::Global, "dictate")
-            .next()
-            .map(|c| opencode_ui::keymap::sequence::caps(&[c]))
-            .unwrap_or_default()
+        let Some(key) = self.keys.chords(Scope::Leader, "dictate").next() else { return Vec::new() };
+        let leader = self.keys.chords(Scope::Global, "leader").next();
+        let strokes: Vec<_> = leader.into_iter().chain(std::iter::once(key)).collect();
+        opencode_ui::keymap::sequence::caps(&strokes)
     }
 
     fn dictation_notice_anchor(&self) -> &'static str {
