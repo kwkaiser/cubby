@@ -94,12 +94,7 @@ pub fn active_task(s: &App) -> Option<TaskContext> {
     }
     let id = s.active.as_deref()?;
     let dir = s.session(id).map(|i| i.directory.to_string()).filter(|dir| !dir.is_empty())?;
-    if let Some(task) = task_for_dir(&dir) {
-        return Some(task);
-    }
-    let root = tmt_root()?;
-    let task = task_for_session(&root, Path::new(&dir))?;
-    context_for_task(&task)
+    task_for_dir(&dir)
 }
 
 pub fn recent_worktree(s: &App) -> Option<String> {
@@ -468,10 +463,35 @@ mod tests {
         })));
         s.active = Some("ses_a".into());
         assert_eq!(associated_task(&s).map(|t| t.topic), Some("old".to_owned()));
+        assert_eq!(active_task(&s).map(|t| t.topic), Some("old".to_owned()));
         assert_eq!(recent_worktree(&s).as_deref(), Some(old_wt.to_string_lossy().as_ref()));
         assert!(new_wt.exists());
         s.tags.set_task("ses_a", None);
         assert_eq!(associated_task(&s), None);
+        assert_eq!(active_task(&s), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_containing_session_directory_is_active_without_association() {
+        let root = temp_root();
+        let base = root.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let task_dir = root.join("a").join("inside");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join(".tmt"), format!("topic=inside\nbase={}\nbranch=u/me/inside-1\n", base.display())).unwrap();
+        let wt = worktree(&task_dir, "repo");
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
+            "id": "ses_a",
+            "title": "A",
+            "location": { "directory": wt },
+            "time": { "created": 1, "updated": 100 },
+        })));
+        s.active = Some("ses_a".into());
+        assert_eq!(active_task(&s).map(|t| t.topic), Some("inside".to_owned()));
         let _ = fs::remove_dir_all(&root);
     }
 

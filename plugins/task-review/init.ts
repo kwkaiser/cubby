@@ -445,7 +445,10 @@ export default plugin.defineWindow((ctx) => {
         if (!task || task.worktrees.length === 0) {
             st.worktrees = [];
             st.loadedKey = "";
+            st.loadingKey = "";
+            st.loading = false;
             st.signature = "";
+            st.error = "";
             st.editing = null;
             st.selected = null;
             return;
@@ -453,6 +456,10 @@ export default plugin.defineWindow((ctx) => {
         const key = taskKey(task, st.mode);
         if (st.loadedKey === key) return;
         if (st.loadingKey === key) return;
+        st.worktrees = [];
+        st.selected = null;
+        st.editing = null;
+        st.signature = "";
         st.loadingKey = key;
         st.loading = true;
         st.error = "";
@@ -471,6 +478,9 @@ export default plugin.defineWindow((ctx) => {
             st.loading = false;
             st.loadingKey = "";
             st.loadedKey = key;
+            st.worktrees = [];
+            st.selected = null;
+            st.signature = "";
             st.error = String(e);
         }
         fire();
@@ -480,16 +490,20 @@ export default plugin.defineWindow((ctx) => {
         if (pollBusy || st.loading) return;
         const mode = st.mode;
         const key = taskKey(task, mode);
+        if (st.loadedKey !== key) return;
         pollBusy = true;
         try {
             const res = await native.review(task.worktrees.map((w) => w.path), mode);
             if (st.mode !== mode) return;
+            if (st.loadingKey !== "") return;
+            const live = native.state().task || null;
+            if (!live || taskKey(live, st.mode) !== key) return;
+            if (st.loadedKey !== key) return;
             const next = buildWorktrees(task, res);
             const signature = worktreesSignature(next);
             if (signature === st.signature) return;
             applyWorktrees(next);
             st.signature = signature;
-            st.loadedKey = key;
             st.error = "";
             fire();
         } catch {
