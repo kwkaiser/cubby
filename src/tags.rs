@@ -18,6 +18,7 @@ pub const WORKSPACE: &str = "workspace";
 pub const PARENT: &str = "parent";
 pub const ARCHIVED: &str = "archived";
 pub const SWEPT: &str = "swept";
+pub const VOICE: &str = "voice";
 const ROW_H: f32 = 28.0;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -68,7 +69,7 @@ pub fn validate(raw: &str) -> Result<String, String> {
     if k.is_empty() {
         return Err("A tag needs a name before =".into());
     }
-    if k == PARENT || k == ARCHIVED {
+    if k == PARENT || k == ARCHIVED || k == VOICE {
         return Err(format!("{k} is reserved"));
     }
     if k == WORKSPACE && value(tag).is_none_or(str::is_empty) {
@@ -187,7 +188,7 @@ pub enum Kind {
 
 impl Kind {
     fn owns(self, tag: &str) -> bool {
-        !hidden(tag) && tag != ARCHIVED && (key(tag) == WORKSPACE) == (self == Kind::Workspaces)
+        !hidden(tag) && tag != ARCHIVED && tag != VOICE && (key(tag) == WORKSPACE) == (self == Kind::Workspaces)
     }
 
     fn shown(self, tag: &str) -> &str {
@@ -620,4 +621,30 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     }
     let card = card.child(list).child(row().key("tags-hints").w_full().child(el().grow(1.0)).child(text(hints).font(LABEL).color(p.faint)));
     ui::dialog("tags", p, card, Some(96.0), App::close_tag_picker)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_is_reserved_and_not_in_manual_tag_picker() {
+        assert_eq!(validate(VOICE), Err(format!("{VOICE} is reserved")));
+        assert_eq!(validate("voice=custom"), Err(format!("{VOICE} is reserved")));
+        assert!(!Kind::Tags.owns(VOICE));
+        assert!(!Kind::Workspaces.owns(VOICE));
+        assert!(Kind::Tags.owns("spike"));
+    }
+
+    #[test]
+    fn voice_tag_survives_manual_tag_edits() {
+        let mut tags = Tags::default();
+        tags.put("ses_voice", VOICE.to_owned());
+        let marked = vec!["spike".to_owned()];
+        let mut next: Vec<String> = tags.of("ses_voice").iter().filter(|t| !Kind::Tags.owns(t)).cloned().collect();
+        next.extend(marked);
+        tags.set("ses_voice", next);
+        assert_eq!(tags.of("ses_voice"), &[VOICE.to_owned(), "spike".to_owned()]);
+    }
 }

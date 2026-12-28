@@ -19,6 +19,7 @@ mod term;
 mod theme;
 mod ui;
 mod view;
+mod voice;
 mod workspace;
 
 use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};

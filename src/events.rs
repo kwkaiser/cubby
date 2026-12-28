@@ -51,12 +51,11 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             true
         }
         Incoming::Messages { session, messages } => {
-            let t = Transcript::new(session.clone(), messages);
-            s.transcripts.insert(session.clone(), t);
+            let changed = messages_loaded(s, session.clone(), messages);
             if s.active.as_deref() == Some(session.as_str()) {
                 tx.scroll_to_bottom(crate::app::scroll_key(&session));
             }
-            true
+            changed
         }
         Incoming::Children { parent, sessions } => {
             s.children.insert(parent, sessions);
@@ -155,9 +154,47 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     }
 }
 
+fn messages_loaded(s: &mut App, session: String, messages: Vec<opencode_kit::model::Message>) -> bool {
+    let t = Transcript::new(session.clone(), messages);
+    let voice = transcript_voice(&t);
+    s.transcripts.insert(session.clone(), t);
+    if voice { mark_voice(s, &session) } else { false }
+}
+
+fn transcript_voice(t: &Transcript) -> bool {
+    t.messages.iter().any(|m| match m {
+        opencode_kit::model::Message::User { text, .. } => text.with_str(crate::voice::is_delegation),
+        _ => false,
+    })
+}
+
+fn mark_voice(s: &mut App, session: &str) -> bool {
+    if session.is_empty() || s.tags.get(session, crate::tags::VOICE).is_some() {
+        return false;
+    }
+    s.tags.put(session, crate::tags::VOICE.to_owned());
+    s.save_tags();
+    true
+}
+
+fn voice_prompt(s: &mut App, session: &str, text: &str) -> bool {
+    crate::voice::is_delegation(text) && mark_voice(s, session)
+}
+
+fn prompt_text<'a>(ty: &str, data: &'a Value) -> Option<&'a str> {
+    match ty {
+        "session.prompted" | "session.user.message" => data["text"].as_str(),
+        "session.inbox.enqueued" if data["item"]["type"].as_str() == Some("user") => data["item"]["payload"]["text"].as_str(),
+        _ => None,
+    }
+}
+
 fn event(s: &mut App, ty: &str, data: &Value) -> bool {
     let session = data["sessionID"].as_str().unwrap_or("").to_owned();
     let mut changed = with_transcript(s, &session, |t, now| t.apply(ty, data, now));
+    if let Some(text) = prompt_text(ty, data) {
+        changed |= voice_prompt(s, &session, text);
+    }
     changed |= s.pending_event(ty, data);
     changed |= crate::review::note_event(s, ty, data);
     match ty {
@@ -201,4 +238,105 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         _ => {}
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app() -> App {
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s
+    }
+
+    fn delegation(instruction: &str) -> String {
+        format!("Voice delegation. Header.\n{}", json!({ "instruction": instruction, "transcript_delta": [] }))
+    }
+
+    #[test]
+    fn prompted_voice_delegation_tags_session() {
+        let mut s = app();
+        let data = json!({
+            "sessionID": "ses_voice",
+            "messageID": "msg_1",
+            "text": delegation("Check the upload test."),
+        });
+        assert!(event(&mut s, "session.prompted", &data));
+        assert!(s.tags.of("ses_voice").iter().any(|t| t == crate::tags::VOICE));
+    }
+
+    #[test]
+    fn enqueued_voice_delegation_tags_session() {
+        let mut s = app();
+        let data = json!({
+            "sessionID": "ses_voice",
+            "inboxID": "msg_1",
+            "item": {
+                "type": "user",
+                "delivery": "steer",
+                "payload": { "text": delegation("Check the upload test.") },
+            },
+        });
+        assert!(event(&mut s, "session.inbox.enqueued", &data));
+        assert_eq!(s.tags.get("ses_voice", crate::tags::VOICE), Some(""));
+    }
+
+    #[test]
+    fn normal_prompt_does_not_tag_session() {
+        let mut s = app();
+        let data = json!({
+            "sessionID": "ses_typed",
+            "inboxID": "msg_1",
+            "item": {
+                "type": "user",
+                "delivery": "steer",
+                "payload": { "text": "What does a Voice delegation. prompt look like?" },
+            },
+        });
+        event(&mut s, "session.inbox.enqueued", &data);
+        let data = json!({
+            "sessionID": "ses_typed",
+            "messageID": "msg_2",
+            "text": "A normal typed prompt",
+        });
+        event(&mut s, "session.prompted", &data);
+        assert!(s.tags.of("ses_typed").is_empty());
+    }
+
+    #[test]
+    fn loaded_transcript_tags_voice_delegated_session() {
+        let mut s = app();
+        let now = s.now_ms();
+        let page = json!({ "data": [
+            { "id": "msg_1", "type": "user", "time": { "created": now - 1000 }, "text": delegation("Check the upload test.") },
+            { "id": "msg_2", "type": "assistant", "time": { "created": now }, "content": [] },
+        ] });
+        let messages = opencode_kit::model::parse_messages(&page);
+        assert!(messages_loaded(&mut s, "ses_voice".into(), messages));
+        assert_eq!(s.tags.get("ses_voice", crate::tags::VOICE), Some(""));
+        assert!(s.transcripts.contains_key("ses_voice"));
+    }
+
+    #[test]
+    fn loaded_normal_transcript_does_not_tag_session() {
+        let mut s = app();
+        let now = s.now_ms();
+        let page = json!({ "data": [
+            { "id": "msg_1", "type": "user", "time": { "created": now - 1000 }, "text": "A normal typed prompt" },
+        ] });
+        let messages = opencode_kit::model::parse_messages(&page);
+        assert!(!messages_loaded(&mut s, "ses_typed".into(), messages));
+        assert!(s.tags.of("ses_typed").is_empty());
+    }
+
+    #[test]
+    fn tagging_is_idempotent() {
+        let mut s = app();
+        assert!(voice_prompt(&mut s, "ses_voice", &delegation("First")));
+        assert!(!voice_prompt(&mut s, "ses_voice", &delegation("Continued")));
+        assert_eq!(s.tags.of("ses_voice"), &[crate::tags::VOICE.to_owned()]);
+    }
 }
