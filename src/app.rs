@@ -678,6 +678,9 @@ impl TimelineHost for App {
         self.ensure_child_session(parent, child, title, agent);
         self.open_session(child, tx);
     }
+    fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        let _ = tx.open_url_redacted(url);
+    }
     session_view::delegate_view_state!(view);
 }
 
