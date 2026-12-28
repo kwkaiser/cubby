@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
 
 use opencode_kit::client::Server;
+use opencode_kit::wire_error::WireError;
 use serde_json::{Map, Value, json};
 
 use crate::app::App;
@@ -10,6 +12,14 @@ use crate::tags;
 
 const MAX_MESSAGE_CHARS: usize = 4000;
 const DEFAULT_THRESHOLD: f64 = 0.5;
+const DECISIONS_PATH: &str = "/api/experimental/generate/decisions";
+const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+];
 
 #[derive(Default)]
 pub struct State {
@@ -115,6 +125,10 @@ fn apply(s: &mut App, session: &str, picked: Vec<String>) -> bool {
     added
 }
 
+fn retryable(error: &WireError) -> bool {
+    matches!(error.status(), Some(404) | Some(500..=599)) || error.transient()
+}
+
 async fn classify(
     server: &Server,
     cfg: &AutoTags,
@@ -122,27 +136,82 @@ async fn classify(
     candidates: &[String],
     preferred_provider: Option<&str>,
 ) -> Vec<String> {
+    classify_with_delays(server, cfg, text, candidates, preferred_provider, &RETRY_DELAYS).await
+}
+
+async fn classify_with_delays(
+    server: &Server,
+    cfg: &AutoTags,
+    text: &str,
+    candidates: &[String],
+    preferred_provider: Option<&str>,
+    delays: &[Duration],
+) -> Vec<String> {
     let model = match cfg.model.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
         Some(raw) => match parse_model(raw) {
             Some(model) => model,
-            None => return Vec::new(),
+            None => {
+                eprintln!("cubby: auto-tags: invalid decision model {raw:?}");
+                return Vec::new();
+            }
         },
-        None => match pick_model(server, preferred_provider).await {
+        None => match pick_model(server, preferred_provider, delays).await {
             Some(model) => model,
             None => return Vec::new(),
         },
     };
     let body = request_body(&model, text, candidates);
-    let Ok(response) = server.write("POST", "/api/experimental/generate/decisions", Some(body)).await else {
-        return Vec::new();
+    let mut retries = 0;
+    let response = loop {
+        match server.write("POST", DECISIONS_PATH, Some(body.clone())).await {
+            Ok(response) => break response,
+            Err(error) if retries < delays.len() && retryable(&error) => {
+                opencode_kit::async_task::sleep_async(delays[retries]).await;
+                retries += 1;
+            }
+            Err(error) => {
+                eprintln!("cubby: auto-tags: decision request failed after {} attempt(s): {error}", retries + 1);
+                return Vec::new();
+            }
+        }
     };
+    let data = response.get("data").unwrap_or(&response);
+    if data.get("answers").and_then(Value::as_array).is_none() {
+        eprintln!("cubby: auto-tags: decision response had no answers");
+        return Vec::new();
+    }
     parse_answers(&response, threshold(cfg.threshold), candidates)
 }
 
-async fn pick_model(server: &Server, preferred_provider: Option<&str>) -> Option<DecisionModel> {
-    let response = server.get("/api/model?types=decision").await.ok()?;
+async fn pick_model(
+    server: &Server,
+    preferred_provider: Option<&str>,
+    delays: &[Duration],
+) -> Option<DecisionModel> {
+    let mut retries = 0;
+    let response = loop {
+        match server.get("/api/model?types=decision").await {
+            Ok(response) => break response,
+            Err(error) if retries < delays.len() && retryable(&error) => {
+                opencode_kit::async_task::sleep_async(delays[retries]).await;
+                retries += 1;
+            }
+            Err(error) => {
+                eprintln!("cubby: auto-tags: couldn't list decision models after {} attempt(s): {error}", retries + 1);
+                return None;
+            }
+        }
+    };
     let data = response.get("data").unwrap_or(&response);
-    let models: Vec<DecisionModel> = data.as_array()?.iter().filter_map(parse_model_info).collect();
+    let Some(rows) = data.as_array() else {
+        eprintln!("cubby: auto-tags: model list response had an unexpected shape");
+        return None;
+    };
+    let models: Vec<DecisionModel> = rows.iter().filter_map(parse_model_info).collect();
+    if models.is_empty() {
+        eprintln!("cubby: auto-tags: no decision model available");
+        return None;
+    }
     if let Some(provider) = preferred_provider
         && let Some(model) = models.iter().find(|model| model.provider == provider)
     {
@@ -357,6 +426,137 @@ mod tests {
         assert!(apply(&mut s, "ses_new", vec!["spike".to_owned(), "removed".to_owned()]));
         assert_eq!(s.tags.of("ses_new"), &["spike".to_owned()]);
         assert!(!apply(&mut s, "ses_new", vec!["removed".to_owned()]));
+    }
+
+    fn mock_server(statuses: Vec<u16>) -> (Server, Receiver<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for status in statuses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking");
+                stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                tx.send(String::from_utf8_lossy(&buf).into_owned()).ok();
+                let body = if status == 200 {
+                    r#"{"data":{"answers":[{"type":"predicate","name":"tag_0","probability":0.9}]}}"#
+                } else {
+                    r#"{"error":{"message":"cold boot"}}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    if status == 200 { "OK" } else { "Error" },
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+                stream.flush().expect("flush");
+            }
+        });
+        (Server::anonymous(&format!("http://{addr}")), rx)
+    }
+
+    #[test]
+    fn retries_transient_decision_errors_until_success() {
+        let (server, requests) = mock_server(vec![404, 503, 200]);
+        let cfg = AutoTags { model: Some("openrouter/decision-model".into()), ..default_cfg() };
+        let candidates = vec!["spike".to_owned()];
+        let picked = opencode_kit::async_task::block_on_fast(classify_with_delays(
+            &server,
+            &cfg,
+            "Fix the flaky deploy",
+            &candidates,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+        ));
+        assert_eq!(picked, vec!["spike".to_owned()]);
+        let requests: Vec<String> = requests.try_iter().collect();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert!(request.starts_with("POST /api/experimental/generate/decisions HTTP/1.1"));
+            assert!(request.contains(r#""providerID":"openrouter""#));
+            assert!(request.contains(r#""id":"decision-model""#));
+        }
+    }
+
+    #[test]
+    fn persistent_decision_errors_exhaust_retries_and_leave_session_untagged() {
+        let (server, requests) = mock_server(vec![404, 500, 503, 404]);
+        let cfg = AutoTags { model: Some("openrouter/decision-model".into()), ..default_cfg() };
+        let candidates = vec!["spike".to_owned()];
+        let picked = opencode_kit::async_task::block_on_fast(classify_with_delays(
+            &server,
+            &cfg,
+            "Fix the flaky deploy",
+            &candidates,
+            None,
+            &[Duration::ZERO, Duration::ZERO, Duration::ZERO],
+        ));
+        assert!(picked.is_empty());
+        assert_eq!(requests.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn non_transient_decision_errors_are_not_retried() {
+        let (server, requests) = mock_server(vec![400]);
+        let cfg = AutoTags { model: Some("openrouter/decision-model".into()), ..default_cfg() };
+        let candidates = vec!["spike".to_owned()];
+        let picked = opencode_kit::async_task::block_on_fast(classify_with_delays(
+            &server,
+            &cfg,
+            "Fix the flaky deploy",
+            &candidates,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+        ));
+        assert!(picked.is_empty());
+        assert_eq!(requests.try_iter().count(), 1);
     }
 
     #[test]

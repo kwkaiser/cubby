@@ -72,7 +72,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .children(tag_rail(s, p))
+                    .child(tag_rail(s, p))
                     .child(body(s, p, cx, rm)),
             );
         let side = drawer(s, p, rm, shown);
@@ -635,12 +635,8 @@ fn rail_tags(s: &App) -> Vec<String> {
     labels
 }
 
-fn tag_rail(s: &App, p: &Pal) -> Option<El> {
-    let labels = rail_tags(s);
-    if labels.is_empty() {
-        return None;
-    }
-    let items: Vec<El> = labels
+fn tag_rail(s: &App, p: &Pal) -> El {
+    let items: Vec<El> = rail_tags(s)
         .into_iter()
         .map(|label| text(label).font(LABEL).color(p.muted).max_lines(1).shrink().min_w(0.0))
         .collect();
@@ -652,15 +648,13 @@ fn tag_rail(s: &App, p: &Pal) -> Option<El> {
         .gap(4.0)
         .scroll(rune::ScrollSpec { stick_bottom: false })
         .children(items);
-    Some(
-        col()
-            .key("tag-rail")
-            .w(TAG_RAIL_W)
-            .h_full()
-            .pt(12.0)
-            .px(12.0)
-            .child(list),
-    )
+    col()
+        .key("tag-rail")
+        .w(TAG_RAIL_W)
+        .h_full()
+        .pt(12.0)
+        .px(12.0)
+        .child(list)
 }
 
 fn state_dot(p: &Pal, key: String, state: Option<crate::app::AgentState>, rm: bool) -> El {
@@ -741,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn tag_rail_shows_only_active_session_tags() {
+    fn tag_rail_shows_only_active_session_tags_and_keeps_its_width() {
         let mut s = app();
         s.tags.put("ses_a", "spike".into());
         s.tags.put("ses_b", "zebra".into());
@@ -750,10 +744,14 @@ mod tests {
         s.active = Some("ses_b".into());
         assert_eq!(rail_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned(), "#zebra".to_owned()]);
         let pal = session_view::palette::pal(true);
-        assert!(tag_rail(&s, &pal).is_some());
+        let tagged = tag_rail(&s, &pal);
+        assert_eq!(tagged.key_ref(), Some("tag-rail"));
         s.active = Some("ses_c".into());
         assert!(rail_tags(&s).is_empty());
-        assert!(tag_rail(&s, &pal).is_none());
+        let empty = tag_rail(&s, &pal);
+        assert_eq!(empty.key_ref(), Some("tag-rail"));
+        assert_eq!(empty.style, tagged.style);
+        assert_eq!(empty.children.len(), 1);
     }
 
     #[test]
