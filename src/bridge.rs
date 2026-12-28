@@ -250,6 +250,7 @@ impl App {
                 "closePanel" => {
                     self.panel = None;
                     self.plugin_field.focused = false;
+                    self.plugin_field_normal = false;
                 }
                 "openDialog" => self.plugin_dialog = Some((format!("{}:{}", a.plugin, s("id").unwrap_or_default()), a.data.get("data").cloned().unwrap_or(Value::Null))),
                 "closeDialog" => self.plugin_dialog = None,
@@ -287,11 +288,24 @@ impl App {
                 "pluginField" => {
                     let text = s("text").unwrap_or_default();
                     let focus = a.data.get("focus").and_then(Value::as_bool).unwrap_or(true);
+                    let sel_anchor = a.data.get("selAnchor").and_then(Value::as_u64);
+                    let sel_focus = a.data.get("selFocus").and_then(Value::as_u64);
                     self.plugin_field = rune::TextEdit::new(&text);
                     self.plugin_field.focused = focus;
-                    self.plugin_field.set_caret(text.len());
+                    if let (Some(anchor), Some(focus)) = (sel_anchor, sel_focus) {
+                        let (anchor, focus) = (byte(&text, anchor as usize), byte(&text, focus as usize));
+                        self.plugin_field.set_selection(anchor, focus);
+                    } else {
+                        self.plugin_field.set_caret(text.len());
+                    }
                 }
-                "pluginFieldBlur" => self.plugin_field.focused = false,
+                "pluginFieldMode" => {
+                    self.plugin_field_normal = a.data.get("normal").and_then(Value::as_bool).unwrap_or(false);
+                }
+                "pluginFieldBlur" => {
+                    self.plugin_field.focused = false;
+                    self.plugin_field_normal = false;
+                }
                 "blurComposer" => self.edit.focused = false,
                 "refreshTask" => *self.plugin_task.borrow_mut() = None,
                 "send" => {

@@ -72,6 +72,32 @@ pub fn markdown(a: &mut NodeArgs) -> Result<El, String> {
     Ok(render(&p, &source, ink, width, font, selectable, streaming))
 }
 
+fn handled_name(ev: &KeyEvent) -> Option<String> {
+    let name = match &ev.key {
+        Key::Text(t) => t.clone(),
+        Key::Command(c) => c.to_string(),
+        Key::Enter => "Enter".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Left => "ArrowLeft".into(),
+        Key::Right => "ArrowRight".into(),
+        Key::Up => "ArrowUp".into(),
+        Key::Down => "ArrowDown".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::Escape => "Escape".into(),
+        Key::Tab => "Tab".into(),
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn is_modal_marker(name: &str) -> bool {
+    matches!(name, "Any" | "*" | "Vim")
+}
+
 fn handed_key(name: &str, ev: &KeyEvent) -> bool {
     let text_match = |want: &str| match &ev.key {
         Key::Text(t) => t.eq_ignore_ascii_case(want),
@@ -81,11 +107,22 @@ fn handed_key(name: &str, ev: &KeyEvent) -> bool {
     match name {
         "Escape" | "Esc" => ev.key == Key::Escape && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd,
         "Enter" | "Return" => ev.key == Key::Enter && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift,
-        "Mod+Enter" => ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt,
+        "Mod+Enter" => ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.shift && !ev.mods.alt,
         "Ctrl+Enter" => ev.key == Key::Enter && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt,
-        "Alt+Enter" => ev.key == Key::Enter && ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl,
-        "Mod+S" => (ev.mods.cmd || ev.key == Key::Command('s')) && text_match("s"),
+        "Alt+Enter" => ev.key == Key::Enter && ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd,
+        "Mod+S" => (ev.mods.cmd || ev.mods.ctrl || ev.key == Key::Command('s')) && text_match("s"),
         _ => false,
+    }
+}
+
+fn utf16(text: &str, byte: usize) -> usize {
+    text.get(..byte.min(text.len())).map_or(0, |s| s.encode_utf16().count())
+}
+
+fn field_keys(a: &NodeArgs) -> Vec<String> {
+    match a.data("keys") {
+        Some(Data::List(list)) => list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -112,10 +149,9 @@ pub fn field(a: &mut NodeArgs) -> Result<El, String> {
     if multiline {
         input = input.return_inserts_newline(true).line_home_end(true);
     }
-    let keys: Vec<String> = match a.data("keys") {
-        Some(Data::List(list)) => list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
-        _ => Vec::new(),
-    };
+    let keys = field_keys(a);
+    let modal = keys.iter().any(|name| is_modal_marker(name));
+    let keys: Vec<String> = keys.into_iter().filter(|name| !is_modal_marker(name)).collect();
     let on_submit = a.press_later("onSubmit");
     let on_key = a.press_later("onKey");
     if !read_only {
@@ -124,13 +160,38 @@ pub fn field(a: &mut NodeArgs) -> Result<El, String> {
             input = input.on_submit(move |app: &mut App, tx: &mut Tx| {
                 let text = app.plugin_field.text.clone();
                 press.run(app, tx, vec![("text", Data::String(text))]);
+                let _ = app.apply_plugin_actions(tx);
             });
         }
-        if !keys.is_empty() && let Some(press) = on_key {
+        if (!keys.is_empty() || modal) && let Some(press) = on_key {
             input = input.on_input_key(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-                let Some(name) = keys.iter().find(|name| handed_key(name, ev)) else { return false };
+                if matches!(ev.key, Key::Modifier { .. }) {
+                    return false;
+                }
+                let name = if modal && app.plugin_field_normal {
+                    handled_name(ev).unwrap_or_default()
+                } else {
+                    let Some(name) = keys.iter().find(|name| handed_key(name, ev)) else { return false };
+                    name.clone()
+                };
                 let text = app.plugin_field.text.clone();
-                press.run(app, tx, vec![("keyName", Data::String(name.clone())), ("text", Data::String(text))]);
+                let anchor = utf16(&text, app.plugin_field.anchor);
+                let focus = utf16(&text, app.plugin_field.focus);
+                press.run(
+                    app,
+                    tx,
+                    vec![
+                        ("keyName", Data::String(name)),
+                        ("text", Data::String(text)),
+                        ("shift", Data::Bool(ev.mods.shift)),
+                        ("ctrl", Data::Bool(ev.mods.ctrl)),
+                        ("alt", Data::Bool(ev.mods.alt)),
+                        ("meta", Data::Bool(ev.mods.cmd || ev.mods.logo)),
+                        ("selAnchor", Data::Number(anchor as f64)),
+                        ("selFocus", Data::Number(focus as f64)),
+                    ],
+                );
+                let _ = app.apply_plugin_actions(tx);
                 true
             });
         }
