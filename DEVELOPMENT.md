@@ -109,7 +109,7 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   (provider-reported when the provider returns a charge, as OpenRouter does); for matching
   presets the page also shows the active OpenRouter key's reported daily, weekly, monthly or
   lifetime usage from `/api/v1/key` and calls out spend not attributable to sessions in the
-  server's database.
+  server's database. The view refreshes in the background every three seconds.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
   `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be

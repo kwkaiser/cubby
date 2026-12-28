@@ -12,7 +12,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_ui::style::{H1, UI_SMALL};
 use opencode_ui::widgets::{BODY_MED, LABEL};
 use rune::{Cursor, El, Key, KeyEvent, LocalTime, Mods, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_theme_opencode::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE, GLOBE, RESET, WINDOW_ANALYTICS};
+use rune_theme_opencode::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE, GLOBE, WINDOW_ANALYTICS};
 use serde::Deserialize;
 use session_view::palette::Pal;
 
@@ -24,7 +24,7 @@ const HOUR_MS: i64 = 3_600_000;
 const CHART_H: f32 = 168.0;
 const MAX_GROUPS: usize = 80;
 const WORKERS: usize = 4;
-const REFRESH_AFTER_MS: i64 = 60_000;
+const REFRESH_EVERY_MS: i64 = 3_000;
 const VALUE: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0);
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -259,6 +259,7 @@ pub struct Costs {
     pub revision: u64,
     pub anchor_now: i64,
     pub loaded_at: i64,
+    pub last_attempt: i64,
     pub preset: RangePreset,
     pub window: Option<Window>,
     pub bucket: BucketChoice,
@@ -284,6 +285,7 @@ impl Default for Costs {
             revision: 0,
             anchor_now: 0,
             loaded_at: 0,
+            last_attempt: 0,
             preset: RangePreset::Month,
             window: None,
             bucket: BucketChoice::Auto,
@@ -360,7 +362,40 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if s.costs.open && !s.costs.demo && !s.costs.loading && s.costs.rx.is_none() && s.link().is_some() {
+        let now = App::now_ms(s);
+        let due = s.costs.last_attempt.saturating_add(REFRESH_EVERY_MS);
+        if now >= due {
+            s.start_cost_load(tx);
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis((due - now).max(1) as u64));
+        }
+    }
     changed
+}
+
+fn session_job_needed(known: Option<(f64, i64)>, info: &SessionInfo) -> bool {
+    if !(info.cost.is_finite() && info.cost > 0.0) {
+        return false;
+    }
+    match known {
+        Some((cost, updated)) => (cost - info.cost).abs() > 1e-9 || updated != info.updated.max(info.created),
+        None => true,
+    }
+}
+
+fn provisional_event(info: &SessionInfo, anchor: i64) -> CostEvent {
+    let model = info.model.as_deref();
+    let at = info.updated.max(info.created);
+    let at = if at > 0 { at } else { anchor };
+    CostEvent {
+        at,
+        cost: info.cost,
+        tokens: 0,
+        provider: model.map(|m| m.provider.clone()).unwrap_or_default(),
+        model: model.map(|m| m.id.clone()).unwrap_or_default(),
+    }
 }
 
 fn handle_msg(s: &mut App, msg: CostsMsg, tx: &mut Tx) -> bool {
@@ -369,33 +404,63 @@ fn handle_msg(s: &mut App, msg: CostsMsg, tx: &mut Tx) -> bool {
             if generation != s.costs.generation {
                 return false;
             }
-            s.costs.sessions.clear();
-            s.costs.events.clear();
-            s.costs.error = None;
-            s.costs.loaded = 0;
-            s.costs.requested = 0;
             let anchor = s.costs.anchor_now;
+            let old_ids: HashSet<String> = s.costs.sessions.keys().cloned().collect();
+            let mut next = HashMap::with_capacity(sessions.len());
+            let mut updates: Vec<(String, Option<CostEvent>)> = Vec::new();
+            let mut jobs = 0usize;
+            let mut changed = s.costs.error.take().is_some();
             for info in sessions {
                 let id = info.id.to_string();
-                if info.cost.is_finite() && info.cost > 0.0 {
-                    let model = info.model.as_deref();
-                    let at = info.updated.max(info.created);
-                    let at = if at > 0 { at } else { anchor };
-                    let event = CostEvent {
-                        at,
-                        cost: info.cost,
-                        tokens: 0,
-                        provider: model.map(|m| m.provider.clone()).unwrap_or_default(),
-                        model: model.map(|m| m.id.clone()).unwrap_or_default(),
-                    };
-                    s.costs.events.insert(id.clone(), vec![event]);
-                    s.costs.requested += 1;
+                let old = s.costs.sessions.get(&id);
+                let known = old.map(|i| (if i.cost.is_finite() { i.cost } else { 0.0 }, i.updated.max(i.created)));
+                let needed = session_job_needed(known, &info);
+                let positive = info.cost.is_finite() && info.cost > 0.0;
+                if old.is_none()
+                    || old.is_some_and(|i| {
+                        i.updated != info.updated
+                            || i.created != info.created
+                            || (i.cost - info.cost).abs() > 1e-9
+                            || i.title != info.title
+                    })
+                {
+                    changed = true;
                 }
-                s.costs.sessions.insert(id, info);
+                if needed {
+                    jobs += 1;
+                    updates.push((id.clone(), Some(provisional_event(&info, anchor))));
+                } else if !positive && old.is_some_and(|i| i.cost.is_finite() && i.cost > 0.0) {
+                    updates.push((id.clone(), None));
+                    changed = true;
+                }
+                next.insert(id, info);
             }
-            s.costs.touch();
-            tx.instant();
-            true
+            let removed: Vec<String> = old_ids.into_iter().filter(|id| !next.contains_key(id)).collect();
+            if !removed.is_empty() {
+                changed = true;
+            }
+            s.costs.sessions = next;
+            for id in removed {
+                s.costs.events.remove(&id);
+            }
+            for (id, event) in updates {
+                match event {
+                    Some(event) => {
+                        s.costs.events.insert(id, vec![event]);
+                    }
+                    None => {
+                        s.costs.events.remove(&id);
+                    }
+                }
+            }
+            s.costs.requested = jobs;
+            s.costs.loaded = 0;
+            s.costs.loading = jobs > 0;
+            if changed || jobs > 0 {
+                s.costs.touch();
+                tx.instant();
+            }
+            changed || jobs > 0
         }
         CostsMsg::Events { generation, items } => {
             if generation != s.costs.generation {
@@ -419,21 +484,36 @@ fn handle_msg(s: &mut App, msg: CostsMsg, tx: &mut Tx) -> bool {
             if generation != s.costs.generation {
                 return false;
             }
+            let changed = match (&s.costs.openrouter, &usage) {
+                (Some(a), Some(b)) => {
+                    (a.daily - b.daily).abs() > 1e-9
+                        || (a.weekly - b.weekly).abs() > 1e-9
+                        || (a.monthly - b.monthly).abs() > 1e-9
+                        || (a.lifetime - b.lifetime).abs() > 1e-9
+                }
+                (None, None) => false,
+                _ => true,
+            };
             s.costs.openrouter = usage;
-            s.costs.touch();
-            tx.instant();
-            true
+            if changed {
+                s.costs.touch();
+                tx.instant();
+            }
+            changed
         }
         CostsMsg::Finished { generation } => {
             if generation != s.costs.generation {
                 return false;
             }
+            let initial = s.costs.loaded_at == 0;
             s.costs.loading = false;
             s.costs.loaded = s.costs.requested;
             s.costs.loaded_at = App::now_ms(s);
-            s.costs.touch();
-            tx.instant();
-            true
+            if initial {
+                s.costs.touch();
+                tx.instant();
+            }
+            initial
         }
         CostsMsg::Error { generation, message } => {
             if generation != s.costs.generation {
@@ -469,7 +549,10 @@ impl App {
         if self.find.is_open() {
             crate::find::close(self, tx);
         }
-        if self.costs.loaded_at == 0 || self.now_ms() - self.costs.loaded_at > REFRESH_AFTER_MS {
+        if !self.costs.loading
+            && self.costs.rx.is_none()
+            && (self.costs.last_attempt == 0 || self.now_ms() - self.costs.last_attempt >= REFRESH_EVERY_MS)
+        {
             self.start_cost_load(tx);
         }
         tx.instant();
@@ -501,12 +584,22 @@ impl App {
         };
         self.costs.generation = self.costs.generation.wrapping_add(1);
         let generation = self.costs.generation;
+        let now = self.now_ms();
+        let initial = self.costs.loaded_at == 0;
+        let had_error = self.costs.error.take().is_some();
         self.costs.loading = true;
-        self.costs.error = None;
-        self.costs.anchor_now = self.now_ms();
+        self.costs.anchor_now = now;
+        self.costs.last_attempt = now;
         self.costs.demo = false;
-        self.costs.openrouter = None;
-        self.costs.touch();
+        if initial || had_error {
+            self.costs.touch();
+        }
+        let known: HashMap<String, (f64, i64)> = self
+            .costs
+            .sessions
+            .iter()
+            .map(|(id, info)| (id.clone(), (if info.cost.is_finite() { info.cost } else { 0.0 }, info.updated.max(info.created))))
+            .collect();
         let (tx_msg, rx) = std::sync::mpsc::channel();
         self.costs.rx = Some(rx);
         let waker = self.waker.clone();
@@ -535,7 +628,7 @@ impl App {
             };
             let jobs: Vec<FetchJob> = sessions
                 .iter()
-                .filter(|i| i.cost.is_finite() && i.cost > 0.0)
+                .filter(|i| session_job_needed(known.get(i.id.as_str()).copied(), i))
                 .map(|i| FetchJob { id: i.id.to_string(), session: i.clone() })
                 .collect();
             let _ = tx_msg.send(CostsMsg::Sessions { generation, sessions });
@@ -587,11 +680,9 @@ impl App {
                 });
             }
         });
-        tx.instant();
-    }
-
-    pub fn refresh_costs(&mut self, tx: &mut Tx) {
-        self.start_cost_load(tx);
+        if initial || had_error {
+            tx.instant();
+        }
     }
 
     pub fn costs_set_preset(&mut self, preset: RangePreset, tx: &mut Tx) {
@@ -1357,8 +1448,6 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.costs_cycle_bucket(tx);
     } else if plain("x") {
         s.costs_clear_context(tx);
-    } else if plain("r") {
-        s.refresh_costs(tx);
     }
     true
 }
@@ -1430,7 +1519,7 @@ fn chip(label: String, active: bool, p: &Pal) -> El {
 }
 
 fn header(s: &App, p: &Pal) -> El {
-    let status = if s.costs.loading {
+    let status = if s.costs.loading && s.costs.loaded_at == 0 {
         let text = if s.costs.requested > 0 {
             format!("Loading {}/{} sessions…", s.costs.loaded, s.costs.requested)
         } else {
@@ -1440,20 +1529,6 @@ fn header(s: &App, p: &Pal) -> El {
     } else {
         s.costs.error.clone()
     };
-    let refresh = row()
-        .key("costs-refresh")
-        .role("button")
-        .label("Refresh")
-        .px(8.0)
-        .h(26.0)
-        .gap(5.0)
-        .center_y()
-        .radius(6.0)
-        .hover_fill(p.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(|s: &mut App, tx: &mut Tx| s.refresh_costs(tx))
-        .child(icon(&RESET, 13.0).color(p.icon_faint))
-        .child(text("Refresh").font(LABEL).color(p.muted));
     let close = row()
         .key("costs-close")
         .role("button")
@@ -1498,7 +1573,6 @@ fn header(s: &App, p: &Pal) -> El {
                 .min_w(0.0)
         }))
         .child(el().grow(1.0))
-        .child(refresh)
         .child(close)
 }
 
@@ -1937,7 +2011,6 @@ fn hints(p: &Pal) -> El {
                 ("g", "group"),
                 ("b", "bucket"),
                 ("x", "clear filter / zoom"),
-                ("r", "refresh"),
                 ("esc", "close"),
             ]
             .into_iter()
@@ -2120,6 +2193,37 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
         });
+    }
+
+    #[test]
+    fn incremental_refresh_keeps_unchanged_events_and_refetches_changed_sessions() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.costs.generation = 1;
+        let mut info = parse_session(&serde_json::json!({
+            "id": "ses_a",
+            "title": "ses_a",
+            "cost": 1.0,
+            "location": { "directory": "/tmp" },
+            "time": { "created": 1000, "updated": 2000 },
+        }));
+        s.costs.sessions.insert("ses_a".into(), info.clone());
+        s.costs.events.insert(
+            "ses_a".into(),
+            vec![CostEvent { at: 1500, cost: 1.0, tokens: 123, provider: "p".into(), model: "m".into() }],
+        );
+        s.costs.loaded_at = 100;
+        let rev = s.costs.revision;
+        assert!(!handle_msg(&mut s, CostsMsg::Sessions { generation: 1, sessions: vec![info.clone()] }, &mut tx));
+        assert_eq!(s.costs.revision, rev);
+        assert_eq!(s.costs.events["ses_a"][0].tokens, 123);
+        assert_eq!(s.costs.requested, 0);
+        info.cost = 2.0;
+        assert!(handle_msg(&mut s, CostsMsg::Sessions { generation: 1, sessions: vec![info] }, &mut tx));
+        assert_eq!(s.costs.requested, 1);
+        assert_eq!(s.costs.events["ses_a"].len(), 1);
+        assert_eq!(s.costs.events["ses_a"][0].tokens, 0);
+        assert_eq!(s.costs.events["ses_a"][0].cost, 2.0);
     }
 
     #[test]
