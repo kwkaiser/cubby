@@ -115,12 +115,12 @@ fn fixture(s: &mut App) {
 fn steps_scene(s: &mut App) {
     let now = s.now_ms();
     let thought = "**Planning the rebuild**\n\nThe user wants the build artifacts gone and a fresh build. Before deleting anything I should check what lives under `target/` and whether any of it is checked in, because a stray `rm -rf` on a tracked directory would be destructive and hard to undo. ".repeat(4)
-        + "\n\n- list `target/`\n- run `cargo clean -p wyrda`\n- rebuild with `cargo build`\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```";
+        + "\n\n- list `target/`\n- run `cargo clean -p cubby`\n- rebuild with `cargo build`\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```";
     let page = serde_json::json!({"data": [
         {"id": "msg_u1", "type": "user", "time": {"created": now - 60_000}, "text": "Delete the build artifacts and rebuild."},
         {"id": "msg_a1", "type": "assistant", "time": {"created": now - 58_000, "completed": now - 20_000}, "content": [
             {"type": "reasoning", "text": thought, "time": {"created": now - 58_000, "completed": now - 50_000}},
-            {"type": "tool", "id": "t1", "name": "bash", "time": {"ran": now - 49_000}, "state": {"status": "completed", "input": {"command": "ls target && cargo clean -p wyrda --release 2>&1 | tail -n 5", "description": "Clean"}, "content": [{"type": "text", "text": "debug\nrelease\n     Removed 1204 files, 2.1GiB total"}]}},
+            {"type": "tool", "id": "t1", "name": "bash", "time": {"ran": now - 49_000}, "state": {"status": "completed", "input": {"command": "ls target && cargo clean -p cubby --release 2>&1 | tail -n 5", "description": "Clean"}, "content": [{"type": "text", "text": "debug\nrelease\n     Removed 1204 files, 2.1GiB total"}]}},
             {"type": "tool", "id": "t2", "name": "read", "time": {"ran": now - 40_000}, "state": {"status": "completed", "input": {"filePath": format!("{}/src/main.rs", s.directory)}, "content": [{"type": "text", "text": "use rune::Runtime;\n\nfn main() {\n    let spec = 42;\n}"}]}},
             {"type": "text", "text": "Cleaned and rebuilt."},
         ]},
@@ -232,7 +232,7 @@ fn main() {
         poll: Some(poll),
         on_key: Some(on_key),
         min_size: Some((640.0, 420.0)),
-        ..AppSpec::new("wyrda", (1280.0, 820.0), App::init, view::view)
+        ..AppSpec::new("cubby", (1280.0, 820.0), App::init, view::view)
     };
     Runtime::new(spec)
         .lazy_pua_fonts(ICON_FONTS)

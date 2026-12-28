@@ -166,6 +166,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cubby"
+version = "0.1.0"
+dependencies = [
+ "opencode-code-view",
+ "opencode-feature-composer-input",
+ "opencode-feature-connect",
+ "opencode-feature-dictation",
+ "opencode-feature-review",
+ "opencode-feature-terminal-surface",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-pickers",
+ "opencode-plugin-runtime",
+ "opencode-plugin-spec",
+ "opencode-search",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-knobs",
+ "rune-psychoscript",
+ "rune-theme-opencode",
+ "serde",
+ "serde_json",
+ "session-view",
+ "toml",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3339,34 +3367,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "wyrda"
-version = "0.1.0"
-dependencies = [
- "opencode-code-view",
- "opencode-feature-composer-input",
- "opencode-feature-connect",
- "opencode-feature-dictation",
- "opencode-feature-review",
- "opencode-feature-terminal-surface",
- "opencode-kernel",
- "opencode-kit",
- "opencode-pickers",
- "opencode-plugin-runtime",
- "opencode-plugin-spec",
- "opencode-search",
- "opencode-ui",
- "rune",
- "rune-kit-core",
- "rune-knobs",
- "rune-psychoscript",
- "rune-theme-opencode",
- "serde",
- "serde_json",
- "session-view",
- "toml",
-]
 
 [[package]]
 name = "yoke"

@@ -32,7 +32,7 @@ fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))?;
-    Some(base.join("wyrda").join("servers.toml"))
+    Some(base.join("cubby").join("servers.toml"))
 }
 
 impl Store {
@@ -94,7 +94,7 @@ pub struct ServersDialog {
 }
 
 fn fetch_pair(server: Server, waker: Option<rune::Waker>) -> Receiver<Result<PairInfo, String>> {
-    ui::background("wyrda-pair", waker, async move {
+    ui::background("cubby-pair", waker, async move {
             let info = server.get("/api/info").await.map_err(|e| format!("Couldn't read the server's addresses: {e}"))?;
             let info = ui::data(&info);
             let urls: Vec<String> = info["urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -120,7 +120,7 @@ fn fetch_pair(server: Server, waker: Option<rune::Waker>) -> Receiver<Result<Pai
 }
 
 fn redeem(link: String, waker: Option<rune::Waker>) -> Receiver<Result<Paired, String>> {
-    ui::background("wyrda-redeem", waker, async move {
+    ui::background("cubby-redeem", waker, async move {
             let parsed = opencode_kit::pairing::parse(&link).ok_or("That isn't a pairing link. It looks like https://host/auth/connect/<code>.")?;
             let token = opencode_kit::pairing::redeem(&parsed).await.map_err(|e| {
                 if e.contains("expired") { "That link has expired or was already used. Make a new pairing link on the other machine.".to_owned() } else { e }
@@ -534,5 +534,5 @@ fn servers_card(s: &App, p: &Pal, d: &ServersDialog) -> El {
     if let Some(e) = &d.error {
         c = c.child(text(e.clone()).font(LABEL).color(p.danger).wrap());
     }
-    c.child(text("Switching servers restarts wyrda.").font(LABEL).color(p.faint).wrap())
+    c.child(text("Switching servers restarts cubby.").font(LABEL).color(p.faint).wrap())
 }

@@ -1,7 +1,7 @@
 import plugin from "@opencode/plugin";
 import signals from "@rune/signal";
 import ui from "@rune/ui";
-import native from "@wyrda/native";
+import native from "@cubby/native";
 
 type Setup = { __setup(ctx: unknown): void };
 type Text = string | (() => string);
@@ -481,7 +481,7 @@ const ctx = {
     services,
     GetService(name: string) {
         const svc = (services as Record<string, unknown>)[name];
-        if (!svc) throw new Error(`wyrda does not provide the ${name} service yet`);
+        if (!svc) throw new Error(`cubby does not provide the ${name} service yet`);
         return svc;
     },
     CreateSignal() {

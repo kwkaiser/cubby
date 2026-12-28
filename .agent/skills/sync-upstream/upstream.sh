@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
-cache=${WYRDA_UPSTREAM:-${XDG_CACHE_HOME:-$HOME/.cache}/wyrda/upstream}
+cache=${CUBBY_UPSTREAM:-${XDG_CACHE_HOME:-$HOME/.cache}/cubby/upstream}
 oc=$cache/opencode
 rune=$cache/rune
 desktop=packages/desktop
@@ -71,14 +71,14 @@ cmd_report() {
   echo "opencode $old_oc -> $new_oc"
   echo "rune     $old_rune -> $new_rune"
 
-  section "linked: opencode crates in wyrda's lockfile"
+  section "linked: opencode crates in cubby's lockfile"
   log "$oc" "$old_oc" "$new_oc" $oc_dirs | tee "$tmp/linked"
   section "host only: apps/desktop, not in linked crates"
   log "$oc" "$old_oc" "$new_oc" "$desktop/apps/desktop" | grep -vxFf "$tmp/linked" | tee "$tmp/host" || true
   section "unlinked: everything else under $desktop"
   cat "$tmp/linked" "$tmp/host" >"$tmp/seen"
   log "$oc" "$old_oc" "$new_oc" "$desktop" | grep -vxFf "$tmp/seen" || true
-  section "rune crates in wyrda's lockfile"
+  section "rune crates in cubby's lockfile"
   log "$rune" "$old_rune" "$new_rune" $rune_dirs
 
   section "changed files that define host traits"
@@ -107,7 +107,7 @@ merge_context() {
       continue
     fi
     rc=0
-    git merge-file -L wyrda -L "opencode@${old_oc:0:9}" -L "opencode@${new_oc:0:9}" "$root/$ctx/$f" "$base" "$theirs" || rc=$?
+    git merge-file -L cubby -L "opencode@${old_oc:0:9}" -L "opencode@${new_oc:0:9}" "$root/$ctx/$f" "$base" "$theirs" || rc=$?
     if [ "$rc" -eq 0 ]; then echo "merged: $ctx/$f"; else echo "CONFLICT: $ctx/$f"; fi
   done
 }
@@ -138,8 +138,8 @@ cmd_bump() {
 cmd_snap() {
   local out=${1:?usage: $0 snap OUT_DIR} scene
   mkdir -p "$out"
-  for scene in $("$root/target/debug/wyrda" --list-scenes); do
-    RUNE_PERF_WARN=0 "$root/target/debug/wyrda" --scene "$scene" --snap "$out/$scene.png" --tree "$out/$scene.json" --at 1 --settle >"$out/$scene.log" 2>&1 || { cat "$out/$scene.log"; die "scene $scene failed"; }
+  for scene in $("$root/target/debug/cubby" --list-scenes); do
+    RUNE_PERF_WARN=0 "$root/target/debug/cubby" --scene "$scene" --snap "$out/$scene.png" --tree "$out/$scene.json" --at 1 --settle >"$out/$scene.log" 2>&1 || { cat "$out/$scene.log"; die "scene $scene failed"; }
     echo "$out/$scene.png"
   done
 }

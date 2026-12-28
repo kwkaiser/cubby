@@ -109,7 +109,7 @@ impl App {
                     t.custom_title = true;
                 }
                 if let Some(srv) = srv {
-                    let _ = opencode_kit::async_task::spawn_async("wyrda-terminal-name", async move {
+                    let _ = opencode_kit::async_task::spawn_async("cubby-terminal-name", async move {
                         let _ = srv.terminal_rename(&id, Some(&title)).await;
                     });
                 }
@@ -123,7 +123,7 @@ impl App {
                     info.title = name.clone().into();
                 }
                 if let Some(srv) = srv {
-                    let _ = opencode_kit::async_task::spawn_async("wyrda-session-name", async move {
+                    let _ = opencode_kit::async_task::spawn_async("cubby-session-name", async move {
                         let _ = srv.rename_session(&sid, &name).await;
                     });
                 }

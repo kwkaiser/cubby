@@ -1,5 +1,5 @@
 {
-  description = "wyrda, a desktop client for opencode";
+  description = "cubby, a desktop client for opencode";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -29,15 +29,15 @@
     in
     {
       packages = eachSystem (system: {
-        wyrda = (pkgsFor system).callPackage ./nix/wyrda.nix { inherit ghostty; };
-        default = self.packages.${system}.wyrda;
+        cubby = (pkgsFor system).callPackage ./nix/cubby.nix { inherit ghostty; };
+        default = self.packages.${system}.cubby;
       });
 
       devShells = eachSystem (
         system:
         let
           pkgs = pkgsFor system;
-          inherit (self.packages.${system}.wyrda) runtimeLibs;
+          inherit (self.packages.${system}.cubby) runtimeLibs;
         in
         {
           default = pkgs.mkShell {

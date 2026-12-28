@@ -27,7 +27,7 @@ interface UiMarkdownProps {
     color?: Color;
 }
 
-interface WyrdaComposerState {
+interface CubbyComposerState {
     text: string;
     anchor: number;
     focus: number;
@@ -36,7 +36,7 @@ interface WyrdaComposerState {
     agent: string | null;
 }
 
-interface WyrdaState {
+interface CubbyState {
     routed: string | null;
     sessions: Record<string, Session>;
     models: Record<string, ModelInfo & { providerId: string; modelId: string }>;
@@ -51,10 +51,10 @@ interface WyrdaState {
     dialogData: Record<string, unknown> | null;
     popover: string | null;
     popoverData?: Record<string, unknown> | null;
-    composer: WyrdaComposerState;
+    composer: CubbyComposerState;
 }
 
-interface WyrdaActions {
+interface CubbyActions {
     toast: { variant: ToastVariant; title: string; description: string | null };
     openPanel: { id: string };
     togglePanel: { id: string };
@@ -76,20 +76,20 @@ interface WyrdaActions {
     send: Record<string, never>;
 }
 
-interface WyrdaNative {
+interface CubbyNative {
     id(): string;
     entry(): string;
     options(): Record<string, unknown>;
     catalog(): Record<string, any>;
-    state(): WyrdaState;
+    state(): CubbyState;
     contributed(): void;
     resolve(color: string): string;
-    act<K extends keyof WyrdaActions>(kind: K, data: WyrdaActions[K]): void;
-    patchComposer(patch: Partial<WyrdaComposerState>): void;
+    act<K extends keyof CubbyActions>(kind: K, data: CubbyActions[K]): void;
+    patchComposer(patch: Partial<CubbyComposerState>): void;
     request<T>(method: string, path: string, body: unknown, timeout: number): Promise<ServerResponse<T>>;
 }
 
-declare module "@wyrda/native" {
-    const native: WyrdaNative;
+declare module "@cubby/native" {
+    const native: CubbyNative;
     export = native;
 }

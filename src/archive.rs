@@ -29,7 +29,7 @@ impl App {
     pub fn fetch_archived(&mut self) {
         let Some(server) = self.link().map(|l| l.server.clone()) else { return };
         let path = format!("/api/session?parentID=null&archived=true&order=desc&limit={LIMIT}");
-        self.archive.rx = Some(ui::background("wyrda-archived", self.waker.clone(), async move {
+        self.archive.rx = Some(ui::background("cubby-archived", self.waker.clone(), async move {
             server.fetch_sessions(&path).await.map_err(|e| format!("{e:?}"))
         }));
     }

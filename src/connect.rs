@@ -9,7 +9,7 @@ use session_view::palette::Pal;
 
 use crate::app::App;
 
-pub const PREFIX: &str = "wyrda.connect:";
+pub const PREFIX: &str = "cubby.connect:";
 
 pub struct State {
     pub connect: Connect,
@@ -168,7 +168,7 @@ impl ConnectHost for App {
         if request.is_some() && server.is_none() {
             return;
         }
-        let _ = opencode_kit::async_task::spawn_async("wyrda-connect", async move {
+        let _ = opencode_kit::async_task::spawn_async("cubby-connect", async move {
             if !delay.is_zero() {
                 opencode_kit::async_task::sleep_async(delay).await;
             }

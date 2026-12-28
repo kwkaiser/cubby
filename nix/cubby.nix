@@ -98,14 +98,14 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
-    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/wyrda
+    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/cubby
   '';
 
   passthru = { inherit libghostty-vt runtimeLibs; };
 
   meta = {
     description = "Desktop client for opencode";
-    mainProgram = "wyrda";
+    mainProgram = "cubby";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

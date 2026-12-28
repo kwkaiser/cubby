@@ -69,7 +69,7 @@ fn state_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("wyrda/tags.toml"))
+    Some(base.join("cubby/tags.toml"))
 }
 
 impl Tags {

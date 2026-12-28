@@ -1,4 +1,4 @@
-# wyrda
+# cubby
 
 A native desktop client for the [opencode](https://github.com/anomalyco/opencode) server, built on
 [Rune](https://github.com/anomalyco/rune).
@@ -10,13 +10,13 @@ harness and neovim, all configured as plaintext in nixos-cfg. That setup hits li
 desktop features. OpenCode Desktop covers those, but its UI can't be configured the way the rest of
 the setup is.
 
-wyrda keeps opencode's server and widgets and replaces the shell around them. That shell is
+cubby keeps opencode's server and widgets and replaces the shell around them. That shell is
 configured in plaintext, uses herdr's keys and workflow, follows the stylix theme, and can be
 extended with plugins.
 
 ## How it got here
 
-wyrda started as a small Rune experiment: a PTY terminal drawn into a Rune grid. When the goal
+cubby started as a small Rune experiment: a PTY terminal drawn into a Rune grid. When the goal
 became an opencode client, the options were weighed:
 
 - **GPUI** (Zed's framework): mature, but it would mean rebuilding opencode's design from scratch.
@@ -28,19 +28,19 @@ became an opencode client, the options were weighed:
   OpenCode Desktop itself has been rewritten in Rust on Rune, so most of its crates can be used
   directly.
 
-Rune won. The terminal demo was removed so chat could come first. wyrda was then rebuilt as a host
-for OpenCode Desktop's crates, with wyrda's own features layered on top. Terminals came back later
+Rune won. The terminal demo was removed so chat could come first. cubby was then rebuilt as a host
+for OpenCode Desktop's crates, with cubby's own features layered on top. Terminals came back later
 as OpenCode's own terminal tabs.
 
 ## Principles
 
 - **Reuse opencode, don't reimplement.** Depend on OpenCode Desktop's crates and follow their
-  patterns. Code here is mostly the glue those crates expect a host to provide, plus wyrda-only
+  patterns. Code here is mostly the glue those crates expect a host to provide, plus cubby-only
   features. When opencode moves, bump the pinned revision and fix the glue.
 - **Stay close to the Rune team.** Plugin UI goes through `rune-psychoscript`, as in OpenCode
   Desktop, rather than a separate scripting layer of our own.
 - **Plaintext config and state.** TOML files, not sqlite.
-- **The server is the source of truth.** wyrda finds or starts `opencode serve` and keeps
+- **The server is the source of truth.** cubby finds or starts `opencode serve` and keeps
   sessions, archives, credentials and terminals there, so it stays interoperable with OpenCode
   Desktop and the CLI.
 - **Fit the existing workflow.** herdr's Ctrl-a leader and keybindings, the stylix
@@ -49,7 +49,7 @@ as OpenCode's own terminal tabs.
 
 ## Architecture
 
-wyrda is one binary crate. `App` (`src/app.rs`) holds the whole application state and implements
+cubby is one binary crate. `App` (`src/app.rs`) holds the whole application state and implements
 the host traits that OpenCode's crates are generic over, so their views and logic run against it
 unchanged.
 
@@ -66,7 +66,7 @@ unchanged.
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-feature-dictation                        voice dictation through Hex
         ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
-        └ wyrda-only                                        tags and lineage breadcrumbs, steps,
+        └ cubby-only                                        tags and lineage breadcrumbs, steps,
                                                             archive, pairing, keybindings
 ```
 
@@ -86,9 +86,9 @@ plugin (`plugins/context/`), which Desktop loads from disk, its plugin type decl
 (`plugins/types/opencode.d.ts`), and the OpenMono fonts (`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
 (`tool_defs.ts`) and markdown / highlighted-code rendering in the raw context reader
 (`raw_modal.js`). Re-apply them when bumping the pinned revision. The copied files stay JavaScript so
-they can be compared with upstream; wyrda's own scripts are TypeScript.
+they can be compared with upstream; cubby's own scripts are TypeScript.
 
-## What wyrda adds
+## What cubby adds
 
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
   forks as their own entries; subagents are not nested under a parent row. Server lineage
@@ -99,7 +99,7 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
   from `sidebar_width`. A navigation mode moves through and reorders the flat list with vim keys,
   opens sessions, edits tags, and archives or restores them.
 - **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
-  `~/.local/state/wyrda/tags.toml`; `archived` is the server's own archive and `voice` marks
+  `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
   filtered to sessions carrying every selected tag (`C-a b t`). Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
@@ -112,24 +112,24 @@ they can be compared with upstream; wyrda's own scripts are TypeScript.
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`
   archives or restores it); `C-a H` shows or hides archived sessions inline in the sidebar.
-- **Plugins**: OpenCode's plugin contract, with a small wyrda extension for composer keys, which
+- **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys, which
   the vim-mode plugin uses.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
-- **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in wyrda.
+- **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
 
 ## Configuration
 
-`~/.config/wyrda/config.toml` (or `$WYRDA_CONFIG`); every field is optional. Machine state
-(tags, paired servers) lives in TOML under `~/.local/state/wyrda/`. User plugins load from
-`~/.config/wyrda/plugins/<id>/`.
+`~/.config/cubby/config.toml` (or `$CUBBY_CONFIG`); every field is optional. Machine state
+(tags, paired servers) lives in TOML under `~/.local/state/cubby/`. User plugins load from
+`~/.config/cubby/plugins/<id>/`.
 
 Keybindings live under `[keys.<section>]` in the same file, by action id: `global`, `leader`,
 `nav`, `dialog`, `picker` and `filter`. A value is a key spec or a list of alternatives, in Rune's
 chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
 space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
-`wyrda --print-keys` prints every action with its defaults, and the table itself is
+`cubby --print-keys` prints every action with its defaults, and the table itself is
 `ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
 are reported in the status line. `nav` actions work on the flat session list; `picker` binds tag
 editing, and `filter` binds the sidebar tag filter.
@@ -145,11 +145,11 @@ sidebar = "e"
 down = ["j", "down", "ctrl+n"]
 ```
 
-The flake exports a Home Manager module (`homeModules.default`) that installs wyrda and writes this
+The flake exports a Home Manager module (`homeModules.default`) that installs cubby and writes this
 file. Only `enable` is required; `package = null` skips the install and just writes configuration:
 
 ```nix
-programs.wyrda = {
+programs.cubby = {
   enable = true;
   settings.remove = "delete";
   keys.global.leader = "ctrl+b";
@@ -169,7 +169,7 @@ Microphone and Accessibility permissions, and later ones stay in the menu bar.
 
 ## Build and test
 
-`nix build` produces the packaged release binary (`nix/wyrda.nix`). When bumping the pinned opencode
+`nix build` produces the packaged release binary (`nix/cubby.nix`). When bumping the pinned opencode
 or Rune revision, update the matching `outputHashes` there, and point the `ghostty` flake input at the
 `GHOSTTY_COMMIT` in opencode's `terminal` crate; the build fails if they disagree.
 
@@ -178,7 +178,7 @@ For development:
 ```sh
 direnv allow      # or: nix develop
 cargo build
-./target/debug/wyrda [--dir PATH] [--session ID]
+./target/debug/cubby [--dir PATH] [--session ID]
 ```
 
 The dev shell provides the toolchain extras the terminal library needs (Zig, and `cctools` on
@@ -189,9 +189,9 @@ Changes are checked with Rune's headless mode, which renders a screenshot or ele
 built-in scenes (`--scene`) or against the live server (`--live`), with scripted input
 (`--script`). `cargo clippy --all-targets` should stay clean.
 
-The plugin host (`src/plugins/host.ts`) and wyrda's own plugin code are TypeScript. Rune strips the
+The plugin host (`src/plugins/host.ts`) and cubby's own plugin code are TypeScript. Rune strips the
 types when it loads a script, so there is no build step, but `cargo build` does not check them: run
-`tsc` as well. wyrda's additions to the plugin contract are declared in `plugins/types/wyrda.d.ts`.
+`tsc` as well. cubby's additions to the plugin contract are declared in `plugins/types/cubby.d.ts`.
 `enum`, `namespace` and constructor parameter properties are not supported.
 
 ## Open directions

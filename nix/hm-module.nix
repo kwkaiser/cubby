@@ -2,7 +2,7 @@ self:
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.programs.wyrda;
+  cfg = config.programs.cubby;
   toml = pkgs.formats.toml { };
 
   binding = lib.types.either lib.types.str (lib.types.listOf lib.types.str);
@@ -30,14 +30,14 @@ in
 {
   imports = [ ./dictation.nix ];
 
-  options.programs.wyrda = {
-    enable = lib.mkEnableOption "wyrda, a desktop client for opencode";
+  options.programs.cubby = {
+    enable = lib.mkEnableOption "cubby, a desktop client for opencode";
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.wyrda;
-      defaultText = lib.literalExpression "wyrda.packages.\${pkgs.stdenv.hostPlatform.system}.wyrda";
-      description = "The wyrda package to install; null only writes configuration.";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cubby;
+      defaultText = lib.literalExpression "cubby.packages.\${pkgs.stdenv.hostPlatform.system}.cubby";
+      description = "The cubby package to install; null only writes configuration.";
     };
 
     settings = lib.mkOption {
@@ -51,8 +51,8 @@ in
         }
       '';
       description = ''
-        Written to {file}`$XDG_CONFIG_HOME/wyrda/config.toml`. See the
-        Configuration section of wyrda's DEVELOPMENT.md for the fields.
+        Written to {file}`$XDG_CONFIG_HOME/cubby/config.toml`. See the
+        Configuration section of cubby's DEVELOPMENT.md for the fields.
       '';
     };
 
@@ -73,7 +73,7 @@ in
         list of alternatives; specs use Rune's chord syntax ("ctrl+a",
         "mod+shift+r", "escape", "J" for shift+j). "none" or [ ] unbinds an
         action, and actions left out keep their defaults. Run
-        `wyrda --print-keys` to list every action with its default keys.
+        `cubby --print-keys` to list every action with its default keys.
       '';
     };
   };
@@ -81,8 +81,8 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = lib.optional (cfg.package != null) cfg.package;
 
-    xdg.configFile."wyrda/config.toml" = lib.mkIf (settings != { }) {
-      source = toml.generate "wyrda-config.toml" settings;
+    xdg.configFile."cubby/config.toml" = lib.mkIf (settings != { }) {
+      source = toml.generate "cubby-config.toml" settings;
     };
   };
 }

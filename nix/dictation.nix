@@ -1,7 +1,7 @@
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.programs.wyrda.dictation;
+  cfg = config.programs.cubby.dictation;
   inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
   app = "/Applications/Hex.app";
@@ -13,7 +13,7 @@ let
     "transcription.language" = cfg.language;
   };
 
-  start = pkgs.writeShellScript "wyrda-dictation" ''
+  start = pkgs.writeShellScript "cubby-dictation" ''
     if [ ! -x ${hex} ]; then
       echo "${app} is missing; install the anomaly-hex Homebrew cask" >&2
       exit 1
@@ -31,8 +31,8 @@ let
   '';
 in
 {
-  options.programs.wyrda.dictation = {
-    enable = lib.mkEnableOption "dictation in wyrda, by keeping Hex running in the background";
+  options.programs.cubby.dictation = {
+    enable = lib.mkEnableOption "dictation in cubby, by keeping Hex running in the background";
 
     model = lib.mkOption {
       type = lib.types.str;
@@ -52,7 +52,7 @@ in
     };
   };
 
-  config = lib.mkIf (config.programs.wyrda.enable && cfg.enable) (
+  config = lib.mkIf (config.programs.cubby.enable && cfg.enable) (
     lib.mkMerge [
       (lib.mkIf isLinux {
         programs.hex = {
@@ -64,17 +64,17 @@ in
       })
 
       (lib.mkIf isDarwin {
-        home.activation.wyrdaDictation =
+        home.activation.cubbyDictation =
           lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ]
             ''
               if [ ! -x ${hex} ]; then
                 warnEcho "${app} is missing; install the anomaly-hex Homebrew cask for dictation."
               elif ! run ${hex} settings apply ${settings}; then
-                warnEcho "Hex didn't apply programs.wyrda.dictation; see the message above."
+                warnEcho "Hex didn't apply programs.cubby.dictation; see the message above."
               fi
             '';
 
-        launchd.agents.wyrda-dictation = {
+        launchd.agents.cubby-dictation = {
           enable = true;
           config = {
             ProgramArguments = [
@@ -84,8 +84,8 @@ in
               cfg.language
             ];
             RunAtLoad = true;
-            StandardOutPath = "${config.home.homeDirectory}/Library/Logs/wyrda-dictation.log";
-            StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/wyrda-dictation.log";
+            StandardOutPath = "${config.home.homeDirectory}/Library/Logs/cubby-dictation.log";
+            StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/cubby-dictation.log";
           };
         };
       })

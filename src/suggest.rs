@@ -68,7 +68,7 @@ impl App {
 }
 
 fn find(server: Server, directory: String, query: String, waker: Option<rune::Waker>) -> Receiver<Vec<String>> {
-    crate::ui::background("wyrda-mentions", waker, async move {
+    crate::ui::background("cubby-mentions", waker, async move {
         opencode_kit::servers::fs::find_paths(&server, &directory, &query, false, Some(LIMIT)).await.unwrap_or_default()
     })
 }
@@ -266,15 +266,15 @@ impl SlashHost for App {
             complete: None,
         };
         let mut out = vec![
-            cmd("wyrda.new", "new", "New session", "Start a new session"),
-            cmd("wyrda.review", "changes", "Toggle review", "Show or hide the review panel"),
-            cmd("wyrda.pair", "pair", "Pair a device", "Show a one-time link and QR code to connect another device to this server"),
-            cmd("wyrda.servers", "servers", "Servers", "Switch servers, or paste a pairing link to add one"),
-            cmd("wyrda.steps", "steps", "Show steps", "Open the latest run's thoughts and tool calls"),
-            cmd("wyrda.archive", "archive", "Archive session", &format!("Archive this session; {} shows archived sessions to restore", self.keys.leader("toggle-archived"))),
-            cmd("wyrda.archived", "archived", "Show archived", "Show or hide archived sessions in the sidebar"),
-            cmd("wyrda.tag", "tag", "Tags", "Tag this session, or create and delete tags"),
-            cmd("wyrda.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),
+            cmd("cubby.new", "new", "New session", "Start a new session"),
+            cmd("cubby.review", "changes", "Toggle review", "Show or hide the review panel"),
+            cmd("cubby.pair", "pair", "Pair a device", "Show a one-time link and QR code to connect another device to this server"),
+            cmd("cubby.servers", "servers", "Servers", "Switch servers, or paste a pairing link to add one"),
+            cmd("cubby.steps", "steps", "Show steps", "Open the latest run's thoughts and tool calls"),
+            cmd("cubby.archive", "archive", "Archive session", &format!("Archive this session; {} shows archived sessions to restore", self.keys.leader("toggle-archived"))),
+            cmd("cubby.archived", "archived", "Show archived", "Show or hide archived sessions in the sidebar"),
+            cmd("cubby.tag", "tag", "Tags", "Tag this session, or create and delete tags"),
+            cmd("cubby.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),
         ];
         for id in &self.providers.shortcuts {
             let provider = id.trim_start_matches(crate::connect::PREFIX);
@@ -290,18 +290,18 @@ impl SlashHost for App {
             return;
         }
         match id {
-            "wyrda.new" => self.new_session(tx),
-            "wyrda.review" => self.toggle_panel(Panel::Review, tx),
-            "wyrda.pair" => self.open_pair(tx),
-            "wyrda.servers" => self.open_servers(tx),
-            "wyrda.steps" => crate::steps::open_latest(self, tx),
-            "wyrda.archive" => match self.active.clone() {
+            "cubby.new" => self.new_session(tx),
+            "cubby.review" => self.toggle_panel(Panel::Review, tx),
+            "cubby.pair" => self.open_pair(tx),
+            "cubby.servers" => self.open_servers(tx),
+            "cubby.steps" => crate::steps::open_latest(self, tx),
+            "cubby.archive" => match self.active.clone() {
                 Some(id) => self.archive_session(&id, tx),
                 None => self.status = Some("No session to archive".into()),
             },
-            "wyrda.archived" => self.toggle_archived(tx),
-            "wyrda.connect" => self.open_connect(None, tx),
-            "wyrda.tag" => self.open_tag_picker("", tx),
+            "cubby.archived" => self.toggle_archived(tx),
+            "cubby.connect" => self.open_connect(None, tx),
+            "cubby.tag" => self.open_tag_picker("", tx),
             other if self.run_connect_command(other, tx) => {}
             _ => {}
         }

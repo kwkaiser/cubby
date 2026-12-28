@@ -567,7 +567,7 @@ pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 fn fetch_catalog(server: Server, waker: Option<Waker>) -> Receiver<Catalog> {
-    crate::ui::background("wyrda-catalog", waker, async move {
+    crate::ui::background("cubby-catalog", waker, async move {
         let get = |path: &'static str| {
             let server = server.clone();
             async move { server.get_text_ready(path).await.ok() }

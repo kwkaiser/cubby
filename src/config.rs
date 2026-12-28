@@ -91,13 +91,13 @@ impl Config {
 }
 
 pub fn path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("WYRDA_CONFIG") {
+    if let Some(p) = std::env::var_os("CUBBY_CONFIG") {
         return Some(PathBuf::from(p));
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("wyrda").join("config.toml"))
+    Some(base.join("cubby").join("config.toml"))
 }
 
 pub fn load() -> (Config, Option<String>) {

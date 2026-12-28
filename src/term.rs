@@ -183,7 +183,7 @@ fn create_session_for(s: &mut App, go: Goto, tx: &mut Tx) {
         return;
     };
     let dir = s.directory.clone();
-    let recv = crate::ui::background("wyrda-session", s.waker.clone(), async move { srv.create_session(&dir).await.map_err(|e| e.to_string()) });
+    let recv = crate::ui::background("cubby-session", s.waker.clone(), async move { srv.create_session(&dir).await.map_err(|e| e.to_string()) });
     s.terms.creating = Some((go, recv));
     tx.instant();
 }
@@ -386,7 +386,7 @@ impl TerminalSurfaceHost for App {
         let Some(srv) = self.link().map(|l| l.server.clone()) else { return };
         let send = self.terms.replies.0.clone();
         let waker = self.waker.clone();
-        let _ = opencode_kit::async_task::spawn_async("wyrda-terminal", async move {
+        let _ = opencode_kit::async_task::spawn_async("cubby-terminal", async move {
             let reply = ts::execute_job(&srv, job).await;
             let _ = send.send(reply);
             if let Some(w) = waker {
@@ -412,7 +412,7 @@ fn pin_names(s: &mut App) {
         let id = tab.id.clone();
         s.terms.naming.remove(&sid);
         let srv = srv.clone();
-        let _ = opencode_kit::async_task::spawn_async("wyrda-terminal-name", async move {
+        let _ = opencode_kit::async_task::spawn_async("cubby-terminal-name", async move {
             let _ = srv.terminal_rename(&id, Some(&name)).await;
         });
     }

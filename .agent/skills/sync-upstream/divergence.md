@@ -4,11 +4,11 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 
 ## Keep
 
-| Area | wyrda's behaviour | Where |
+| Area | cubby's behaviour | Where |
 | --- | --- | --- |
 | Shell | Own sidebar, tabs, panels and layout; upstream's `apps/desktop` is reference only | `src/view.rs`, `src/workspace.rs`, `src/ui.rs` |
 | Session organisation | Tags, `workspace=` groups, `parent=` nesting and tag filter instead of projects and directories | `src/tags.rs`, `src/filter.rs` |
-| Keys | herdr-style `Ctrl-a` leader and navigation mode; every wyrda action configurable | `src/keymap.rs`, `src/keys.rs`, `src/workspace.rs` |
+| Keys | herdr-style `Ctrl-a` leader and navigation mode; every cubby action configurable | `src/keymap.rs`, `src/keys.rs`, `src/workspace.rs` |
 | Removing sessions | Archive by default, delete only when configured | `src/archive.rs`, `src/config.rs` |
 | Steps | Per-turn summary line and timeline panel, through `message_footer` | `src/steps.rs` |
 | Agent picker | Hidden: `picker_agent_enabled` is `false` | `src/app.rs` |
@@ -17,7 +17,7 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 | Theme | Follows stylix / opencode theme files, including dark or light | `src/theme.rs` |
 | Plugin host | A subset of upstream's API plus composer key handling for vim mode | `src/plugins/`, `plugins/vim/` |
 | Context plugin | Tool-definition browser; markdown and highlighted code in the raw reader; only the `en` locale | `plugins/context/tool_defs.js`, `plugins/context/raw_modal.js` |
-| Slash commands | wyrda's own built-in list | `src/suggest.rs` |
+| Slash commands | cubby's own built-in list | `src/suggest.rs` |
 
 ## Dropped
 

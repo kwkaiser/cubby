@@ -11,7 +11,7 @@ use rune_psychoscript::{Data, JsResult, Script, ScriptOptions, Sources};
 use serde_json::{Value, json};
 
 const HOST_JS: &str = include_str!("host.ts");
-const HOST_FILE: &str = "__wyrda_host.ts";
+const HOST_FILE: &str = "__cubby_host.ts";
 
 const CONTEXT: &[(&str, &str)] = &[
     ("analyze.js", include_str!("../../plugins/context/analyze.js")),
@@ -175,7 +175,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
     opts
         .strict_props(false)
         .palette(Rc::new(opencode_plugin_runtime::theme::palette))
-        .on_log(move |level, line| eprintln!("wyrda plugin {log_id} {level:?}: {line}"))
+        .on_log(move |level, line| eprintln!("cubby plugin {log_id} {level:?}: {line}"))
         .setup(move |host| {
             opencode_plugin_runtime::contribs::register_modules(host)?;
             let ctx = host.ctx();
@@ -277,7 +277,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
             })?;
             let ctx = host.ctx();
             ctx.obj_set_str(obj, "request", req);
-            host.register_module("@wyrda/native", obj);
+            host.register_module("@cubby/native", obj);
             Ok(())
         })
 }
@@ -336,7 +336,7 @@ impl Plugins {
                         self.list.push(p);
                     }
                     Ok(_) => {}
-                    Err(e) => eprintln!("wyrda: plugin {}: {e}", dir.display()),
+                    Err(e) => eprintln!("cubby: plugin {}: {e}", dir.display()),
                 }
             }
         }
@@ -347,7 +347,7 @@ impl Plugins {
             if let Some(dir) = &p.dir
                 && let Err(e) = p.script.watch(dir)
             {
-                eprintln!("wyrda: not watching plugin {}: {e}", p.id);
+                eprintln!("cubby: not watching plugin {}: {e}", p.id);
             }
         }
         self.refresh();
