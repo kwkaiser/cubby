@@ -162,6 +162,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
 
 pub(crate) fn messages_loaded(s: &mut App, session: String, messages: Vec<opencode_kit::model::Message>) -> bool {
     let active = s.active.as_deref() == Some(session.as_str());
+    let messages: Vec<_> = messages.into_iter().filter(|m| !crate::notices::hidden(m)).collect();
     let prepared = if active { session_view::images::prepare_images(&messages, &s.view.media.image_cache()) } else { Vec::new() };
     let t = match Transcript::prepare_page(session.clone(), messages) {
         Ok(t) => t,
@@ -209,7 +210,7 @@ fn prompt_text<'a>(ty: &str, data: &'a Value) -> Option<&'a str> {
 
 fn event(s: &mut App, ty: &str, data: &Value) -> bool {
     let session = data["sessionID"].as_str().unwrap_or("").to_owned();
-    let mut changed = with_transcript(s, &session, |t, now| t.apply(ty, data, now));
+    let mut changed = if crate::notices::hidden_event(ty) { false } else { with_transcript(s, &session, |t, now| t.apply(ty, data, now)) };
     if let Some(text) = prompt_text(ty, data) {
         changed |= voice_prompt(s, &session, text);
     }
@@ -256,6 +257,7 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         }
         "session.agent.selected" | "session.model.selected" => {
             s.read(Request::Info(session));
+            changed = true;
         }
         _ => {}
     }
@@ -360,5 +362,38 @@ mod tests {
         assert!(voice_prompt(&mut s, "ses_voice", &delegation("First")));
         assert!(!voice_prompt(&mut s, "ses_voice", &delegation("Continued")));
         assert_eq!(s.tags.of("ses_voice"), &[crate::tags::VOICE.to_owned()]);
+    }
+
+    #[test]
+    fn loaded_transcript_hides_switch_notices() {
+        let mut s = app();
+        let page = json!({ "data": [
+            { "id": "msg_1", "type": "user", "text": "go" },
+            { "id": "msg_2", "type": "model-switched", "model": { "id": "m", "providerID": "p" } },
+            { "id": "msg_3", "type": "location-switched", "location": { "directory": "/b" }, "previous": { "location": { "directory": "/a" } } },
+            { "id": "msg_4", "type": "agent-switched", "agent": "build" },
+            { "id": "msg_5", "type": "idle" },
+        ] });
+        let messages = opencode_kit::model::parse_messages(&page);
+        messages_loaded(&mut s, "ses_notices".into(), messages);
+        let t = &s.transcripts["ses_notices"];
+        assert_eq!(t.messages.len(), 2);
+        assert!(matches!(t.messages[0], opencode_kit::model::Message::User { .. }));
+        assert!(matches!(&t.messages[1], opencode_kit::model::Message::Notice(n) if matches!(n.kind, opencode_kit::model::NoticeKind::Idle(_))));
+    }
+
+    #[test]
+    fn switch_notice_events_are_not_added() {
+        let mut s = app();
+        messages_loaded(&mut s, "ses_notices".into(), Vec::new());
+        for (ty, data) in [
+            ("session.model.selected", json!({ "sessionID": "ses_notices", "eventID": "evt_1", "model": { "id": "m", "providerID": "p" } })),
+            ("session.moved", json!({ "sessionID": "ses_notices", "eventID": "evt_2", "location": { "directory": "/b" } })),
+            ("session.agent.selected", json!({ "sessionID": "ses_notices", "eventID": "evt_3", "agent": "build" })),
+        ] {
+            event(&mut s, ty, &data);
+        }
+        let t = &s.transcripts["ses_notices"];
+        assert!(t.messages.is_empty());
     }
 }
