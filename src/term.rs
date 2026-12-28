@@ -102,6 +102,7 @@ fn show(s: &mut App, sid: &str, id: &str, tx: &mut Tx) {
     let wk = ts::terminal_workspace_key_for_session(s, sid);
     ts::select_terminal_tab(s, &wk, id);
     s.terms.shown.insert(sid.to_owned(), id.to_owned());
+    s.unseen_since = None;
     s.edit.focused = false;
     ts::focus_terminal_surface(s);
     tx.focus(ts::grid::SCREEN_KEY, tx.focus_visible());
@@ -111,7 +112,7 @@ fn show(s: &mut App, sid: &str, id: &str, tx: &mut Tx) {
 pub fn show_chat(s: &mut App, tx: &mut Tx) {
     if let Some(sid) = s.active.clone() {
         s.terms.shown.remove(&sid);
-        s.unseen.remove(&sid);
+        s.unseen_since = None;
         s.land_place(&sid, tx);
     }
     s.edit.focused = true;
@@ -279,6 +280,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         && !ts::calls::listing(s, &ts::terminal_workspace_key_for_session(s, &sid))
     {
         s.terms.shown.remove(&sid);
+        s.unseen_since = None;
         s.edit.focused = true;
         tx.focus("prompt", tx.focus_visible());
         changed = true;
@@ -359,6 +361,7 @@ impl TerminalSurfaceHost for App {
     fn show_side_tab(&mut self, sid: &str, key: &str, _target: Option<ts::PaneTarget>) {
         let Some(id) = key.strip_prefix("terminal:") else { return };
         self.terms.shown.insert(sid.to_owned(), id.to_owned());
+        self.unseen_since = None;
     }
     fn show_pane_tab(&mut self, sid: &str, key: &str, target: Option<ts::PaneTarget>, tx: &mut Tx) {
         self.show_side_tab(sid, key, target);

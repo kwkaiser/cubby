@@ -68,6 +68,7 @@ pub struct App {
     pub transcript_revs: HashMap<String, u64>,
     pub busy: HashSet<String>,
     pub unseen: HashSet<String>,
+    pub unseen_since: Option<(String, f64)>,
     pub edit: TextEdit,
     pub drafts: HashMap<String, TextEdit>,
     pub history: PromptHistory,
@@ -167,6 +168,7 @@ impl App {
             transcript_revs: HashMap::new(),
             busy: HashSet::new(),
             unseen: HashSet::new(),
+            unseen_since: None,
             edit,
             drafts: HashMap::new(),
             history: PromptHistory::default(),
@@ -329,9 +331,7 @@ impl App {
         self.active = Some(id.to_owned());
         self.edit = self.drafts.remove(id).unwrap_or_default();
         opencode_feature_composer_input::suggestions::suggest_drop(self);
-        if !self.terms.shown.contains_key(id) {
-            self.unseen.remove(id);
-        }
+        self.unseen_since = None;
         self.confirm_delete = None;
         self.view.expanded.clear();
         if let Some(dir) = self.session_dir(id)
@@ -387,6 +387,33 @@ impl App {
         self.unseen.contains(id).then_some(AgentState::Done)
     }
 
+    pub fn poll_unseen(&mut self, tx: &mut Tx) -> bool {
+        let id = self
+            .active
+            .clone()
+            .filter(|id| !self.blurred && !self.terms.shown.contains_key(id) && self.unseen.contains(id));
+        let Some(id) = id else {
+            self.unseen_since = None;
+            return false;
+        };
+        let since = match &self.unseen_since {
+            Some((at, since)) if at == &id => *since,
+            _ => {
+                self.unseen_since = Some((id, self.clock));
+                tx.wake_after(std::time::Duration::from_secs_f64(UNSEEN_DWELL));
+                return false;
+            }
+        };
+        let left = since + UNSEEN_DWELL - self.clock;
+        if left <= 0.0 {
+            self.unseen.remove(&id);
+            self.unseen_since = None;
+            return true;
+        }
+        tx.wake_after(std::time::Duration::from_secs_f64(left));
+        false
+    }
+
     pub fn zoom(&mut self, id: &str) {
         let z = match id {
             "zoom-in" => self.cfg.zoom + 0.1,
@@ -431,6 +458,7 @@ impl App {
         self.park_draft();
         self.drafts.remove(DRAFT_KEY);
         self.active = None;
+        self.unseen_since = None;
         self.confirm_delete = None;
         self.edit = TextEdit::new("");
         self.edit.focused = true;
@@ -567,6 +595,7 @@ impl App {
 pub const DRAFT_KEY: &str = "\0draft";
 pub const SIDEBAR_MIN: f32 = 136.0;
 pub const SIDEBAR_MAX: f32 = 640.0;
+const UNSEEN_DWELL: f64 = 1.0;
 
 pub fn arg(flag: &str) -> Option<String> {
     let mut args = std::env::args();
@@ -1085,6 +1114,74 @@ mod tests {
         assert_eq!(chain.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["ses_root", "ses_child"]);
         s.open_session("ses_root", &mut tx);
         assert_eq!(s.active.as_deref(), Some("ses_root"));
+    }
+
+    #[test]
+    fn unseen_clears_only_after_one_second_on_active_session() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.unseen.insert("ses_b".into());
+        s.clock = 10.0;
+        s.open_session("ses_b", &mut tx);
+        assert!(s.unseen.contains("ses_b"));
+        assert!(!s.poll_unseen(&mut tx));
+        s.clock = 10.9;
+        assert!(!s.poll_unseen(&mut tx));
+        assert!(s.unseen.contains("ses_b"));
+        s.clock = 11.0;
+        assert!(s.poll_unseen(&mut tx));
+        assert!(!s.unseen.contains("ses_b"));
+        assert!(s.unseen_since.is_none());
+    }
+
+    #[test]
+    fn unseen_dwell_resets_when_switching_sessions() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.unseen.insert("ses_b".into());
+        s.clock = 1.0;
+        s.open_session("ses_b", &mut tx);
+        assert!(!s.poll_unseen(&mut tx));
+        s.clock = 1.8;
+        assert!(!s.poll_unseen(&mut tx));
+        s.open_session("ses_a", &mut tx);
+        assert!(!s.poll_unseen(&mut tx));
+        s.open_session("ses_b", &mut tx);
+        s.clock = 2.0;
+        assert!(!s.poll_unseen(&mut tx));
+        s.clock = 2.9;
+        assert!(!s.poll_unseen(&mut tx));
+        assert!(s.unseen.contains("ses_b"));
+        s.clock = 3.0;
+        assert!(s.poll_unseen(&mut tx));
+        assert!(!s.unseen.contains("ses_b"));
+    }
+
+    #[test]
+    fn unseen_dwell_pauses_for_terminal_and_blur() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.unseen.insert("ses_b".into());
+        s.terms.shown.insert("ses_b".into(), "term".into());
+        s.clock = 1.0;
+        s.open_session("ses_b", &mut tx);
+        assert!(!s.poll_unseen(&mut tx));
+        s.clock = 5.0;
+        assert!(!s.poll_unseen(&mut tx));
+        assert!(s.unseen.contains("ses_b"));
+        crate::term::show_chat(&mut s, &mut tx);
+        s.clock = 6.0;
+        assert!(!s.poll_unseen(&mut tx));
+        s.blurred = true;
+        s.clock = 7.5;
+        assert!(!s.poll_unseen(&mut tx));
+        assert!(s.unseen.contains("ses_b"));
+        s.blurred = false;
+        s.clock = 8.0;
+        assert!(!s.poll_unseen(&mut tx));
+        s.clock = 9.0;
+        assert!(s.poll_unseen(&mut tx));
+        assert!(!s.unseen.contains("ses_b"));
     }
 
     #[test]
