@@ -23,7 +23,7 @@ const RETRY_DELAYS: [Duration; 5] = [
 
 #[derive(Default)]
 pub struct State {
-    pending: HashMap<String, Receiver<Vec<String>>>,
+    pub(crate) pending: HashMap<String, Receiver<Vec<String>>>,
 }
 
 impl State {
