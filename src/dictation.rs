@@ -70,6 +70,7 @@ impl App {
             && self.perm_menu.is_none()
             && self.pickers.open().is_none()
             && !self.providers.connect.is_open()
+            && !self.mcp_modal_open()
             && !self.view.diagram.is_open()
     }
 

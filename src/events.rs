@@ -259,6 +259,9 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
             s.read(Request::Info(session));
             changed = true;
         }
+        "mcp.status.changed" => {
+            crate::mcp::resync_loaded(s, data["eventLocation"]["directory"].as_str());
+        }
         _ => {}
     }
     changed

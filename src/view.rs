@@ -99,10 +99,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(directory_prompt(s, p));
     layers.extend(crate::remote::overlays(s, p));
     layers.extend(crate::connect::overlays(s, p, cx));
+    layers.extend(crate::mcp::overlays(s, p, cx));
     layers.extend(crate::tags::overlays(s, p, cx));
     layers.extend(crate::tasks::overlays(s, p, cx));
     layers.extend(crate::search::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
+    layers.extend(opencode_ui::popup::view(s, p));
     layers.extend(crate::costs::page(s, p, titlebar_inset));
     el().key("root")
         .w_full()

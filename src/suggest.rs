@@ -275,6 +275,7 @@ impl SlashHost for App {
             cmd("cubby.archived", "archived", "Show archived", "Show or hide archived sessions in the sidebar"),
             cmd("cubby.tag", "tag", "Tags", "Tag this session, or create and delete tags"),
             cmd("cubby.connect", "connect", "Connect provider", "Sign in to an inference provider or manage its accounts"),
+            cmd("cubby.mcp", "mcp", "MCP servers", "Review and toggle the MCP servers for this session's folder"),
         ];
         for id in &self.providers.shortcuts {
             let provider = id.trim_start_matches(crate::connect::PREFIX);
@@ -301,6 +302,7 @@ impl SlashHost for App {
             },
             "cubby.archived" => self.toggle_archived(tx),
             "cubby.connect" => self.open_connect(None, tx),
+            "cubby.mcp" => self.toggle_mcp_dialog(tx),
             "cubby.tag" => self.open_tag_picker("", tx),
             other if self.run_connect_command(other, tx) => {}
             _ => {}
