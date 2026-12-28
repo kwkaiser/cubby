@@ -92,6 +92,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::Opened | Incoming::Reconnected => {
             s.status = None;
+            crate::mcp_json::invalidate(s);
             s.refresh_sessions();
             if s.archive.shown {
                 s.fetch_archived();
@@ -261,6 +262,12 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         }
         "mcp.status.changed" => {
             crate::mcp::resync_loaded(s, data["eventLocation"]["directory"].as_str());
+        }
+        "location.shutdown" => {
+            if let Some(dir) = data["eventLocation"]["directory"].as_str() {
+                crate::mcp_json::location_shutdown(s, dir);
+            }
+            changed = true;
         }
         _ => {}
     }
