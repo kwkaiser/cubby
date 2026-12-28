@@ -92,9 +92,9 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "close-tab", &["q"], "close terminal tab"),
     act(Leader, "rename-tab", &["r w"], "rename tab"),
     act(Leader, "steps", &["s"], "steps panel"),
-    act(Leader, "review-fullscreen", &["z"], "review fullscreen"),
+    act(Leader, "review-fullscreen", &["F"], "review fullscreen"),
     act(Leader, "find", &["f s"], "find in session"),
-    act(Leader, "session-search", &["F F", "f f"], "search sessions"),
+    act(Leader, "session-search", &["f f"], "search sessions"),
     act(Leader, "cycle-detail", &["d"], "cycle timeline detail"),
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),
     act(Leader, "tag-filter", &["b t"], "sidebar tag filter"),
@@ -400,6 +400,8 @@ mod tests {
         assert_eq!(k.find(Scope::Nav, &text("J", true)), Some("move-down"));
         assert_eq!(k.find(Scope::Nav, &text("j", false)), Some("down"));
         assert_eq!(k.find(Scope::Leader, &text("?", true)), Some("help"));
+        assert_eq!(k.find(Scope::Leader, &text("F", true)), Some("review-fullscreen"));
+        assert_eq!(k.find(Scope::Leader, &text("f", false)), None);
     }
 
     #[test]
@@ -419,6 +421,9 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("t", false)]), Walk::Done("tag-filter")));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("z", false)]), Walk::Miss));
         assert!(matches!(k.walk(Scope::Leader, &[text("M", true)]), Walk::Done("dictate")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("F", true)]), Walk::Done("review-fullscreen")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("f", false)]), Walk::Prefix));
+        assert!(matches!(k.walk(Scope::Leader, &[text("f", false), text("f", false)]), Walk::Done("session-search")));
     }
 
     #[test]

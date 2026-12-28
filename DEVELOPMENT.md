@@ -139,9 +139,9 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
   async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
   The session header's Review button toggles the Task Review panel; dragging the drawer's inner
-  edge resizes it (the width is remembered alongside the session sidebar width). `z` inside the
-  review panel, the header's Full screen button, or `C-a z` (`review-fullscreen`) toggles a
-  full-window review that hides the sidebar and chat, restoring the side drawer when toggled off.
+  edge resizes it (the width is remembered alongside the session sidebar width). `C-a F`
+  (`review-fullscreen`, leader shift F) toggles a full-window review that hides the sidebar and
+  chat, restoring the side drawer when toggled off.
   The old built-in Review panel is gone.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
@@ -149,7 +149,7 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   and previous, `enter` to stop editing; `C-a f s` always opens it, matching `<leader>fs` live
   grep). The keys are configurable under `[keys.find]`, and the leader binding is `find`
   (`C-a f s`).
-- **Session search**: `C-a F F` (or `C-a f f`) opens a palette for searching across sessions by
+- **Session search**: `C-a f f` opens a palette for searching across sessions by
   title, tags, folder and message text; recent sessions are listed while the field is empty,
   content matches show a snippet, and archived matches restore before opening. The action is
   `session-search` under `[keys.leader]`.

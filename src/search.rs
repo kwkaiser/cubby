@@ -831,13 +831,12 @@ mod tests {
     fn leader_ff_opens_session_search() {
         let (k, errors) = Keymap::new(&Default::default());
         assert!(errors.is_empty(), "{errors:?}");
-        assert!(matches!(k.walk(Scope::Leader, &[key("F", true), key("F", true)]), Walk::Done("session-search")));
         assert!(matches!(k.walk(Scope::Leader, &[key("f", false), key("f", false)]), Walk::Done("session-search")));
         let mut s = app();
         let mut tx = Tx::default();
         s.leader = Some(0.0);
-        assert!(crate::workspace::capture(&mut s, &key("F", true), &mut tx));
-        assert!(crate::workspace::capture(&mut s, &key("F", true), &mut tx));
+        assert!(crate::workspace::capture(&mut s, &key("f", false), &mut tx));
+        assert!(crate::workspace::capture(&mut s, &key("f", false), &mut tx));
         assert!(s.search.is_open());
     }
 
