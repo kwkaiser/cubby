@@ -689,6 +689,7 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
     let title = if info.title.trim().is_empty() { "Untitled".to_owned() } else { info.title.trim().to_owned() };
     let confirming = s.confirm_delete.as_deref() == Some(id.as_str());
     let open_id = id.clone();
+    let hover_id = id.clone();
     let mut r = row()
         .key(format!("session-{id}"))
         .role("button")
@@ -706,6 +707,7 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
         .cursor(Cursor::Pointer)
         .motion(glide(rm))
         .transition(fade(rm).hold_layout())
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| s.hover_prefetch_session(&hover_id, inside, tx))
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_session(&open_id, tx));
     let busy = s.busy.contains(id.as_str());
     r = r.child(state_dot(p, format!("state-{id}"), s.agent_state(&id), rm));
