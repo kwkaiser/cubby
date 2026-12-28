@@ -136,6 +136,10 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     changed
 }
 
+pub fn resync(s: &mut App, dir: &str) {
+    mcp::sync_on(s, &ServerKey::sidecar(), dir);
+}
+
 pub fn resync_loaded(s: &mut App, loc: Option<&str>) {
     let server = ServerKey::sidecar();
     let dirs: Vec<String> = s

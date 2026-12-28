@@ -157,12 +157,14 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   active session's folder with their connection status, toggles them, signs in to OAuth servers,
   signs out stored credentials, and shows or copies connection errors. The shortcuts are the
   `mcp` action under `[keys.leader]` and `[keys.global]`. With a local OpenCode server, cubby also
-  loads `mcpServers` from `.mcp.json` files in the active session's folder and its ancestors,
+  loads `mcpServers` from `.mcp.json` files for the repo the session is working in, following
+  shell `workdir`, `cd`, and file-tool paths in the transcript into repos (and their ancestors),
   expanding `${VAR}` and `${VAR:-default}` references from the process environment and
-  `.env`/`.env.mcp` files along that path. Changes reload while the session is active; runtime
-  servers are re-applied after `location.shutdown` or a server reconnect. Toggling a server off
-  in Cubby records a persistent override in `~/.local/state/cubby/mcp.toml`; matching servers
-  loaded from `.mcp.json` in any folder stay disabled until toggled back on.
+  `.env`/`.env.mcp` files along that path. Navigating to another repo swaps the resulting servers
+  in the session's location and refreshes the MCP list. Changes reload while the session is
+  active; runtime servers are re-applied after `location.shutdown` or a server reconnect.
+  Toggling a server off in Cubby records a persistent override in `~/.local/state/cubby/mcp.toml`;
+  matching servers loaded from `.mcp.json` in any folder stay disabled until toggled back on.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
