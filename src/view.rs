@@ -54,7 +54,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .children(shown.map(|shown| fullscreen_panel(s, p, rm, shown))),
+                    .children(shown.map(|shown| fullscreen_panel(s, p, rm, shown, titlebar_inset))),
             )
     } else {
         let main = col()
@@ -128,7 +128,7 @@ fn panel_body(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
     }
 }
 
-fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
+fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel, titlebar_inset: f32) -> El {
     col()
         .key("side-panel")
         .w_full()
@@ -137,7 +137,7 @@ fn fullscreen_panel(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
         .min_h(0.0)
         .h_full()
         .fill(p.bg_base)
-        .child(panel_tabs(s, p))
+        .child(panel_tabs(s, p, titlebar_inset))
         .child(panel_body(s, p, rm, shown))
 }
 
@@ -149,7 +149,7 @@ fn drawer(s: &App, p: &Pal, rm: bool, shown: Option<Panel>) -> Option<El> {
             .h_full()
             .fill(p.bg_base)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            .child(panel_tabs(s, p))
+            .child(panel_tabs(s, p, 0.0))
             .child(panel_body(s, p, rm, shown));
         if s.panel_dragging {
             panel.live_width(&s.panel_live)
@@ -466,7 +466,7 @@ fn directory_prompt(s: &App, p: &Pal) -> Vec<El> {
     ui::dialog("directory", p, card, Some(120.0), App::close_directory_prompt)
 }
 
-fn panel_tabs(s: &App, p: &Pal) -> El {
+fn panel_tabs(s: &App, p: &Pal, titlebar_inset: f32) -> El {
     let tabs: Vec<El> = crate::bridge::panel_tabs(s, p)
         .into_iter()
         .enumerate()
@@ -496,7 +496,8 @@ fn panel_tabs(s: &App, p: &Pal) -> El {
         .key("panel-tabs")
         .w_full()
         .h(44.0)
-        .px(10.0)
+        .pl(10.0 + titlebar_inset)
+        .pr(10.0)
         .gap(4.0)
         .center_y()
         .border_sides([0.0, 0.0, 0.0, 1.0], p.border)
