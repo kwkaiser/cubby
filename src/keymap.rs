@@ -61,6 +61,7 @@ pub const ACTIONS: &[Action] = &[
     act(Global, "leader", &["ctrl+a"], "leader"),
     act(Global, "new-session", &["mod+n"], "new session"),
     act(Global, "review", &["mod+shift+r"], "review panel"),
+    act(Global, "dictate", &["mod+shift+m"], "dictate (hold to talk)"),
     act(Global, "zoom-in", &["mod+=", "mod+plus"], "zoom in"),
     act(Global, "zoom-out", &["mod+minus"], "zoom out"),
     act(Global, "zoom-reset", &["mod+0"], "reset zoom"),
@@ -237,6 +238,10 @@ impl Keymap {
 
     fn actions(scope: Scope) -> impl Iterator<Item = &'static Action> {
         ACTIONS.iter().filter(move |a| a.scope == scope)
+    }
+
+    pub fn chords(&self, scope: Scope, id: &str) -> impl Iterator<Item = Chord> {
+        self.seqs(scope, id).iter().filter(|s| s.len() == 1).map(|s| s[0])
     }
 
     pub fn hit(&self, scope: Scope, id: &str, ev: &KeyEvent) -> bool {

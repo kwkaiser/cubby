@@ -88,6 +88,8 @@ pub struct App {
     pub plugins: crate::plugins::Plugins,
     pub plugin_dialog: Option<(String, serde_json::Value)>,
     pub composer_mode: Option<String>,
+    pub dictation: opencode_feature_dictation::Dictation,
+    pub blurred: bool,
     pub dark: bool,
     pub dark_seen: std::cell::Cell<bool>,
     pub scheme: Option<rune::ColorScheme>,
@@ -172,6 +174,8 @@ impl App {
             plugins: Default::default(),
             plugin_dialog: None,
             composer_mode: None,
+            dictation: Default::default(),
+            blurred: false,
             dark: true,
             dark_seen: std::cell::Cell::new(true),
             scheme: None,
@@ -364,6 +368,7 @@ impl App {
         if let Some(ws) = ws {
             self.draft_workspace = Some(ws).filter(|w| !w.is_empty());
         }
+        crate::dictation::cancel(self);
         self.active = None;
         self.confirm_delete = None;
         self.edit = TextEdit::new("");
@@ -423,6 +428,41 @@ impl App {
             prompt.model = Some(model);
         }
         Some((mid, prompt))
+    }
+
+    pub fn send_from(&mut self, from: &str, tx: &mut Tx) {
+        let raw = self.edit.text.clone();
+        if opencode_feature_composer_input::slash::run_slash(self, &raw, tx) {
+            return;
+        }
+        let Some((mid, mut prompt)) = self.compose() else { return };
+        crate::suggest::command(self, &mut prompt);
+        crate::suggest::wire(self, &mut prompt);
+        let entry = Entry::of(&self.edit);
+        let session = match self.active.clone() {
+            Some(session) => {
+                self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
+                session
+            }
+            None => {
+                let session = opencode_kit::client::session_id();
+                self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
+                self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
+                self.active = Some(session.clone());
+                self.adopt_draft(&session);
+                session
+            }
+        };
+        if let Some(t) = self.transcripts.get_mut(&session) {
+            t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
+        }
+        self.busy.insert(session.clone());
+        let focused = self.edit.focused;
+        self.edit = TextEdit::new("");
+        self.edit.focused = focused;
+        self.history.add(entry, false);
+        opencode_feature_composer_input::suggestions::suggest_drop(self);
+        session_view::composer::land(self, &session, &mid, from, tx);
     }
 }
 
@@ -587,38 +627,10 @@ impl ComposerHost for App {
         if self.suggest.state.is_open() {
             return;
         }
-        let raw = self.edit.text.clone();
-        if opencode_feature_composer_input::slash::run_slash(self, &raw, tx) {
+        if crate::dictation::submit(self, tx) {
             return;
         }
-        let Some((mid, mut prompt)) = self.compose() else { return };
-        crate::suggest::command(self, &mut prompt);
-        crate::suggest::wire(self, &mut prompt);
-        let entry = Entry::of(&self.edit);
-        let session = match self.active.clone() {
-            Some(session) => {
-                self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
-                session
-            }
-            None => {
-                let session = opencode_kit::client::session_id();
-                self.write(Write::StartAs { session: session.clone(), directory: self.directory.clone(), prompt: prompt.clone() });
-                self.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
-                self.active = Some(session.clone());
-                self.adopt_draft(&session);
-                session
-            }
-        };
-        if let Some(t) = self.transcripts.get_mut(&session) {
-            t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
-        }
-        self.busy.insert(session.clone());
-        let focused = self.edit.focused;
-        self.edit = TextEdit::new("");
-        self.edit.focused = focused;
-        self.history.add(entry, false);
-        opencode_feature_composer_input::suggestions::suggest_drop(self);
-        session_view::composer::land(self, &session, &mid, "prompt", tx);
+        self.send_from("prompt", tx);
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
         if let Some(id) = self.active.clone() {
@@ -627,6 +639,9 @@ impl ComposerHost for App {
         tx.instant();
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.suggest.state.is_open() && crate::dictation::escape(self, ev, tx) {
+            return true;
+        }
         if self.plugin_key(ev, tx) {
             return true;
         }
@@ -639,7 +654,14 @@ impl ComposerHost for App {
         }
         opencode_feature_composer_input::suggestions::history_key(self, ev, tx)
     }
+    fn composer_dictating(&self) -> bool {
+        self.dictation.active()
+    }
+    fn composer_before_editor(&self, p: &Pal) -> Option<rune::El> {
+        crate::dictation::preview(self, p)
+    }
     fn composer_on_change(&mut self, tx: &mut Tx) {
+        crate::dictation::dismiss_error(self);
         self.plugins.text_changed(&self.edit.text);
         opencode_feature_composer_input::suggestions::suggest_input(self, tx);
     }
@@ -681,7 +703,8 @@ impl ComposerHost for App {
         vec![rune::row().key("toolbar-items").grow(1.0).shrink().min_w(0.0).h(28.0).gap(2.0).center_y().children(opencode_pickers::view::triggers(self, p))]
     }
     fn composer_toolbar_trailing(&self, p: &Pal, _scope: &str) -> Vec<rune::El> {
-        crate::bridge::mode_badge(self, p).into_iter().collect()
+        let mic = crate::dictation::toolbar(self, p).map(|mic| mic.mr(6.0));
+        crate::bridge::mode_badge(self, p).into_iter().chain(mic).collect()
     }
 }
 

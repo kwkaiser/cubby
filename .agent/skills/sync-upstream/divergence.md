@@ -23,7 +23,7 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 
 Don't port changes to these. Mention one only if it becomes newly attractive.
 
-- Browser pane, office preview, MCP apps, dictation, automations, inbox and prompt queue
+- Browser pane, office preview, MCP apps, automations, inbox and prompt queue
 - Projects, session switcher, multi-window, split panes, tab previews
 - Settings UI, updater, installer, tips, diagnostics export
 - Web and mobile builds, touch and narrow layouts, WSL and SSH plugins
