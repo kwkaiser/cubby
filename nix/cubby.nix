@@ -2,10 +2,11 @@
 , stdenv
 , craneLib
 , callPackage
-, fetchgit
+, linkFarm
 , pkg-config
 , patchelf
 , zstd
+, kache
 , wayland
 , libxkbcommon
 , vulkan-loader
@@ -20,22 +21,14 @@
 , dbus
 , udev
 , ghostty
+, opencode
+, compilerCacheDir ? "/nix/var/cache/kache"
 }:
 
 let
   manifest = lib.importTOML ../Cargo.toml;
-  lock = builtins.fromTOML (builtins.readFile ../Cargo.lock);
 
-  gitSource = name:
-    (lib.findFirst (p: p.name == name) (throw "missing Cargo.lock package ${name}") lock.package).source;
-
-  opencodeRev = manifest.dependencies.opencode-kit.rev;
-  opencodeHash = "sha256-5qCkGE3la6NDL5spaHBGS47Ge/L0E3r0Ze8CumC6Ja4=";
-  opencodeSrc = fetchgit {
-    url = manifest.dependencies.opencode-kit.git;
-    rev = opencodeRev;
-    sha256 = opencodeHash;
-  };
+  cargoVendorDir = callPackage ./vendor.nix { inherit craneLib opencode; };
 
   libghostty-vt = callPackage "${ghostty}/nix/libghostty-vt.nix" {
     revision = ghostty.shortRev;
@@ -69,36 +62,6 @@ let
     ];
   };
 
-  cargoVendorDir = craneLib.vendorCargoDeps {
-    cargoLock = ../Cargo.lock;
-    outputHashes = {
-      "${gitSource "opencode-kit"}" = opencodeHash;
-      "${gitSource "psychoscript"}" = "sha256-uTNGxrulqKNyjryYfWK0Aqg3l8W+ufcFyt++iOaTYrM=";
-      "${gitSource "rune"}" = "sha256-keD2dXX0P1pr00S3WdPMxBvLT4vwOLvZ870Vz3A1Wzs=";
-    };
-    overrideVendorGitCheckout = ps: drv:
-      drv.overrideAttrs (old: {
-        preInstall = (old.preInstall or "") + ''
-          find . -name Cargo.toml.orig -delete
-        '';
-        postInstall =
-          (old.postInstall or "")
-          + lib.optionalString (lib.any (p: p.name == "opencode-kit") ps) ''
-            chmod -R u+w $out
-            ln -s ${opencodeSrc}/packages/desktop/apps/desktop/assets $out/opencode-ui-0.0.1/assets
-            ln -s ${opencodeSrc}/packages/desktop/crates/opencode-kit/src/json/packed.rs $out/opencode-ui-0.0.1/packed.rs
-            substituteInPlace $out/opencode-ui-0.0.1/build.rs --replace-fail '../../apps/desktop/assets' 'assets'
-            substituteInPlace $out/opencode-ui-0.0.1/build_themes.rs --replace-fail '../opencode-kit/src/json/packed.rs' 'packed.rs'
-
-            ln -s ${opencodeSrc}/packages/desktop/apps/desktop/assets/sounds $out/opencode-platform-0.0.1/sounds
-            substituteInPlace $out/opencode-platform-0.0.1/build.rs --replace-fail '../../apps/desktop/assets/sounds' 'sounds'
-
-            ln -s ${opencodeSrc}/packages/desktop/plugins $out/opencode-plugin-spec-1.0.0/plugins
-            substituteInPlace $out/opencode-plugin-spec-1.0.0/src/lib.rs --replace-fail '../../../plugins/' '../plugins/'
-          '';
-      });
-  };
-
   commonArgs = {
     pname = manifest.package.name;
     inherit (manifest.package) version;
@@ -110,10 +73,25 @@ let
     doCheck = false;
     inherit cargoVendorDir;
     preBuild = ''
-      if ! grep -qF 'GHOSTTY_COMMIT: &str = "${ghostty.rev}"' ${opencodeSrc}/packages/desktop/crates/terminal/build_support.rs; then
+      if ! grep -qF 'GHOSTTY_COMMIT: &str = "${ghostty.rev}"' ${opencode}/packages/desktop/crates/terminal/build_support.rs; then
         echo "the ghostty flake input does not match the commit pinned by opencode's terminal crate:" >&2
-        grep -F 'GHOSTTY_COMMIT: &str' ${opencodeSrc}/packages/desktop/crates/terminal/build_support.rs >&2
+        grep -F 'GHOSTTY_COMMIT: &str' ${opencode}/packages/desktop/crates/terminal/build_support.rs >&2
         exit 1
+      fi
+    '' + lib.optionalString (compilerCacheDir != null) ''
+      if [ -w ${compilerCacheDir} ]; then
+        export RUSTC_WRAPPER=${kache}/bin/kache
+        export KACHE_CACHE_DIR=${compilerCacheDir}
+        export KACHE_RUNTIME_DIR=$TMPDIR/kache
+      else
+        echo "${compilerCacheDir} is not writable by $(id -un); building without the compiler cache" >&2
+      fi
+    '';
+  } // lib.optionalAttrs (compilerCacheDir != null) {
+    postBuild = ''
+      if [ -n "''${RUSTC_WRAPPER:-}" ]; then
+        ${kache}/bin/kache stats || true
+        ${kache}/bin/kache daemon stop || true
       fi
     '';
   };
@@ -121,13 +99,23 @@ let
   cargoArtifacts = craneLib.buildDepsOnly (commonArgs // {
     buildPhaseCargoCommand = "cargoWithProfile build --locked";
   });
+
+  buildCache = linkFarm "cubby-build-cache" {
+    deps = cargoArtifacts;
+    vendor = cargoVendorDir;
+    ghostty = libghostty-vt.dev;
+  };
 in
 craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts;
+  disallowedReferences = [ cargoVendorDir ];
+  postInstall = lib.optionalString (compilerCacheDir != null) ''
+    sed -i 's!/kache/cc-root/[a-z0-9]\{32\}-!/kache/cc-root/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-!g' $out/bin/cubby
+  '';
   postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/cubby
   '';
-  passthru = { inherit libghostty-vt runtimeLibs; };
+  passthru = { inherit buildCache cargoVendorDir libghostty-vt runtimeLibs; };
   meta = {
     description = "Desktop client for opencode";
     mainProgram = "cubby";

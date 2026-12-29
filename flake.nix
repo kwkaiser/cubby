@@ -49,7 +49,7 @@
           pkgs = pkgsFor system;
           craneLib = crane.mkLib pkgs;
         in {
-          cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty craneLib; };
+          cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty opencode craneLib; };
           default = self.packages.${system}.cubby;
         }
         // lib.optionalAttrs (nodeModulesHashes ? ${system}) {
@@ -64,13 +64,14 @@
         system:
         let
           pkgs = pkgsFor system;
-          inherit (self.packages.${system}.cubby) runtimeLibs;
+          inherit (self.packages.${system}.cubby) cargoVendorDir libghostty-vt runtimeLibs;
         in
         {
           default = pkgs.mkShell {
             packages =
               with pkgs;
               [
+                (callPackage ./nix/cargo.nix { inherit cargoVendorDir libghostty-vt; })
                 rustc
                 cargo
                 rustfmt
