@@ -81,6 +81,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= dictation::poll(s, now, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
+    changed |= s.view.media.poll();
     changed |= session_view::poll(s, now, tx);
     changed |= opencode_pickers::hover::poll(s, now, tx);
     changed
