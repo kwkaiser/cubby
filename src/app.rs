@@ -74,6 +74,7 @@ pub struct App {
     pub hover_prefetch: Option<(String, f64)>,
     pub busy: HashSet<String>,
     pub sync: crate::sync::State,
+    pub recovery: crate::recovery::State,
     pub unseen: HashSet<String>,
     pub unseen_since: Option<(String, f64)>,
     pub edit: TextEdit,
@@ -241,6 +242,7 @@ impl App {
             hover_prefetch: None,
             busy: HashSet::new(),
             sync: Default::default(),
+            recovery: Default::default(),
             unseen: HashSet::new(),
             unseen_since: None,
             edit,
@@ -874,11 +876,7 @@ pub fn arg(flag: &str) -> Option<String> {
 pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
     let next = match &s.conn {
         Conn::Connecting(rx) => match rx.try_recv() {
-            Ok(Ok(server)) => {
-                let Some(waker) = s.waker.clone() else { return false };
-                let (reads, writes, inbox) = opencode_kit::client::connect(server.clone(), waker);
-                Some(Conn::Live(Link { server, reads, writes, inbox }))
-            }
+            Ok(Ok(server)) => return go_live(s, server, tx),
             Ok(Err(e)) => Some(Conn::Failed(e)),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Conn::Failed("connection thread died".into())),
@@ -887,13 +885,19 @@ pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
     };
     let Some(next) = next else { return false };
     s.conn = next;
-    if let Some(server) = s.link().map(|l| l.server.clone()) {
-        s.set_media_fetch(server);
-        s.reload_catalog();
-        opencode_feature_connect::sync_catalogs(s, None);
-        s.refresh_sessions();
-        s.request_active();
-    }
+    tx.instant();
+    true
+}
+
+pub fn go_live(s: &mut App, server: Server, tx: &mut Tx) -> bool {
+    let Some(waker) = s.waker.clone() else { return false };
+    let (reads, writes, inbox) = opencode_kit::client::connect(server.clone(), waker);
+    s.conn = Conn::Live(Link { server: server.clone(), reads, writes, inbox });
+    s.set_media_fetch(server);
+    s.reload_catalog();
+    opencode_feature_connect::sync_catalogs(s, None);
+    s.refresh_sessions();
+    s.request_active();
     tx.instant();
     true
 }

@@ -114,13 +114,13 @@ merge_context() {
 
 cmd_bump() {
   resolve "${1:-}"
-  [ -z "$(git -C "$root" status --porcelain -- Cargo.toml Cargo.lock DEVELOPMENT.md "$ctx" "$fonts")" ] || die "commit or discard changes to the pinned files first"
+  [ -z "$(git -C "$root" status --porcelain -- Cargo.toml Cargo.lock DEVELOPMENT.md flake.nix flake.lock "$ctx" "$fonts")" ] || die "commit or discard changes to the pinned files first"
   if [ "$old_oc" = "$new_oc" ]; then echo "already at $new_oc"; return; fi
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
 
   local f
-  for f in Cargo.toml DEVELOPMENT.md; do
+  for f in Cargo.toml DEVELOPMENT.md flake.nix; do
     sed -e "s/$old_oc/$new_oc/g" -e "s/$old_rune/$new_rune/g" "$root/$f" >"$tmp/pins"
     cat "$tmp/pins" >"$root/$f"
   done
@@ -131,6 +131,8 @@ cmd_bump() {
   done
   merge_context
   (cd "$root" && cargo metadata --format-version 1 >/dev/null)
+  nix flake lock "$root"
+  echo "update nodeModulesHashes in flake.nix: build .#opencode and check the hash it reports"
   echo "opencode $old_oc -> $new_oc"
   echo "rune     $old_rune -> $new_rune"
 }

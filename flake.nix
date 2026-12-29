@@ -9,6 +9,11 @@
       flake = false;
     };
 
+    opencode = {
+      url = "github:anomalyco/opencode/09fb927b6d2ec0baf56c7049d5c442efc4db52d8";
+      flake = false;
+    };
+
     hex = {
       url = "github:anomalyco/hex";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -23,6 +28,7 @@
       self,
       nixpkgs,
       ghostty,
+      opencode,
       hex,
       crane,
       ...
@@ -34,6 +40,7 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
+      nodeModulesHashes.aarch64-darwin = "sha256-TTCOuptIbTZGUMVttpnZPzp4RIXwhHHtOjaY/sBuPKA=";
       pkgsFor = system: nixpkgs.legacyPackages.${system};
     in
     {
@@ -44,6 +51,12 @@
         in {
           cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty craneLib; };
           default = self.packages.${system}.cubby;
+        }
+        // lib.optionalAttrs (nodeModulesHashes ? ${system}) {
+          opencode = pkgs.callPackage ./nix/opencode.nix {
+            inherit opencode;
+            nodeModulesHash = nodeModulesHashes.${system};
+          };
         }
       );
 

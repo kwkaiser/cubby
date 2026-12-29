@@ -15,6 +15,7 @@ mod mcp;
 mod mcp_json;
 mod filter;
 mod find;
+mod recovery;
 mod remote;
 mod search;
 mod plugins;
@@ -55,6 +56,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.set_color_scheme(scheme);
     }
     changed |= app::poll_conn(s, tx);
+    changed |= recovery::poll(s, tx);
     changed |= app::poll_catalog(s);
     changed |= app::poll_prefetches(s, tx);
     changed |= app::poll_hover_prefetch(s, now, tx);

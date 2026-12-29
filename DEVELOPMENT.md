@@ -175,11 +175,17 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 (tags, paired servers) lives in TOML under `~/.local/state/cubby/`. User plugins load from
 `~/.config/cubby/plugins/<id>/`.
 
-By default cubby runs its own local OpenCode server: it reuses the one recorded in
-`~/.local/state/cubby/opencode.toml` if it is still answering, otherwise it starts
-`<opencode> serve --hostname 127.0.0.1 --port 0` and saves the address and password there.
-Set `server` (and `password` when needed) to connect to an existing OpenCode server instead;
-`opencode` selects the executable used for the local server. OpenCode servers sharing a database do
+By default cubby uses OpenCode's managed service when `~/.local/state/opencode/service.json`
+names one that answers; it never starts, upgrades or stops that service. Otherwise it reuses its own
+server, recorded in `~/.local/state/cubby/opencode.toml`, or starts
+`<opencode> serve --hostname 127.0.0.1 --port 0` and saves the address and password there. A lock
+file keeps two cubby launches from both starting one. The server runs from cubby's state directory
+and outlives cubby. If the server in use disappears, cubby waits ten seconds for it or the managed
+service to return, then falls back the same way, starting at most three servers in ten minutes.
+On Apple silicon the home-manager module sets `opencode` to a build of the revision cubby's crates
+are pinned to, so no separate OpenCode install is needed; other systems use `opencode` on `PATH`
+until their hash is added to `nodeModulesHashes` in `flake.nix`. Set `server` (and `password` when needed) to connect to an
+existing OpenCode server instead; `opencode` selects the executable used for the local server. OpenCode servers sharing a database do
 not share live events, so cubby also refreshes its session list every five seconds to pick up
 sessions created through another server, such as the one OpenCode mobile connects to.
 
