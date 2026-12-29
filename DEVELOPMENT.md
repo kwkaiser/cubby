@@ -179,7 +179,9 @@ By default cubby runs its own local OpenCode server: it reuses the one recorded 
 `~/.local/state/cubby/opencode.toml` if it is still answering, otherwise it starts
 `<opencode> serve --hostname 127.0.0.1 --port 0` and saves the address and password there.
 Set `server` (and `password` when needed) to connect to an existing OpenCode server instead;
-`opencode` selects the executable used for the local server.
+`opencode` selects the executable used for the local server. OpenCode servers sharing a database do
+not share live events, so cubby also refreshes its session list every five seconds to pick up
+sessions created through another server, such as the one OpenCode mobile connects to.
 
 Keybindings live under `[keys.<section>]` in the same file, by action id: `global`, `leader`,
 `nav`, `dialog`, `picker`, `filter` and `find`. A value is a key spec or a list of alternatives,
