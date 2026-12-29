@@ -40,6 +40,7 @@ pub struct State {
     next_scan: f64,
     last_error: Option<String>,
     disabled: BTreeSet<String>,
+    global: Option<PathBuf>,
     replies: (Sender<Reply>, Receiver<Reply>),
 }
 
@@ -53,6 +54,7 @@ impl Default for State {
             next_scan: 0.0,
             last_error: None,
             disabled: BTreeSet::new(),
+            global: None,
             replies: channel(),
         }
     }
@@ -60,7 +62,7 @@ impl Default for State {
 
 impl State {
     pub fn load() -> Self {
-        let mut state = Self::default();
+        let mut state = Self { global: global_path(), ..Self::default() };
         if let Some(path) = state_path() {
             state.load_from(&path);
         }
@@ -103,6 +105,13 @@ fn state_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
     Some(base.join("cubby/mcp.toml"))
+}
+
+fn global_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("cubby/mcp.json"))
 }
 
 fn override_from_reply(reply: &opencode_feature_mcp::McpReply) -> Option<(String, bool)> {
@@ -209,11 +218,11 @@ pub fn poll(s: &mut App) -> bool {
     }
 
     let focus = focus_directory(s, &dir);
-    let mut target = match load_directory(&focus) {
+    let mut target = match load_focus(&focus, s.mcp_json.global.as_deref()) {
         Ok(target) => target,
         Err(error) => {
             if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
-                s.status = Some(format!("MCP .mcp.json: {error}"));
+                s.status = Some(format!("MCP: {error}"));
                 s.mcp_json.last_error = Some(error);
                 changed = true;
             }
@@ -407,12 +416,12 @@ fn diff(old: &Configs, target: &Configs) -> Vec<Op> {
     ops
 }
 
-fn load_directory(dir: &str) -> Result<Configs, String> {
+fn load_focus(dir: &str, global: Option<&Path>) -> Result<Configs, String> {
     let base = std::env::vars().collect();
-    load_directory_with_env(dir, &base)
+    load_focus_with_env(dir, &base, global)
 }
 
-fn load_directory_with_env(dir: &str, base: &Env) -> Result<Configs, String> {
+fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>) -> Result<Configs, String> {
     let root = Path::new(dir);
     if !root.is_dir() {
         return Ok(Configs::new());
@@ -426,7 +435,7 @@ fn load_directory_with_env(dir: &str, base: &Env) -> Result<Configs, String> {
     chain.reverse();
     let mut env = base.clone();
     let mut file_env = Env::new();
-    let mut configs = Configs::new();
+    let mut repo = Configs::new();
     for dir in chain {
         for name in [".env", ".env.mcp"] {
             if let Ok(text) = fs::read_to_string(dir.join(name)) {
@@ -436,16 +445,20 @@ fn load_directory_with_env(dir: &str, base: &Env) -> Result<Configs, String> {
             }
         }
         if dir.join(".mcp.json").is_file() {
-            let entries = parse_mcp_file(&dir, &env, &file_env)?;
-            configs.extend(entries);
+            let entries = parse_mcp_file(&dir.join(".mcp.json"), &dir, &env, &file_env)?;
+            repo.extend(entries);
         }
     }
+    let mut configs = match global {
+        Some(path) if path.is_file() => parse_mcp_file(path, root, &env, &file_env)?,
+        _ => Configs::new(),
+    };
+    configs.extend(repo);
     Ok(configs)
 }
 
-fn parse_mcp_file(dir: &Path, env: &Env, file_env: &Env) -> Result<Configs, String> {
-    let path = dir.join(".mcp.json");
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn parse_mcp_file(path: &Path, dir: &Path, env: &Env, file_env: &Env) -> Result<Configs, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let servers = root
         .get("mcpServers")
@@ -478,6 +491,9 @@ fn convert_server(raw: &Value, env: &Env, file_env: &Env, dir: &Path) -> Result<
                 out.insert(key.clone(), json!(expand(value, env)));
             }
             cfg.insert("headers".into(), Value::Object(out));
+        }
+        if let Some(oauth) = convert_oauth(obj.get("oauth"), env)? {
+            cfg.insert("oauth".into(), oauth);
         }
     } else {
         let command = obj.get("command").and_then(Value::as_str).ok_or("missing command or url")?;
@@ -518,6 +534,47 @@ fn convert_server(raw: &Value, env: &Env, file_env: &Env, dir: &Path) -> Result<
         cfg.insert("disabled".into(), json!(disabled));
     }
     Ok(Some(Value::Object(cfg)))
+}
+
+fn convert_oauth(raw: Option<&Value>, env: &Env) -> Result<Option<Value>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    if let Some(false) = raw.as_bool() {
+        return Ok(Some(json!(false)));
+    }
+    let obj = raw.as_object().ok_or("oauth must be an object or false")?;
+    let mut out = Map::new();
+    for (input, output) in [
+        ("clientId", "client_id"),
+        ("client_id", "client_id"),
+        ("clientSecret", "client_secret"),
+        ("client_secret", "client_secret"),
+        ("scope", "scope"),
+        ("redirectUri", "redirect_uri"),
+        ("redirect_uri", "redirect_uri"),
+        ("authServerMetadataUrl", "auth_server_metadata_url"),
+        ("auth_server_metadata_url", "auth_server_metadata_url"),
+    ] {
+        if let Some(value) = obj.get(input) {
+            let value = value.as_str().ok_or_else(|| format!("oauth {input} must be a string"))?;
+            out.entry(output.to_owned()).or_insert_with(|| json!(expand(value, env)));
+        }
+    }
+    for input in ["callbackPort", "callback_port"] {
+        if let Some(value) = obj.get(input) {
+            let port = match value {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) => text.parse().ok(),
+                _ => None,
+            }
+            .filter(|port| (1..=65535).contains(port))
+            .ok_or_else(|| format!("oauth {input} must be a port number"))?;
+            out.entry("callback_port".to_owned()).or_insert_with(|| json!(port));
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Value::Object(out)))
 }
 
 fn parse_dotenv(text: &str, env: &mut Env) -> Vec<(String, String)> {
@@ -794,7 +851,7 @@ mod tests {
         )
         .unwrap();
         let base = env_map(&[]);
-        let configs = load_directory_with_env(sub.to_str().unwrap(), &base).unwrap();
+        let configs = load_focus_with_env(sub.to_str().unwrap(), &base, None).unwrap();
         assert_eq!(configs.len(), 4);
         assert_eq!(configs["gone"]["url"], "http://old");
         assert_eq!(configs["shared"]["type"], "remote");
@@ -853,7 +910,7 @@ mod tests {
     #[test]
     fn load_directory_is_empty_without_file() {
         let root = temp_dir("empty");
-        assert!(load_directory(root.to_str().unwrap()).unwrap().is_empty());
+        assert!(load_focus_with_env(root.to_str().unwrap(), &Env::new(), None).unwrap().is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -943,6 +1000,58 @@ mod tests {
     }
 
     #[test]
+    fn sync_puts_global_servers_with_overrides() {
+        use std::io::Write as _;
+        let root = temp_dir("global-sync");
+        let config = temp_dir("global-config");
+        let global = config.join("mcp.json");
+        fs::write(&global, r#"{"mcpServers":{"docs":{"url":"https://example.test/global"}}}"#).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, body) = read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send((line, body));
+        });
+        let mut s = App::init();
+        s.headless = true;
+        s.tags = crate::tags::Tags::default();
+        s.mcp_json = State::default();
+        s.mcp_json.global = Some(global);
+        s.mcp_json.disabled.insert("docs".into());
+        let root_text = root.to_string_lossy().into_owned();
+        s.directory = root_text.clone();
+        let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async {
+            std::ops::ControlFlow::Continue(())
+        });
+        let (_inbox_tx, inbox) = channel();
+        s.conn = crate::app::Conn::Live(crate::app::Link {
+            server: opencode_kit::client::Server::anonymous(&format!("http://{addr}")),
+            reads,
+            writes,
+            inbox,
+        });
+        s.clock = 1.0;
+        poll(&mut s);
+        let (line, body) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert!(
+            line.starts_with(&format!("PUT /api/experimental/mcp/docs?location%5Bdirectory%5D={}", encode_component(&root_text))),
+            "{line}"
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["config"]["url"], "https://example.test/global");
+        assert_eq!(body["config"]["disabled"], true);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[test]
     fn manual_overrides_disable_matching_servers() {
         let mut configs = Configs::new();
         configs.insert("docs".into(), json!({"type": "remote", "url": "https://docs"}));
@@ -966,6 +1075,44 @@ mod tests {
         let mut loaded = State::default();
         loaded.load_from(&path);
         assert_eq!(loaded.disabled, state.disabled);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn loads_global_servers_with_repo_overrides() {
+        let root = temp_dir("global");
+        let repo = root.join("repo");
+        let config = root.join("config");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let global = config.join("mcp.json");
+        fs::write(
+            &global,
+            r#"{
+                "mcpServers": {
+                    "global": {"url": "https://global.test/${GLOBAL_TOKEN}"},
+                    "shared": {"url": "https://global.test/shared"},
+                    "oauth": {
+                        "type": "http",
+                        "url": "https://oauth.test",
+                        "oauth": {"clientId": "client", "callbackPort": 3118}
+                    },
+                    "local": {"command": "tool", "args": ["--flag"]},
+                    "off": {"url": "https://off.test", "oauth": false}
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(repo.join(".env.mcp"), "GLOBAL_TOKEN=from-env\n").unwrap();
+        fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"shared":{"url":"https://repo.test"}}}"#).unwrap();
+        let configs = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global)).unwrap();
+        assert_eq!(configs["global"]["url"], "https://global.test/from-env");
+        assert_eq!(configs["shared"]["url"], "https://repo.test");
+        assert_eq!(configs["oauth"]["oauth"]["client_id"], "client");
+        assert_eq!(configs["oauth"]["oauth"]["callback_port"], 3118);
+        assert_eq!(configs["local"]["cwd"], json!(repo.to_string_lossy()));
+        assert_eq!(configs["off"]["oauth"], false);
+        assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&config.join("missing.json"))).unwrap().len() == 1);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -4,6 +4,7 @@ self:
 let
   cfg = config.programs.cubby;
   toml = pkgs.formats.toml { };
+  json = pkgs.formats.json { };
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
 
   binding = lib.types.either lib.types.str (lib.types.listOf lib.types.str);
@@ -74,6 +75,32 @@ in
       '';
     };
 
+    mcpServers = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          grafana = {
+            command = "mcp-grafana";
+            env = {
+              GRAFANA_URL = "https://stats.example.com";
+              GRAFANA_SERVICE_ACCOUNT_TOKEN = "''${GRAFANA_ACCESS_TOKEN}";
+            };
+          };
+          docs = {
+            type = "http";
+            url = "https://example.com/mcp";
+          };
+        }
+      '';
+      description = ''
+        Global MCP servers in the `mcpServers` shape (`command`/`args`/`env`,
+        or `type`/`url`/`headers`/`oauth`, with `''${VAR}` env references).
+        Written to {file}`$XDG_CONFIG_HOME/cubby/mcp.json`. Servers from
+        `.mcp.json` files in a session's folder take precedence over these.
+      '';
+    };
+
     settings = lib.mkOption {
       type = toml.type;
       default = { };
@@ -117,6 +144,10 @@ in
 
     xdg.configFile."cubby/config.toml" = lib.mkIf (settings != { }) {
       source = toml.generate "cubby-config.toml" settings;
+    };
+
+    xdg.configFile."cubby/mcp.json" = lib.mkIf (cfg.mcpServers != { }) {
+      source = json.generate "cubby-mcp.json" { inherit (cfg) mcpServers; };
     };
   };
 }
