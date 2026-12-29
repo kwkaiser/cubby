@@ -4,7 +4,6 @@ mod autotag;
 mod bridge;
 mod config;
 mod connect;
-mod costs;
 mod dictation;
 mod keymap;
 mod keys;
@@ -79,7 +78,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= mcp::poll(s, tx);
     changed |= mcp_json::poll(s);
     changed |= opencode_ui::popup::poll(s, tx);
-    changed |= costs::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
@@ -89,9 +87,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.costs.open {
-        return costs::capture(s, ev, tx);
-    }
     if search::capture(s, ev, tx) {
         return true;
     }
@@ -121,7 +116,7 @@ fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.costs.open || s.search.is_open() || s.mcp_modal_open() {
+    if s.search.is_open() || s.mcp_modal_open() {
         return false;
     }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
@@ -257,10 +252,6 @@ fn crowded(s: &mut App) {
 
 type Scene = (&'static str, fn(&mut App));
 
-fn costs_scene(s: &mut App) {
-    costs::scene(s);
-}
-
 fn mcp_scene(s: &mut App) {
     use opencode_feature_mcp::{Detail, Dialog};
     use opencode_kit::integration::{McpServer, McpStatus};
@@ -282,7 +273,7 @@ fn mcp_scene(s: &mut App) {
     mcp.insert_list(&server, dir, list, &mut Tx::default());
 }
 
-const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("costs", costs_scene), ("mcp", mcp_scene), ("permission", permission), ("permission-menu", |s| {
+const SCENES: &[Scene] = &[("status", status), ("crowded", crowded), ("empty", |_| {}), ("fixture", fixture), ("steps", steps_scene), ("mcp", mcp_scene), ("permission", permission), ("permission-menu", |s| {
     permission(s);
     s.perm_menu = Some("per_1".into());
 })];

@@ -103,7 +103,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::search::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
     layers.extend(opencode_ui::popup::view(s, p));
-    layers.extend(crate::costs::page(s, p, titlebar_inset));
     el().key("root")
         .w_full()
         .h_full()
@@ -616,7 +615,6 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         .fill(p.bg_deep);
     let inner = if s.sidebar_dragging { inner.live_width(&s.sidebar_live) } else { inner.w(width) };
     let inner = inner
-        .child(crate::costs::sidebar_button(s, p))
         .child(
             row()
                 .key("sidebar-heading")
