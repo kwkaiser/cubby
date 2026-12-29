@@ -163,15 +163,20 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   active session's folder with their connection status, toggles them, signs in to OAuth servers,
   signs out stored credentials, and shows or copies connection errors. The shortcuts are the
   `mcp` action under `[keys.leader]` and `[keys.global]`. With a local OpenCode server, cubby loads
-  global `mcpServers` from `~/.config/cubby/mcp.json`, plus `mcpServers` from `.mcp.json` files for
-  the repo the session is working in, following shell `workdir`, `cd`, and file-tool paths in the
-  transcript into repos (and their ancestors). Repo files override global servers with the same
-  name. `${VAR}` and `${VAR:-default}` references expand from the process environment and
-  `.env`/`.env.mcp` files along the repo path. Navigating to another repo swaps the resulting
-  servers in the session's location and refreshes the MCP list. Changes reload while the session is
-  active; runtime servers are re-applied after `location.shutdown` or a server reconnect.
-  Toggling a server off in Cubby records a persistent override in `~/.local/state/cubby/mcp.toml`;
-  matching global or `.mcp.json` servers stay disabled until toggled back on.
+  global `mcpServers` and the active MCP profile from `~/.config/cubby/mcp.json`, plus `mcpServers`
+  from `.mcp.json` files for the repo the session is working in, following shell `workdir`, `cd`,
+  and file-tool paths in the transcript into repos (and their ancestors). Profiles hold their own
+  `mcpServers` that add to or override the shared global servers; only the active profile's servers
+  are loaded. The profile bar under the MCP dialog switches profiles by click or the
+  `mcp-profile` action under `[keys.dialog]` (default `ctrl+tab`, which cycles); the choice is saved in
+  `~/.local/state/cubby/mcp.toml`, falling back to `mcp_profile` in `config.toml`, then the first
+  profile. Repo files override global and profile servers with the same name. `${VAR}` and
+  `${VAR:-default}` references expand from the process environment and `.env`/`.env.mcp` files
+  along the repo path. Navigating to another repo swaps the resulting servers in the session's
+  location and refreshes the MCP list. Changes reload while the session is active; runtime servers
+  are re-applied after `location.shutdown` or a server reconnect. Toggling a server off in Cubby
+  records a persistent override in `~/.local/state/cubby/mcp.toml`; matching global, profile or
+  `.mcp.json` servers stay disabled until toggled back on.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
@@ -182,7 +187,17 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 (tags, paired servers) lives in TOML under `~/.local/state/cubby/`. User plugins load from
 `~/.config/cubby/plugins/<id>/`, and global MCP servers load from `~/.config/cubby/mcp.json` in the
 same `{ "mcpServers": { ... } }` shape as `.mcp.json` (including `oauth` with `clientId` and
-`callbackPort`).
+`callbackPort`), with optional named profiles:
+
+```json
+{
+  "mcpServers": { "shared": { "url": "https://example.com/mcp" } },
+  "profiles": {
+    "work": { "mcpServers": { "notion": { "url": "https://mcp.notion.com/mcp" } } },
+    "personal": { "mcpServers": {} }
+  }
+}
+```
 
 By default cubby uses OpenCode's managed service when `~/.local/state/opencode/service.json`
 names one that answers; it never starts, upgrades or stops that service. Otherwise it reuses its own
@@ -238,6 +253,11 @@ programs.cubby = {
     command = "mcp-grafana";
     env.GRAFANA_URL = "https://stats.example.com";
   };
+  mcpProfiles.work.mcpServers.notion = {
+    type = "http";
+    url = "https://mcp.notion.com/mcp";
+  };
+  mcpProfile = "work";
   dictation = {
     enable = true;
     model = "parakeet_unified_en";

@@ -123,6 +123,7 @@ pub const ACTIONS: &[Action] = &[
     act(Dialog, "confirm", &["enter"], "confirm"),
     act(Dialog, "complete", &["tab"], "complete a path"),
     act(Dialog, "forget-server", &["ctrl+d"], "forget a server"),
+    act(Dialog, "mcp-profile", &["ctrl+tab"], "switch MCP profile"),
     act(Dialog, "close", &["escape"], "close"),
     act(Picker, "mark", &["tab"], "mark / unmark"),
     act(Picker, "apply", &["enter"], "apply marked tags"),
