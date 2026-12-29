@@ -118,6 +118,7 @@ pub struct App {
     pub panel_live: rune::Live<f32>,
     pub panel_dragging: bool,
     pub window_w: f32,
+    pub session_content_w: f32,
     pub steps: Option<(String, Option<String>)>,
     pub steps_open: HashSet<String>,
     pub steps_closing: HashMap<String, f64>,
@@ -285,6 +286,7 @@ impl App {
             panel_live,
             panel_dragging: false,
             window_w: 0.0,
+            session_content_w: session_view::style::CONTENT_W,
             steps: None,
             steps_open: HashSet::new(),
             steps_closing: HashMap::new(),
@@ -1038,6 +1040,9 @@ impl TimelineHost for App {
     }
     fn timeline_detail(&self) -> session_view::detail::Detail {
         self.cfg.detail_with(self.detail_preset)
+    }
+    fn content_width(&self) -> f32 {
+        self.session_content_w
     }
     fn with_transcript<R>(&self, session: &str, f: impl FnOnce(&Transcript) -> R) -> Option<R> {
         self.transcripts.get(session).map(f)

@@ -36,14 +36,12 @@ impl App {
 
     pub fn set_mcp_profile(&mut self, name: &str, tx: &mut Tx) -> bool {
         if !self.mcp_json.select_profile(name) {
-            self.status = Some(format!("Unknown MCP profile {name}"));
             tx.instant();
             return false;
         }
         if !self.headless {
             self.mcp_json.save();
         }
-        self.status = Some(format!("MCP profile: {name}"));
         tx.instant();
         true
     }
@@ -365,7 +363,6 @@ mod tests {
         let cycle = KeyEvent { key: Key::Tab, mods: Mods { ctrl: true, ..Mods::NONE } };
         assert!(press(&mut s, &cycle, &mut tx));
         assert_eq!(s.mcp_profile().as_deref(), Some("personal"));
-        assert_eq!(s.status.as_deref(), Some("MCP profile: personal"));
         assert!(press(&mut s, &cycle, &mut tx));
         assert_eq!(s.mcp_profile().as_deref(), Some("work"));
     }
@@ -376,7 +373,6 @@ mod tests {
         let mut tx = Tx::default();
         s.mcp_json.set_profiles(vec!["work".into()]);
         assert!(!s.set_mcp_profile("missing", &mut tx));
-        assert_eq!(s.status.as_deref(), Some("Unknown MCP profile missing"));
     }
 
     #[test]
