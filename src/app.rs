@@ -796,6 +796,9 @@ impl App {
         let preferred_provider = prompt.model.as_ref().map(|model| model.provider.clone());
         let session = match self.active.clone() {
             Some(session) => {
+                if self.is_archived(&session) {
+                    self.restore_session(&session, tx);
+                }
                 self.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
                 session
             }
@@ -1363,6 +1366,41 @@ mod tests {
         let mut tx = Tx::default();
         s.send_from("prompt", &mut tx);
         assert!(s.auto_tags.pending.contains_key("ses_a"));
+    }
+
+    fn archive_session(s: &mut App, id: &str) {
+        let at = s.sessions.iter().position(|i| &*i.id == id).expect("session");
+        let mut info = s.sessions.remove(at);
+        info.set_archived(opencode_kit::model::OptTimestamp::some(10));
+        s.archive.sessions.push(info);
+    }
+
+    #[test]
+    fn submitting_a_message_restores_archived_session() {
+        let mut s = app(&["ses_a", "ses_b"]);
+        live_link(&mut s);
+        archive_session(&mut s, "ses_a");
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        type_text(&mut s, "Follow up");
+        let mut tx = Tx::default();
+        s.send_from("prompt", &mut tx);
+        assert!(!s.is_archived("ses_a"));
+        assert!(s.sessions.iter().any(|i| &*i.id == "ses_a"));
+        assert!(s.archived_session("ses_a").is_none());
+    }
+
+    #[test]
+    fn empty_submit_leaves_archived_session_archived() {
+        let mut s = app(&["ses_a"]);
+        live_link(&mut s);
+        archive_session(&mut s, "ses_a");
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        type_text(&mut s, "   ");
+        let mut tx = Tx::default();
+        s.send_from("prompt", &mut tx);
+        assert!(s.is_archived("ses_a"));
     }
 
     #[test]
