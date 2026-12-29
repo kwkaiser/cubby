@@ -42,16 +42,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if epoch < s.sessions_epoch {
                 return false;
             }
-            s.sessions = sessions.into_iter().filter(|i| i.parent.is_none()).collect();
-            s.sessions.sort_by_key(|i| std::cmp::Reverse(crate::workspace::activity(i)));
-            s.sessions_loaded = true;
-            s.want_children();
-            if let Some(want) = s.pending_open.take() {
-                let id = if want == "latest" { s.sessions.first().map(|i| i.id.to_string()) } else { Some(want) };
-                if let Some(id) = id {
-                    s.open_session(&id, tx);
-                }
-            }
+            crate::session_poll::apply(s, sessions, tx);
             true
         }
         Incoming::Messages { session, messages } => {

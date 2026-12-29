@@ -19,6 +19,7 @@ mod remote;
 mod search;
 mod plugins;
 mod service;
+mod session_poll;
 mod steps;
 mod tags;
 mod tasks;
@@ -57,6 +58,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= app::poll_prefetches(s, tx);
     changed |= app::poll_hover_prefetch(s, now, tx);
     changed |= events::poll(s, tx);
+    changed |= session_poll::poll(s, now, tx);
     changed |= s.poll_unseen(tx);
     changed |= autotag::poll(s);
     changed |= suggest::poll(s, tx);
