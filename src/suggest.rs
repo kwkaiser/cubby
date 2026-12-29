@@ -296,10 +296,11 @@ impl SlashHost for App {
             "cubby.pair" => self.open_pair(tx),
             "cubby.servers" => self.open_servers(tx),
             "cubby.steps" => crate::steps::toggle_latest(self, tx),
-            "cubby.archive" => match self.active.clone() {
-                Some(id) => self.archive_session(&id, tx),
-                None => self.status = Some("No session to archive".into()),
-            },
+            "cubby.archive" => {
+                if let Some(id) = self.active.clone() {
+                    self.archive_session(&id, tx);
+                }
+            }
             "cubby.archived" => self.toggle_archived(tx),
             "cubby.connect" => self.open_connect(None, tx),
             "cubby.mcp" => self.toggle_mcp_dialog(tx),

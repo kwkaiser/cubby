@@ -38,7 +38,6 @@ pub struct State {
     active: Option<String>,
     live: bool,
     next_scan: f64,
-    last_error: Option<String>,
     disabled: BTreeSet<String>,
     global: Option<PathBuf>,
     replies: (Sender<Reply>, Receiver<Reply>),
@@ -52,7 +51,6 @@ impl Default for State {
             active: None,
             live: false,
             next_scan: 0.0,
-            last_error: None,
             disabled: BTreeSet::new(),
             global: None,
             replies: channel(),
@@ -170,16 +168,12 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok(reply) = s.mcp_json.replies.1.try_recv() {
         let Reply { dir, old, target, error } = reply;
         s.mcp_json.in_flight.remove(&dir);
-        if let Some(error) = error {
+        if error.is_some() {
             if s.mcp_json.applied.get(&dir) == Some(&target) {
                 s.mcp_json.applied.insert(dir.clone(), old);
             }
             s.mcp_json.next_scan = s.mcp_json.next_scan.max(s.clock + 2.0);
-            if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
-                s.status = Some(format!("MCP .mcp.json: {error}"));
-                s.mcp_json.last_error = Some(error);
-                changed = true;
-            }
+            changed = true;
         } else {
             crate::mcp::resync(s, &dir);
         }
@@ -220,17 +214,9 @@ pub fn poll(s: &mut App) -> bool {
     let focus = focus_directory(s, &dir);
     let mut target = match load_focus(&focus, s.mcp_json.global.as_deref()) {
         Ok(target) => target,
-        Err(error) => {
-            if s.mcp_json.last_error.as_deref() != Some(error.as_str()) {
-                s.status = Some(format!("MCP: {error}"));
-                s.mcp_json.last_error = Some(error);
-                changed = true;
-            }
-            return changed;
-        }
+        Err(_) => return changed,
     };
     apply_overrides(&mut target, &s.mcp_json.disabled);
-    s.mcp_json.last_error = None;
     let old = s.mcp_json.applied.get(&dir).cloned().unwrap_or_default();
     if old == target {
         return changed;

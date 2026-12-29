@@ -88,7 +88,6 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             false
         }
         m @ (Incoming::Opened | Incoming::Reconnected) => {
-            s.status = None;
             crate::mcp_json::invalidate(s);
             s.refresh_sessions();
             if s.archive.shown {
@@ -101,22 +100,19 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             true
         }
-        Incoming::StreamDown(e) | Incoming::Unanswered(e) => {
+        Incoming::StreamDown(_) | Incoming::Unanswered(_) => {
             s.stream_closed();
             crate::recovery::start(s);
-            s.status = Some(format!("{e:?}"));
             true
         }
         Incoming::Failed(e) => {
             if let Some(session) = crate::sync::failed_page(&e) {
                 s.page_failed(session);
             }
-            s.status = Some(format!("{e:?}"));
             true
         }
-        Incoming::SendFailed { session, error, .. } => {
+        Incoming::SendFailed { session, .. } => {
             s.set_busy(&session, false);
-            s.status = Some(format!("Send failed: {error:?}"));
             true
         }
         Incoming::Event { ty, data } => crate::term::event(s, &ty, &data) | event(s, &ty, &data),

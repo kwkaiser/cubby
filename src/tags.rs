@@ -313,13 +313,6 @@ impl App {
         self.tags.set(id, next);
         self.auto_tags.settle(id);
         self.save_tags();
-        let title = self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
-        let list = marked.join(" ");
-        self.status = Some(if list.is_empty() {
-            format!("Cleared tags on “{title}”")
-        } else {
-            format!("Tagged “{title}”: {list}")
-        });
     }
 
     fn create_from_query(&mut self, tx: &mut Tx) {
@@ -332,19 +325,13 @@ impl App {
                 return;
             }
         };
-        let created = !self.tags.defined.contains(&tag);
         self.tags.define(&tag);
         self.save_tags();
         let Some(p) = &mut self.tag_picker else { return };
-        match p.target.clone() {
-            Some(id) => {
-                p.mark(&tag, true);
-                let marked = p.marked.clone();
-                self.apply_tags(&id, marked);
-            }
-            None => {
-                self.status = Some(if created { format!("Created tag {tag}") } else { format!("{tag} already exists") });
-            }
+        if let Some(id) = p.target.clone() {
+            p.mark(&tag, true);
+            let marked = p.marked.clone();
+            self.apply_tags(&id, marked);
         }
         self.close_tag_picker(tx);
     }
@@ -361,7 +348,6 @@ impl App {
                 self.filter.retain(|t| *t != tag);
             }
             self.save_tags();
-            self.status = Some(format!("Deleted tag {tag}"));
             let target = self.tag_picker.as_ref().and_then(|p| p.target.clone());
             let rows = self.picker_rows(target.as_deref());
             if let Some(p) = &mut self.tag_picker {

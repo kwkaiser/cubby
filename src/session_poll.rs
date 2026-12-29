@@ -159,14 +159,12 @@ mod tests {
     #[test]
     fn failed_poll_keeps_sessions_and_retries_quietly() {
         let mut s = app(vec![info("ses_desktop", 100)]);
-        s.status = None;
         connect(&mut s, Server::anonymous(&serve("500 Internal Server Error", "{}".into())));
         let mut tx = Tx::default();
         poll(&mut s, 0.0, &mut tx);
         poll(&mut s, REFRESH_EVERY, &mut tx);
         settle(&mut s, REFRESH_EVERY, &mut tx);
         assert_eq!(s.nav_items(), ["ses_desktop"]);
-        assert!(s.status.is_none());
         poll(&mut s, REFRESH_EVERY * 2.0, &mut tx);
         assert!(s.session_poll.rx.is_some());
     }

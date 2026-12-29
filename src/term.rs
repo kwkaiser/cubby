@@ -146,7 +146,6 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
         return show(s, &sid, &t.id, tx);
     }
     let Some(srv) = s.link().map(|l| l.server.clone()) else {
-        s.status = Some("Terminals need a live opencode server".into());
         return;
     };
     let wk = ts::terminal_workspace_key_for_session(s, &sid);
@@ -158,7 +157,6 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
     let session_dir = s.session(&sid).map(|i| i.directory.to_string()).unwrap_or_else(|| s.directory.clone());
     let directory = if worktree {
         let Some(dir) = crate::tmt::recent_worktree(s) else {
-            s.status = Some("No TMT task worktree found".into());
             tx.instant();
             return;
         };
@@ -180,7 +178,6 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
 
 fn create_session_for(s: &mut App, go: Goto, tx: &mut Tx) {
     let Some(srv) = s.link().map(|l| l.server.clone()) else {
-        s.status = Some("Terminals need a live opencode server".into());
         return;
     };
     let dir = s.directory.clone();
@@ -240,7 +237,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 s.open_session(&id, tx);
                 goto_tab_in(s, go.n, go.worktree, tx);
             }
-            Err(e) => s.status = Some(format!("Couldn't start a session: {e}")),
+            Err(_) => {}
         }
         changed = true;
     }
@@ -298,14 +295,7 @@ pub fn surface(s: &App, p: &Pal, cx: &Cx<App>, sid: &str, id: &str) -> El {
         .child(ts::surface(s, p, sid, id, s.terms.area, scale, true))
 }
 
-impl opencode_kernel::AppFeedback for App {
-    fn toast_say(&mut self, title: String, _description: String) {
-        self.status = Some(title);
-    }
-    fn toast_fail(&mut self, title: String, description: String) {
-        self.status = Some(if description.is_empty() { title } else { format!("{title}: {description}") });
-    }
-}
+impl opencode_kernel::AppFeedback for App {}
 
 impl opencode_kernel::AppOverlays for App {}
 

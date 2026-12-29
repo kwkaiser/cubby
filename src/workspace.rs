@@ -265,13 +265,10 @@ impl App {
         };
         let dir = dir.trim_end_matches('/').to_owned();
         if !Path::new(&dir).is_dir() {
-            self.status = Some(format!("{} is not a directory", crate::app::short_dir(&dir)));
-            tx.instant();
             return;
         }
         let dir = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or(dir);
         self.dir_prompt = None;
-        self.status = None;
         self.new_session_in(Some(dir), tx);
         tx.focus("prompt", tx.focus_visible());
     }
@@ -343,10 +340,6 @@ fn complete(text: &str) -> Vec<String> {
     out.sort();
     out.truncate(12);
     out
-}
-
-pub fn delete_hint(s: &App) -> String {
-    format!("Press {} again", s.keys.leader("delete"))
 }
 
 fn leader_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -472,9 +465,6 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
     }
     if id != "delete" {
         s.confirm_delete = None;
-        if s.status.as_deref().is_some_and(|m| m.starts_with(&delete_hint(s))) {
-            s.status = None;
-        }
     }
     match id {
         "new-session-in-directory" => s.open_directory_prompt(tx),
@@ -489,8 +479,6 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
                 if s.nav.is_some() {
                     s.edit.focused = false;
                     tx.focus("sidebar", tx.focus_visible());
-                } else {
-                    s.status = Some("No sessions to navigate".into());
                 }
             }
         }
@@ -505,27 +493,23 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "find" => crate::find::open(s, tx),
         "session-search" => crate::search::open(s, tx),
         "toggle-archived" => s.toggle_archived(tx),
-        "archive" => match s.tag_target() {
-            Some(id) => {
+        "archive" => {
+            if let Some(id) = s.tag_target() {
                 let next = s.neighbor(&id);
                 s.toggle_session_archived(&id, tx);
                 s.keep_nav(next);
             }
-            None => s.status = Some("No session to archive".into()),
-        },
+        }
         "delete" => match s.tag_target() {
             Some(id) if s.confirm_delete.as_deref() == Some(id.as_str()) => {
                 let next = s.neighbor(&id);
-                s.status = None;
                 s.delete_session(&id, tx);
                 s.keep_nav(next);
             }
             Some(id) => {
-                let title = s.session_title(&id);
-                s.status = Some(format!("{} to delete “{title}” permanently", delete_hint(s)));
                 s.confirm_delete = Some(id);
             }
-            None => s.status = Some("No session to delete".into()),
+            None => {}
         },
         "close-tab" => crate::term::close_current(s, tx),
         "review" => s.toggle_review(tx),
@@ -538,7 +522,6 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
             let current = s.detail_preset.unwrap_or_else(|| PRESETS.iter().position(|(id, _, _)| *id == s.cfg.detail).unwrap_or(2));
             let next = (current + 1) % PRESETS.len();
             s.detail_preset = Some(next);
-            s.status = Some(format!("Timeline detail: {}", PRESETS[next].0));
         }
         "sidebar" => {
             s.sidebar_open = !s.sidebar_open;
@@ -588,9 +571,6 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if action != "remove" {
         s.confirm_remove = None;
     }
-    if !matches!(action, "delete" | "remove") && s.status.as_deref().is_some_and(|m| m.starts_with("Press ")) {
-        s.status = None;
-    }
     let fallback = step(1).filter(|i| *i != cur).or_else(|| step(-1));
     let next = s.neighbor(&cur).into_iter().next().or(fallback);
     match action {
@@ -610,21 +590,14 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             leave_nav(s, tx);
         }
         "remove" => {
-            if s.is_archived(&cur) && s.cfg.remove == Remove::Archive {
-                s.status = Some(format!("Already archived: {} restores it", s.keys.label(Scope::Nav, "restore")));
-            } else if s.confirm_remove.as_deref() == Some(cur.as_str()) {
-                s.confirm_remove = None;
-                s.status = None;
-                s.nav = next;
-                s.remove_session(&cur, tx);
-            } else {
-                let title = s.session_title(&cur);
-                let verb = match s.cfg.remove {
-                    Remove::Archive => "archive",
-                    Remove::Delete => "delete",
-                };
-                s.status = Some(format!("Press {} again to {verb} “{title}”", s.keys.label(Scope::Nav, "remove")));
-                s.confirm_remove = Some(cur);
+            if !(s.is_archived(&cur) && s.cfg.remove == Remove::Archive) {
+                if s.confirm_remove.as_deref() == Some(cur.as_str()) {
+                    s.confirm_remove = None;
+                    s.nav = next;
+                    s.remove_session(&cur, tx);
+                } else {
+                    s.confirm_remove = Some(cur);
+                }
             }
         }
         "restore" => {

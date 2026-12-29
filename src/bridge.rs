@@ -250,7 +250,6 @@ impl App {
         for a in actions {
             let s = |k: &str| a.data.get(k).and_then(Value::as_str).map(str::to_owned);
             match a.kind.as_str() {
-                "toast" => self.status = s("title").map(|t| match s("description") { Some(d) => format!("{t}: {d}"), None => t }),
                 "openPanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), false, tx),
                 "togglePanel" => self.open_plugin_panel(&a.plugin, &s("id").unwrap_or_default(), true, tx),
                 "closePanel" => {

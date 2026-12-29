@@ -228,7 +228,7 @@ fn header(s: &App, p: &Pal, titlebar_inset: f32) -> El {
     let status: Option<El> = match &s.conn {
         Conn::Connecting(_) => Some(text("Connecting to opencode…").font(LABEL).color(p.muted)),
         Conn::Failed(e) => Some(text(e.clone()).font(LABEL).color(p.danger).max_lines(1)),
-        Conn::Live(_) => s.status.clone().map(|e| text(e).font(LABEL).color(p.warning).max_lines(1)),
+        Conn::Live(_) => None,
     };
     let remote = s.remote.selected().map(|r| {
         row().key("remote-server").px(8.0).h(22.0).gap(5.0).center_y().radius(5.0).fill(p.row_active)
