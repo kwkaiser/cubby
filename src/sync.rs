@@ -151,6 +151,13 @@ impl App {
         changed
     }
 
+    pub fn server_replaced(&mut self) {
+        self.sync.stale.extend(self.transcripts.keys().cloned());
+        self.sync.missed.clear();
+        self.pending_sessions.clear();
+        self.sync.stream_up = false;
+    }
+
     pub fn stream_closed(&mut self) {
         self.sync.stream_up = false;
     }

@@ -103,6 +103,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::StreamDown(e) | Incoming::Unanswered(e) => {
             s.stream_closed();
+            crate::recovery::start(s);
             s.status = Some(format!("{e:?}"));
             true
         }

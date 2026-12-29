@@ -4,6 +4,7 @@ self:
 let
   cfg = config.programs.cubby;
   toml = pkgs.formats.toml { };
+  packages = self.packages.${pkgs.stdenv.hostPlatform.system};
 
   binding = lib.types.either lib.types.str (lib.types.listOf lib.types.str);
 
@@ -50,8 +51,8 @@ in
       example = "http://192.168.1.10:4096";
       description = ''
         URL of an existing OpenCode server to connect to. When null, cubby
-        reuses its own local OpenCode server or starts one when none is
-        running.
+        uses OpenCode's managed service if it is running, and otherwise
+        reuses or starts its own local OpenCode server.
       '';
     };
 
@@ -63,11 +64,13 @@ in
 
     opencode = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = null;
+      default = if packages ? opencode then lib.getExe packages.opencode else null;
+      defaultText = lib.literalExpression "lib.getExe cubby.packages.\${pkgs.stdenv.hostPlatform.system}.opencode";
       example = "opencode";
       description = ''
         Executable cubby runs with `serve` when starting its own local OpenCode
-        server. Defaults to `opencode` on `PATH` when null.
+        server. Defaults to the build matching cubby's OpenCode crates where
+        the flake provides one; null uses `opencode` on `PATH`.
       '';
     };
 
