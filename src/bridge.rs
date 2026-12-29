@@ -312,6 +312,11 @@ impl App {
                     self.plugin_field_normal = false;
                 }
                 "blurComposer" => self.edit.focused = false,
+                "reveal" => {
+                    if let (Some(scope), Some(key)) = (s("scope"), s("key")) {
+                        tx.scroll_into_view_in(scope, key);
+                    }
+                }
                 "refreshTask" => *self.plugin_task.borrow_mut() = None,
                 "send" => {
                     use session_view::composer::ComposerHost as _;

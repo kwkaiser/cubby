@@ -138,13 +138,17 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   the default branch), with
   inline line/range comments, Neovim-style modal keys (`j`/`k`, `gg`/`G`, `v`, `c`, `d`, `gd`,
   `<leader>rc`/`rd`/`rC`/`rr`/`rl`/`rh`, `q`, `Q`, `R`, `<C-o>`/`<M-i>`), optional split layout,
-  and structured XML feedback copied to the clipboard. It uses the plugin host's `task` state,
-  async `review`/`readFile`/`definitions` native methods, panel key routing, and `ui.field`.
-  The session header's Review button toggles the Task Review panel; dragging the drawer's inner
-  edge resizes it (the width is remembered alongside the session sidebar width). `C-a F`
-  (`review-fullscreen`, leader shift F) toggles a full-window review that hides the sidebar and
-  chat, restoring the side drawer when toggled off.
+  and structured XML feedback copied to the clipboard. `tab`/`S-tab` view the next or previous
+  file, skipping collapsed ones, without changing pane; `<C-w>h`/`<C-w>l` or `<leader>b` switch
+  between the sidebar and the diff. The sidebar is one tree of repos, directories and files, where
+  `h` collapses (the containing directory when on a file) and `l` expands or opens. Code is
+  coloured by Rune's built-in lexers from the file name, one side of a hunk at a time. It uses the
+  plugin host's `task` state, `review`/`readFile`/`definitions`/`highlight` native methods, the
+  `reveal` action, panel key routing, and `ui.field`. Review always fills the window.
   The old built-in Review panel is gone.
+- **Panel toggles**: `C-a d r` (`review`), `C-a d s` (`steps`, also `C-a s`) and `C-a d c`
+  (`context`) open a panel for the active session; the same keys close it and return focus to the
+  session. `C-a d d` cycles timeline detail. Closing review mid-comment keeps the draft.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
   and count bar, bound like Neovim search (`/` when not typing in the composer, `n`/`N` for next

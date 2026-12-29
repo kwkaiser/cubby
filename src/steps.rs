@@ -451,22 +451,29 @@ pub fn footer(s: &App, p: &Pal, info: &MessageFooterInfo<'_>) -> Vec<El> {
 pub fn open(s: &mut App, session: String, message: Option<String>, tx: &mut Tx) {
     let target = Some((session, message));
     if s.panel == Some(Panel::Steps) && s.steps == target {
-        s.panel = None;
+        s.close_panel(tx);
     } else {
+        s.leave_plugin_field();
         if s.steps != target {
             s.steps_open.clear();
             s.steps_closing.clear();
         }
         s.steps = target;
         s.panel = Some(Panel::Steps);
+        s.panel_fullscreen = false;
     }
     s.steps_stamp = s.steps_stamp.wrapping_add(1);
     tx.animated();
 }
 
-pub fn open_latest(s: &mut App, tx: &mut Tx) {
-    let Some(sid) = s.active.clone() else { return };
-    open(s, sid, None, tx);
+pub fn toggle_latest(s: &mut App, tx: &mut Tx) {
+    let Some(sid) = s.active.clone() else {
+        s.status = Some("No session to show steps for".into());
+        return;
+    };
+    let shown = s.panel == Some(Panel::Steps) && s.steps.as_ref().is_some_and(|(id, _)| *id == sid);
+    let message = if shown { s.steps.as_ref().and_then(|(_, m)| m.clone()) } else { None };
+    open(s, sid, message, tx);
 }
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
