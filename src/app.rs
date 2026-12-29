@@ -342,6 +342,9 @@ impl App {
         if self.headless && !std::env::args().any(|a| a == "--live") {
             return;
         }
+        if !self.headless {
+            self.auto_tags = crate::autotag::State::load();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let cfg = self.cfg.clone();
         let paired = self.remote.selected().cloned();
@@ -782,12 +785,6 @@ impl App {
         Some((mid, prompt))
     }
 
-    fn first_user_turn(&self, session: &str) -> bool {
-        self.transcripts
-            .get(session)
-            .is_none_or(|t| !t.messages.iter().any(|m| matches!(m, Message::User { .. })))
-    }
-
     pub fn send_from(&mut self, from: &str, tx: &mut Tx) {
         let raw = self.edit.text.clone();
         if opencode_feature_composer_input::slash::run_slash(self, &raw, tx) {
@@ -798,8 +795,7 @@ impl App {
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);
         let draft_key = self.active.is_none().then(|| self.draft_key());
-        let first_message = raw.trim().to_owned();
-        let first_turn = self.active.as_deref().is_none_or(|session| self.first_user_turn(session));
+        let message = raw.trim().to_owned();
         let preferred_provider = prompt.model.as_ref().map(|model| model.provider.clone());
         let session = match self.active.clone() {
             Some(session) => {
@@ -818,9 +814,7 @@ impl App {
                 session
             }
         };
-        if first_turn {
-            crate::autotag::start(self, &session, &first_message, preferred_provider.as_deref());
-        }
+        crate::autotag::sent(self, &session, &message, preferred_provider.as_deref());
         if let Some(t) = self.transcripts.get_mut(&session) {
             t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
             self.note_transcript_changed(&session);

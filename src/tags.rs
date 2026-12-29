@@ -71,7 +71,7 @@ pub fn validate(raw: &str) -> Result<String, String> {
     Ok(tag.to_owned())
 }
 
-fn state_path() -> Option<PathBuf> {
+pub(crate) fn state_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
@@ -311,6 +311,7 @@ impl App {
             self.tags.define(t);
         }
         self.tags.set(id, next);
+        self.auto_tags.settle(id);
         self.save_tags();
         let title = self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
         let list = marked.join(" ");

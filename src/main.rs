@@ -63,7 +63,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= events::poll(s, tx);
     changed |= session_poll::poll(s, now, tx);
     changed |= s.poll_unseen(tx);
-    changed |= autotag::poll(s);
+    changed |= autotag::poll(s, tx);
     changed |= suggest::poll(s, tx);
     changed |= s.sync_plugins(tx);
     changed |= dock::sync(s, tx);

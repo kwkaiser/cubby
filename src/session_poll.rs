@@ -30,6 +30,7 @@ fn same(a: &SessionInfo, b: &SessionInfo) -> bool {
 }
 
 pub fn apply(s: &mut App, sessions: Vec<SessionInfo>, tx: &mut Tx) -> bool {
+    crate::autotag::listed(s, &sessions);
     let mut next: Vec<_> = sessions.into_iter().filter(|i| i.parent.is_none()).collect();
     next.sort_by_key(|i| Reverse(crate::workspace::activity(i)));
     let changed = !s.sessions_loaded
