@@ -11,7 +11,6 @@ use crate::ui;
 use crate::workspace::LineageStep;
 
 const ROW_H: f32 = 30.0;
-const TAG_RAIL_W: f32 = 140.0;
 const GLIDE: Spring = Spring::new(0.26, 0.0);
 const SIDE: Spring = Spring::new(0.3, 0.0);
 
@@ -73,7 +72,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(tag_rail(s, p))
                     .child(body(s, p, cx, rm)),
             );
         let side = drawer(s, p, rm, shown);
@@ -537,6 +535,7 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
             .on_layout(|s: &mut App, r: [f32; 4]| s.terms.area = (r[2], r[3]))
             .child(crate::term::surface(s, p, cx, sid, id));
     }
+    session_view::style::set_content_w(s.content_width());
     let timeline = match s.active.as_deref() {
         Some(id) => s
             .with_transcript(id, |t| session_view::timeline_area(s, p, id, Some(t), Vec::new(), None))
@@ -549,13 +548,19 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
-        .on_layout(|s: &mut App, r: [f32; 4]| s.terms.area = (r[2], r[3]))
+        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+            s.terms.area = (r[2], r[3]);
+            let width = (r[2] - session_view::style::sides()).max(0.0);
+            if (s.session_content_w - width).abs() > 0.5 {
+                s.session_content_w = width;
+                tx.instant();
+            }
+        })
         .center()
         .child(
             col()
                 .key("column")
                 .w_full()
-                .max_w(860.0)
                 .grow(1.0)
                 .min_h(0.0)
                 .child(
@@ -632,37 +637,6 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
     };
     let slot = slot.clip_x().child(inner);
     inert_when(slot, !s.sidebar_open)
-}
-
-fn rail_tags(s: &App) -> Vec<String> {
-    let Some(id) = s.active.as_deref() else {
-        return Vec::new();
-    };
-    let mut labels: Vec<String> = s.tags.of(id).iter().map(|tag| format!("#{tag}")).collect();
-    labels.sort();
-    labels
-}
-
-fn tag_rail(s: &App, p: &Pal) -> El {
-    let items: Vec<El> = rail_tags(s)
-        .into_iter()
-        .map(|label| text(label).font(LABEL).color(p.muted).max_lines(1).shrink().min_w(0.0))
-        .collect();
-    let list = col()
-        .key("tag-list")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(4.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false })
-        .children(items);
-    col()
-        .key("tag-rail")
-        .w(TAG_RAIL_W)
-        .h_full()
-        .pt(12.0)
-        .px(12.0)
-        .child(list)
 }
 
 fn state_dot(p: &Pal, key: String, state: Option<crate::app::AgentState>, rm: bool) -> El {
@@ -755,26 +729,6 @@ mod tests {
         let info = parse_session(&value);
         s.sessions.push(info.clone());
         info
-    }
-
-    #[test]
-    fn tag_rail_shows_only_active_session_tags_and_keeps_its_width() {
-        let mut s = app();
-        s.tags.put("ses_a", "spike".into());
-        s.tags.put("ses_b", "zebra".into());
-        s.tags.put("ses_b", "prio=high".into());
-        s.tags.put("ses_b", "docs".into());
-        s.active = Some("ses_b".into());
-        assert_eq!(rail_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned(), "#zebra".to_owned()]);
-        let pal = session_view::palette::pal(true);
-        let tagged = tag_rail(&s, &pal);
-        assert_eq!(tagged.key_ref(), Some("tag-rail"));
-        s.active = Some("ses_c".into());
-        assert!(rail_tags(&s).is_empty());
-        let empty = tag_rail(&s, &pal);
-        assert_eq!(empty.key_ref(), Some("tag-rail"));
-        assert_eq!(empty.style, tagged.style);
-        assert_eq!(empty.children.len(), 1);
     }
 
     #[test]
