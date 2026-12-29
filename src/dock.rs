@@ -92,8 +92,13 @@ pub fn menu(s: &App, p: &Pal) -> Vec<El> {
 }
 
 pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
-    let changed = session_view::dock::permission::sync(s);
-    if changed {
+    let permission = session_view::dock::permission::sync(s);
+    let mut changed = permission;
+    if s.dock.confirm_armed() {
+        let now = s.clock;
+        changed |= session_view::dock::question::poll(s, now, tx);
+    }
+    if permission {
         session_view::dock::morph(s, tx);
     }
     changed
