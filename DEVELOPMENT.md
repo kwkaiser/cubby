@@ -114,9 +114,11 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
   dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
   filtered to sessions carrying every selected tag (`C-a b t`). The task picker (`C-a G`) stores
-  a per-session TMT task association in the same state file. New sessions created in cubby are
-  tagged once from their first message using the predefined tags and a decision model (configured
-  under `[auto_tags]`); failures leave the session untagged. Legacy `workspace=`, `parent=`
+  a per-session TMT task association in the same state file. New sessions are
+  tagged from their first message, or their first two if the first gives no tags, using the
+  predefined tags and a decision model (configured under `[auto_tags]`). Sessions created
+  elsewhere since cubby last ran are queued a few at a time; progress is kept in
+  `~/.local/state/cubby/auto_tags.toml`. Editing a session's tags by hand stops auto-tagging it. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
   session in another directory. The same TOML stores the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
