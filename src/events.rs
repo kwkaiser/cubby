@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use opencode_kit::client::{Incoming, Request};
-use opencode_kit::model::Transcript;
+use opencode_kit::model::{Message, Transcript};
 use rune::Tx;
 use serde_json::Value;
 
@@ -8,6 +10,8 @@ use crate::app::App;
 const MAX_PER_FRAME: usize = 512;
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    s.poll_active_retry(tx);
+    s.poll_probe(tx);
     let mut batch = Vec::new();
     if let Some(link) = s.link() {
         while batch.len() < MAX_PER_FRAME {
@@ -28,6 +32,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 fn with_transcript(s: &mut App, session: &str, f: impl FnOnce(&mut Transcript, i64) -> bool) -> bool {
+    s.note_heard(session);
     let now = s.now_ms();
     let changed = s.transcripts.get_mut(session).is_some_and(|t| f(t, now));
     if changed {
@@ -55,8 +60,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             true
         }
         Incoming::Messages { session, messages } => {
-            s.pending_sessions.remove(&session);
-            let changed = messages_loaded(s, session.clone(), messages);
+            let changed = s.page_landed(&session, messages);
             if s.active.as_deref() == Some(session.as_str()) {
                 s.land_place(&session, tx);
             }
@@ -68,6 +72,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             true
         }
         Incoming::Info(info) => {
+            s.probe_landed(&info);
             for list in s.children.values_mut() {
                 if let Some(slot) = list.iter_mut().find(|i| i.id == info.id) {
                     *slot = info.clone();
@@ -86,41 +91,46 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             true
         }
-        Incoming::Active { ids, .. } => {
-            s.busy = ids.into_iter().collect();
-            true
+        Incoming::Active { ids, epoch } => s.active_landed(ids, epoch),
+        Incoming::ActiveFailed(e) => {
+            s.active_failed(&e, tx);
+            false
         }
-        Incoming::Opened | Incoming::Reconnected => {
+        m @ (Incoming::Opened | Incoming::Reconnected) => {
             s.status = None;
             crate::mcp_json::invalidate(s);
             s.refresh_sessions();
             if s.archive.shown {
                 s.fetch_archived();
             }
-            s.read(Request::Active { epoch: 0 });
+            s.stream_opened(matches!(m, Incoming::Reconnected));
             if let Some(id) = s.active.clone() {
                 s.refresh_session(&id);
                 s.load_pending(&id);
             }
             true
         }
-        Incoming::StreamDown(e) | Incoming::Unanswered(e) | Incoming::Failed(e) => {
-            s.pending_sessions.clear();
+        Incoming::StreamDown(e) | Incoming::Unanswered(e) => {
+            s.stream_closed();
+            s.status = Some(format!("{e:?}"));
+            true
+        }
+        Incoming::Failed(e) => {
+            if let Some(session) = crate::sync::failed_page(&e) {
+                s.page_failed(session);
+            }
             s.status = Some(format!("{e:?}"));
             true
         }
         Incoming::SendFailed { session, error, .. } => {
-            s.busy.remove(&session);
+            s.set_busy(&session, false);
             s.status = Some(format!("Send failed: {error:?}"));
             true
         }
         Incoming::Event { ty, data } => crate::term::event(s, &ty, &data) | event(s, &ty, &data),
-        Incoming::Pending { session, permissions, forms, .. } => {
-            let mut items = permissions.unwrap_or_default();
-            items.extend(forms.unwrap_or_default());
-            s.set_pending(&session, items)
-        }
+        Incoming::Pending { session, epoch, permissions, forms, .. } => s.pending_landed(&session, epoch, permissions, forms),
         Incoming::RequestReplied(id) => {
+            s.note_request(&id, false);
             s.replying.remove(&id);
             s.pending.retain(|p| p.id() != id);
             true
@@ -133,6 +143,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             t.apply_step_streamed_direct(&st.session_id, &st.assistant_message_id, now).is_some()
         }),
         Incoming::PartLifecycle(p) => {
+            s.note_transcript_event(&p.session_id);
             with_transcript(s, &p.session_id.clone(), |t, now| t.apply(p.event_type(), &p.to_value(), now))
         }
         Incoming::UsageUpdated(u) => {
@@ -150,13 +161,16 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 }
             })
         }
-        Incoming::ToolEvent(ev) => with_transcript(s, &ev.session_id.clone(), |t, now| {
-            if let Some(payload) = &ev.payload {
-                return t.apply_tool_event_prepared(&ev.session_id, &ev.assistant_message_id, &ev.id, payload, now).is_some();
-            }
-            let data = ev.materialize_full_data().unwrap_or_else(|| ev.lightweight_event_data());
-            t.apply(ev.event_type(), &data, now)
-        }),
+        Incoming::ToolEvent(ev) => {
+            s.note_transcript_event(&ev.session_id);
+            with_transcript(s, &ev.session_id.clone(), |t, now| {
+                if let Some(payload) = &ev.payload {
+                    return t.apply_tool_event_prepared(&ev.session_id, &ev.assistant_message_id, &ev.id, payload, now).is_some();
+                }
+                let data = ev.materialize_full_data().unwrap_or_else(|| ev.lightweight_event_data());
+                t.apply(ev.event_type(), &data, now)
+            })
+        }
         _ => false,
     }
 }
@@ -179,6 +193,31 @@ pub(crate) fn messages_loaded(s: &mut App, session: String, messages: Vec<openco
     s.transcripts.insert(session.clone(), t);
     s.note_transcript_changed(&session);
     if voice { mark_voice(s, &session) } else { false }
+}
+
+pub(crate) fn messages_merged(s: &mut App, session: &str, messages: Vec<Message>) -> bool {
+    let active = s.active.as_deref() == Some(session);
+    let Some(t) = s.transcripts.get_mut(session) else { return false };
+    let settled: HashSet<String> = t
+        .messages
+        .iter()
+        .filter(|m| matches!(m, Message::Assistant(a) if a.completed.is_some()))
+        .map(|m| m.id().to_owned())
+        .collect();
+    let messages: Vec<_> = messages
+        .into_iter()
+        .filter(|m| !crate::notices::hidden(m))
+        .filter(|m| !matches!(m, Message::Assistant(a) if a.completed.is_none() && settled.contains(&a.id)))
+        .collect();
+    let changed = t.merge_from(messages) != usize::MAX;
+    let voice = transcript_voice(t);
+    if active {
+        s.view.media.transcript_ready(t);
+    }
+    if changed {
+        s.note_transcript_changed(session);
+    }
+    changed | (voice && mark_voice(s, session))
 }
 
 fn transcript_voice(t: &Transcript) -> bool {
@@ -211,6 +250,9 @@ fn prompt_text<'a>(ty: &str, data: &'a Value) -> Option<&'a str> {
 
 fn event(s: &mut App, ty: &str, data: &Value) -> bool {
     let session = data["sessionID"].as_str().unwrap_or("").to_owned();
+    if crate::sync::affects_transcript(ty) {
+        s.note_transcript_event(&session);
+    }
     let mut changed = if crate::notices::hidden_event(ty) { false } else { with_transcript(s, &session, |t, now| t.apply(ty, data, now)) };
     if let Some(text) = prompt_text(ty, data) {
         changed |= voice_prompt(s, &session, text);
@@ -247,10 +289,17 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
             changed = true;
         }
         "session.prompted" | "session.step.started" => {
-            changed |= s.busy.insert(session);
+            changed |= s.set_busy(&session, true);
+            if ty == "session.step.started" {
+                s.refresh_stale(&session);
+            }
         }
         "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
-            changed |= s.busy.remove(&session);
+            changed |= s.set_busy(&session, false);
+            s.refresh_stale(&session);
+            if s.pending.iter().any(|p| p.session() == session) {
+                s.load_pending(&session);
+            }
             if s.active.as_deref() != Some(session.as_str()) || s.terms.shown.contains_key(&session) {
                 s.unseen.insert(session.clone());
             }
@@ -405,5 +454,189 @@ mod tests {
         }
         let t = &s.transcripts["ses_notices"];
         assert!(t.messages.is_empty());
+    }
+
+    fn tool_page(status: &str, done: bool) -> Vec<opencode_kit::model::Message> {
+        let time = if done { json!({ "created": 1000, "completed": 2000 }) } else { json!({ "created": 1000 }) };
+        opencode_kit::model::parse_messages(&json!({ "data": [
+            { "id": "msg_1", "type": "user", "time": { "created": 900 }, "text": "go" },
+            { "id": "msg_2", "type": "assistant", "agent": "build", "time": time, "content": [
+                { "type": "tool", "id": "call_1", "name": "bash", "time": { "created": 1000 },
+                  "state": { "status": status, "input": { "command": "ls" }, "content": [] } },
+            ] },
+        ] }))
+    }
+
+    fn tool_done() -> Value {
+        json!({ "sessionID": "ses_a", "assistantMessageID": "msg_2", "id": "call_1", "content": [], "metadata": {} })
+    }
+
+    fn step_done() -> Value {
+        json!({ "sessionID": "ses_a", "assistantMessageID": "msg_2", "eventCreated": 2000 })
+    }
+
+    fn assistant(s: &App) -> (String, bool) {
+        match &s.transcripts["ses_a"].messages[1] {
+            opencode_kit::model::Message::Assistant(a) => {
+                let status = a.parts.iter().find_map(|p| match p {
+                    opencode_kit::model::Part::Tool(t) => Some(format!("{:?}", t.status)),
+                    _ => None,
+                });
+                (status.unwrap_or_default(), a.completed.is_some())
+            }
+            _ => panic!("assistant expected"),
+        }
+    }
+
+    fn feed(s: &mut App, m: Incoming) {
+        handle(s, m, &mut Tx::default());
+    }
+
+    fn sse(s: &mut App, ty: &str, data: Value) {
+        feed(s, Incoming::Event { ty: ty.into(), data });
+    }
+
+    fn page(s: &mut App, status: &str, done: bool) {
+        feed(s, Incoming::Messages { session: "ses_a".into(), messages: tool_page(status, done) });
+    }
+
+    #[test]
+    fn older_page_does_not_rewind_live_progress() {
+        let mut s = app();
+        page(&mut s, "running", false);
+        s.refresh_session("ses_a");
+        sse(&mut s, "session.tool.success", tool_done());
+        sse(&mut s, "session.step.ended", step_done());
+        assert_eq!(assistant(&s), ("Completed".into(), true));
+        page(&mut s, "running", false);
+        assert_eq!(assistant(&s), ("Completed".into(), true));
+    }
+
+    #[test]
+    fn events_during_first_load_trigger_another_read() {
+        let mut s = app();
+        s.request_session("ses_a");
+        sse(&mut s, "session.tool.success", tool_done());
+        page(&mut s, "running", false);
+        assert!(s.pending_sessions.contains("ses_a"));
+        page(&mut s, "completed", true);
+        assert!(!s.pending_sessions.contains("ses_a"));
+        assert_eq!(assistant(&s), ("Completed".into(), true));
+    }
+
+    #[test]
+    fn cached_session_is_read_again_after_reconnect() {
+        let mut s = app();
+        page(&mut s, "running", false);
+        s.active = Some("ses_b".into());
+        feed(&mut s, Incoming::Reconnected);
+        s.open_session("ses_a", &mut Tx::default());
+        assert!(s.pending_sessions.contains("ses_a"));
+    }
+
+    #[test]
+    fn failed_pending_read_keeps_known_requests() {
+        let mut s = app();
+        sse(&mut s, "permission.asked", json!({ "id": "per_1", "sessionID": "ses_a", "action": "bash", "resources": ["ls"] }));
+        assert_eq!(s.pending.len(), 1);
+        s.load_pending("ses_a");
+        let epoch = s.sync.pending_epoch;
+        let error = opencode_kit::wire_error::WireError::new("GET", "/api/session/ses_a/permission", opencode_kit::wire_error::WireKind::TimedOut);
+        feed(&mut s, Incoming::Pending { session: "ses_a".into(), directory: None, epoch, permissions: Err(error), forms: Ok(Vec::new()) });
+        assert_eq!(s.pending.len(), 1);
+    }
+
+    #[test]
+    fn active_snapshot_keeps_newer_execution_events() {
+        let mut s = app();
+        s.busy.insert("ses_child".into());
+        feed(&mut s, Incoming::Reconnected);
+        sse(&mut s, "session.execution.succeeded", json!({ "sessionID": "ses_child" }));
+        sse(&mut s, "session.step.started", json!({ "sessionID": "ses_new", "assistantMessageID": "msg_9" }));
+        let epoch = s.sync.active_epoch;
+        feed(&mut s, Incoming::Active { ids: vec!["ses_child".into()], epoch });
+        assert!(!s.busy.contains("ses_child"));
+        assert!(s.busy.contains("ses_new"));
+    }
+
+    fn info(updated: i64, busy: Option<i64>) -> opencode_kit::model::SessionInfo {
+        opencode_kit::model::parse_session(&json!({ "id": "ses_a", "title": "a", "location": { "directory": "/tmp" },
+            "time": { "created": 1, "updated": updated, "busy": busy } }))
+    }
+
+    fn probe(s: &mut App, at: f64, info: opencode_kit::model::SessionInfo) -> bool {
+        s.clock = at;
+        poll(s, &mut Tx::default());
+        feed(s, Incoming::Info(info));
+        s.pending_sessions.contains("ses_a")
+    }
+
+    #[test]
+    fn silent_session_run_by_another_server_is_read_again() {
+        let mut s = app();
+        feed(&mut s, Incoming::Opened);
+        page(&mut s, "running", false);
+        s.active = Some("ses_a".into());
+        assert!(probe(&mut s, 0.0, info(10, None)));
+        page(&mut s, "running", false);
+        assert!(!probe(&mut s, 3.0, info(10, None)));
+        assert!(probe(&mut s, 6.0, info(20, None)));
+        page(&mut s, "completed", true);
+        assert_eq!(assistant(&s), ("Completed".into(), true));
+        assert!(probe(&mut s, 9.0, info(20, Some(15))));
+        page(&mut s, "completed", true);
+        s.set_busy("ses_a", true);
+        assert!(!probe(&mut s, 12.0, info(20, Some(15))));
+    }
+
+    #[test]
+    fn streaming_session_is_not_probed() {
+        let mut s = app();
+        feed(&mut s, Incoming::Opened);
+        page(&mut s, "running", false);
+        s.active = Some("ses_a".into());
+        probe(&mut s, 0.0, info(10, None));
+        page(&mut s, "running", false);
+        s.clock = 2.0;
+        sse(&mut s, "session.tool.success", tool_done());
+        assert!(!probe(&mut s, 3.0, info(20, None)));
+    }
+
+    #[test]
+    fn settled_reads_stop_and_reconnect_replaces_stale_pages() {
+        let mut s = app();
+        page(&mut s, "running", false);
+        feed(&mut s, Incoming::Reconnected);
+        s.open_session("ses_a", &mut Tx::default());
+        feed(&mut s, Incoming::Messages { session: "ses_a".into(), messages: tool_page("running", false).into_iter().take(1).collect() });
+        assert_eq!(s.transcripts["ses_a"].messages.len(), 1);
+        assert!(!s.pending_sessions.contains("ses_a"));
+        assert!(s.sync.stale.is_empty());
+    }
+
+    #[test]
+    fn failed_page_read_is_retried_on_next_step() {
+        let mut s = app();
+        page(&mut s, "running", false);
+        s.refresh_session("ses_a");
+        let path = "/api/session/ses_a/message?limit=80&order=desc";
+        feed(&mut s, Incoming::Failed(opencode_kit::wire_error::WireError::new("GET", path, opencode_kit::wire_error::WireKind::TimedOut)));
+        assert!(!s.pending_sessions.contains("ses_a"));
+        sse(&mut s, "session.step.started", json!({ "sessionID": "ses_a", "assistantMessageID": "msg_3" }));
+        assert!(s.pending_sessions.contains("ses_a"));
+    }
+
+    #[test]
+    fn older_pending_read_does_not_undo_events() {
+        let mut s = app();
+        let ask = |id: &str| json!({ "id": id, "sessionID": "ses_a", "action": "bash", "resources": ["ls"] });
+        let old = opencode_kit::model::parse_permission(&ask("per_old")).unwrap();
+        sse(&mut s, "permission.asked", ask("per_old"));
+        s.load_pending("ses_a");
+        let epoch = s.sync.pending_epoch;
+        sse(&mut s, "permission.replied", json!({ "sessionID": "ses_a", "requestID": "per_old" }));
+        sse(&mut s, "permission.asked", ask("per_new"));
+        feed(&mut s, Incoming::Pending { session: "ses_a".into(), directory: None, epoch, permissions: Ok(vec![old]), forms: Ok(Vec::new()) });
+        assert_eq!(s.pending.iter().map(|p| p.id()).collect::<Vec<_>>(), ["per_new"]);
     }
 }
