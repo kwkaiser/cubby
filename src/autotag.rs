@@ -3,6 +3,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use opencode_kit::client::Server;
+use opencode_kit::model::Message;
 use opencode_kit::wire_error::WireError;
 use serde_json::{Map, Value, json};
 
@@ -21,14 +22,38 @@ const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_millis(1600),
 ];
 
-#[derive(Default)]
+const MAX_ATTEMPTS: u8 = 3;
+const RETRY_AFTER: f64 = 5.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Picked(Vec<String>),
+    NoMessage,
+    Failed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Attempt {
+    count: u8,
+    after: f64,
+}
+
 pub struct State {
-    pub(crate) pending: HashMap<String, Receiver<Vec<String>>>,
+    pub(crate) pending: HashMap<String, Receiver<Outcome>>,
+    attempts: HashMap<String, Attempt>,
+    since: i64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { pending: HashMap::new(), attempts: HashMap::new(), since: crate::ui::now_ms() }
+    }
 }
 
 impl State {
     pub fn forget(&mut self, session: &str) {
         self.pending.remove(session);
+        self.attempts.remove(session);
     }
 }
 
@@ -52,8 +77,35 @@ impl DecisionModel {
 }
 
 pub fn start(s: &mut App, session: &str, text: &str, preferred_provider: Option<&str>) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let directory = s.session(session).map_or_else(|| s.directory.clone(), |info| info.directory.to_string());
+    launch(s, session, Some(text.trim().to_owned()), directory, preferred_provider.map(str::to_owned));
+}
+
+fn discover(s: &mut App) {
+    let found: Vec<(String, String, Option<String>)> = s
+        .sessions
+        .iter()
+        .filter(|info| {
+            info.created >= s.auto_tags.since
+                && info.parent.is_none()
+                && !info.is_archived()
+                && !s.auto_tags.pending.contains_key(&*info.id)
+                && s.auto_tags.attempts.get(&*info.id).is_none_or(|a| a.count < MAX_ATTEMPTS && s.clock >= a.after)
+                && !s.tags.of(&info.id).iter().any(|tag| tags::selectable(tag))
+        })
+        .map(|info| (info.id.to_string(), info.directory.to_string(), info.model.as_ref().map(|m| m.provider.to_string())))
+        .collect();
+    for (session, directory, provider) in found {
+        launch(s, &session, None, directory, provider);
+    }
+}
+
+fn launch(s: &mut App, session: &str, text: Option<String>, directory: String, preferred: Option<String>) {
     let cfg = &s.cfg.auto_tags;
-    if !cfg.enabled || session.is_empty() || text.trim().is_empty() {
+    if !cfg.enabled || session.is_empty() {
         return;
     }
     let candidates = candidates(&s.tags);
@@ -62,12 +114,31 @@ pub fn start(s: &mut App, session: &str, text: &str, preferred_provider: Option<
     }
     let Some(server) = s.link().map(|l| l.server.clone()) else { return };
     let cfg = cfg.clone();
-    let text = text.trim().to_owned();
-    let preferred = preferred_provider.map(str::to_owned);
+    let id = session.to_owned();
     let rx = crate::ui::background("cubby-autotags", s.waker.clone(), async move {
-        classify(&server, &cfg, &text, &candidates, preferred.as_deref()).await
+        let text = match text {
+            Some(text) => text,
+            None => match first_message(&server, &id).await {
+                Ok(Some(text)) => text,
+                Ok(None) => return Outcome::NoMessage,
+                Err(error) => {
+                    eprintln!("cubby: auto-tags: couldn't read the first message of {id}: {error}");
+                    return Outcome::Failed;
+                }
+            },
+        };
+        classify(&server, &cfg, &text, &directory, &candidates, preferred.as_deref()).await
     });
+    s.auto_tags.attempts.entry(session.to_owned()).or_default().count += 1;
     s.auto_tags.pending.insert(session.to_owned(), rx);
+}
+
+async fn first_message(server: &Server, session: &str) -> Result<Option<String>, WireError> {
+    let page = server.get(&format!("/api/session/{session}/message?type=user&limit=1&order=asc")).await?;
+    Ok(opencode_kit::model::parse_messages(&page).iter().find_map(|message| match message {
+        Message::User { text, .. } => text.with_str(|text| Some(text.trim().to_owned()).filter(|text| !text.is_empty())),
+        _ => None,
+    }))
 }
 
 pub fn poll(s: &mut App) -> bool {
@@ -76,16 +147,32 @@ pub fn poll(s: &mut App) -> bool {
     for session in sessions {
         let result = match s.auto_tags.pending.get(&session) {
             Some(rx) => match rx.try_recv() {
-                Ok(tags) => Some(tags),
+                Ok(outcome) => Some(outcome),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Vec::new()),
+                Err(TryRecvError::Disconnected) => Some(Outcome::Failed),
             },
             None => None,
         };
-        let Some(picked) = result else { continue };
+        let Some(outcome) = result else { continue };
         s.auto_tags.pending.remove(&session);
-        changed |= apply(s, &session, picked);
+        match outcome {
+            Outcome::Picked(picked) => {
+                s.auto_tags.attempts.entry(session.clone()).or_default().count = MAX_ATTEMPTS;
+                changed |= apply(s, &session, picked);
+            }
+            Outcome::NoMessage => {
+                let attempt = s.auto_tags.attempts.entry(session).or_default();
+                attempt.count = attempt.count.saturating_sub(1);
+                attempt.after = s.clock + RETRY_AFTER;
+            }
+            Outcome::Failed => {
+                s.auto_tags.attempts.entry(session).or_default().after = s.clock + RETRY_AFTER;
+                s.status = Some("Couldn't auto-tag the session".into());
+                changed = true;
+            }
+        }
     }
+    discover(s);
     changed
 }
 
@@ -133,34 +220,36 @@ async fn classify(
     server: &Server,
     cfg: &AutoTags,
     text: &str,
+    directory: &str,
     candidates: &[String],
     preferred_provider: Option<&str>,
-) -> Vec<String> {
-    classify_with_delays(server, cfg, text, candidates, preferred_provider, &RETRY_DELAYS).await
+) -> Outcome {
+    classify_with_delays(server, cfg, text, directory, candidates, preferred_provider, &RETRY_DELAYS).await
 }
 
 async fn classify_with_delays(
     server: &Server,
     cfg: &AutoTags,
     text: &str,
+    directory: &str,
     candidates: &[String],
     preferred_provider: Option<&str>,
     delays: &[Duration],
-) -> Vec<String> {
+) -> Outcome {
     let model = match cfg.model.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
         Some(raw) => match parse_model(raw) {
             Some(model) => model,
             None => {
                 eprintln!("cubby: auto-tags: invalid decision model {raw:?}");
-                return Vec::new();
+                return Outcome::Failed;
             }
         },
         None => match pick_model(server, preferred_provider, delays).await {
             Some(model) => model,
-            None => return Vec::new(),
+            None => return Outcome::Failed,
         },
     };
-    let body = request_body(&model, text, candidates);
+    let body = request_body(&model, text, directory, candidates);
     let mut retries = 0;
     let response = loop {
         match server.write("POST", DECISIONS_PATH, Some(body.clone())).await {
@@ -171,16 +260,23 @@ async fn classify_with_delays(
             }
             Err(error) => {
                 eprintln!("cubby: auto-tags: decision request failed after {} attempt(s): {error}", retries + 1);
-                return Vec::new();
+                return Outcome::Failed;
             }
         }
     };
     let data = response.get("data").unwrap_or(&response);
-    if data.get("answers").and_then(Value::as_array).is_none() {
+    let Some(answers) = data.get("answers").and_then(Value::as_array) else {
         eprintln!("cubby: auto-tags: decision response had no answers");
-        return Vec::new();
+        return Outcome::Failed;
+    };
+    let errors = answers.iter().filter(|answer| answer["type"].as_str() == Some("error")).count();
+    if errors > 0 {
+        eprintln!("cubby: auto-tags: {errors} of {} decisions had no answer", answers.len());
+        if errors == answers.len() {
+            return Outcome::Failed;
+        }
     }
-    parse_answers(&response, threshold(cfg.threshold), candidates)
+    Outcome::Picked(parse_answers(&response, threshold(cfg.threshold), candidates))
 }
 
 async fn pick_model(
@@ -260,7 +356,7 @@ fn clip(text: &str) -> String {
     out
 }
 
-fn request_body(model: &DecisionModel, text: &str, candidates: &[String]) -> Value {
+fn request_body(model: &DecisionModel, text: &str, directory: &str, candidates: &[String]) -> Value {
     let questions: Vec<Value> = candidates
         .iter()
         .enumerate()
@@ -269,10 +365,10 @@ fn request_body(model: &DecisionModel, text: &str, candidates: &[String]) -> Val
                 "type": "predicate",
                 "name": format!("tag_{i}"),
                 "instructions": format!(
-                    "The new session's first user message is about or calls for the tag `{tag}`. Would applying the tag `{tag}` to this session be accurate and useful? Tags can be topic words or key=value labels."
+                    "The new session's first user message is about or calls for the tag `{tag}`. Take the session's working directory into account. Would applying the tag `{tag}` to this session be accurate and useful? Tags can be topic words or key=value labels."
                 ),
                 "criteria": {
-                    "true": format!("The message is clearly relevant to `{tag}` and tagging the session with `{tag}` would help categorize it."),
+                    "true": format!("The message, or the project it asks to change given the working directory, is clearly relevant to `{tag}` and tagging the session with `{tag}` would help categorize it."),
                     "false": format!("The message is unrelated to `{tag}` or only mentions it incidentally."),
                 },
             })
@@ -283,7 +379,7 @@ fn request_body(model: &DecisionModel, text: &str, candidates: &[String]) -> Val
         "input": [{
             "type": "text",
             "text": format!(
-                "Here is the first user message of a newly created coding session. Decide which predefined tags apply to the session.\n\n<message>\n{}\n</message>",
+                "Here is the first user message of a newly created coding session. Decide which predefined tags apply to the session.\n\n<directory>\n{directory}\n</directory>\n\n<message>\n{}\n</message>",
                 clip(text)
             ),
         }],
@@ -358,7 +454,7 @@ mod tests {
     fn request_asks_one_predicate_per_predefined_tag() {
         let model = parse_model("openrouter/google/gemini-decision-2").expect("model");
         let candidates = vec!["tmt".to_owned(), "prio=high".to_owned()];
-        let body = request_body(&model, "Fix the flaky deploy", &candidates);
+        let body = request_body(&model, "Fix the flaky deploy", "/repos/tmt", &candidates);
         assert_eq!(body["model"]["providerID"], "openrouter");
         assert_eq!(body["model"]["id"], "google/gemini-decision-2");
         let questions = body["questions"].as_array().expect("questions");
@@ -369,6 +465,7 @@ mod tests {
         assert_eq!(questions[1]["name"], "tag_1");
         assert!(questions[1]["instructions"].as_str().expect("instructions").contains("`prio=high`"));
         assert!(body["input"][0]["text"].as_str().expect("input").contains("Fix the flaky deploy"));
+        assert!(body["input"][0]["text"].as_str().expect("input").contains("/repos/tmt"));
     }
 
     #[test]
@@ -511,11 +608,12 @@ mod tests {
             &server,
             &cfg,
             "Fix the flaky deploy",
+            "/repos/spike",
             &candidates,
             None,
             &[Duration::ZERO, Duration::ZERO],
         ));
-        assert_eq!(picked, vec!["spike".to_owned()]);
+        assert_eq!(picked, Outcome::Picked(vec!["spike".to_owned()]));
         let requests: Vec<String> = requests.try_iter().collect();
         assert_eq!(requests.len(), 3);
         for request in requests {
@@ -534,11 +632,12 @@ mod tests {
             &server,
             &cfg,
             "Fix the flaky deploy",
+            "/repos/spike",
             &candidates,
             None,
             &[Duration::ZERO, Duration::ZERO, Duration::ZERO],
         ));
-        assert!(picked.is_empty());
+        assert_eq!(picked, Outcome::Failed);
         assert_eq!(requests.try_iter().count(), 4);
     }
 
@@ -551,11 +650,12 @@ mod tests {
             &server,
             &cfg,
             "Fix the flaky deploy",
+            "/repos/spike",
             &candidates,
             None,
             &[Duration::ZERO, Duration::ZERO],
         ));
-        assert!(picked.is_empty());
+        assert_eq!(picked, Outcome::Failed);
         assert_eq!(requests.try_iter().count(), 1);
     }
 
@@ -575,7 +675,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         s.auto_tags.pending.insert("ses_new".into(), rx);
         drop(tx);
-        assert!(!poll(&mut s));
+        assert!(poll(&mut s));
+        assert!(s.status.is_some());
         assert!(s.tags.of("ses_new").is_empty());
     }
 
@@ -593,5 +694,94 @@ mod tests {
         assert_eq!(parse_model("missing-provider"), None);
         assert_eq!(parse_model("/missing-provider"), None);
         assert_eq!(parse_model("provider/"), None);
+    }
+
+    fn live(s: &mut App, server: Server) {
+        use std::ops::ControlFlow;
+        let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async { ControlFlow::Continue(()) });
+        let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async { ControlFlow::Continue(()) });
+        let (_tx, inbox) = std::sync::mpsc::channel();
+        s.conn = crate::app::Conn::Live(crate::app::Link { server, reads, writes, inbox });
+    }
+
+    fn session(id: &str, created: i64) -> opencode_kit::model::SessionInfo {
+        opencode_kit::model::parse_session(&json!({
+            "id": id,
+            "title": "Remote",
+            "location": { "directory": "/repos/spike" },
+            "time": { "created": created, "updated": created },
+        }))
+    }
+
+    #[test]
+    fn discovers_only_new_untagged_sessions() {
+        let mut s = app_with(&["spike"], AutoTags { model: Some("invalid".into()), ..default_cfg() });
+        live(&mut s, Server::anonymous("http://127.0.0.1:1"));
+        let since = s.auto_tags.since;
+        s.sessions = vec![session("ses_old", since - 1), session("ses_new", since + 1), session("ses_tagged", since + 1)];
+        s.tags.put("ses_tagged", "spike".to_owned());
+        poll(&mut s);
+        assert_eq!(s.auto_tags.pending.keys().collect::<Vec<_>>(), vec!["ses_new"]);
+    }
+
+    #[test]
+    fn discovery_waits_between_attempts_and_stops_after_a_decision() {
+        let mut s = app_with(&["spike"], AutoTags { model: Some("invalid".into()), ..default_cfg() });
+        live(&mut s, Server::anonymous("http://127.0.0.1:1"));
+        s.sessions = vec![session("ses_new", s.auto_tags.since + 1)];
+        let settle = |s: &mut App, outcome: Outcome| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(outcome).expect("send");
+            s.auto_tags.pending.insert("ses_new".into(), rx);
+            poll(s);
+            assert!(s.auto_tags.pending.is_empty());
+            s.clock += RETRY_AFTER;
+            discover(s);
+            !s.auto_tags.pending.is_empty()
+        };
+        assert!(settle(&mut s, Outcome::NoMessage));
+        assert!(settle(&mut s, Outcome::Failed));
+        assert!(!settle(&mut s, Outcome::Picked(Vec::new())));
+    }
+
+    #[test]
+    fn failed_sessions_are_retried_a_bounded_number_of_times() {
+        let mut s = app_with(&["spike"], AutoTags { model: Some("invalid".into()), ..default_cfg() });
+        live(&mut s, Server::anonymous("http://127.0.0.1:1"));
+        s.sessions = vec![session("ses_new", s.auto_tags.since + 1)];
+        let mut launched = 0;
+        for _ in 0..10 {
+            discover(&mut s);
+            if s.auto_tags.pending.is_empty() {
+                break;
+            }
+            launched += 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Outcome::Failed).expect("send");
+            s.auto_tags.pending.insert("ses_new".into(), rx);
+            poll(&mut s);
+            assert!(s.status.is_some());
+            s.clock += RETRY_AFTER;
+        }
+        assert_eq!(launched, usize::from(MAX_ATTEMPTS));
+    }
+
+    #[test]
+    fn first_message_reads_the_oldest_prompt() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let request = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read");
+            let body = r#"{"data":[{"id":"msg_1","type":"user","time":{"created":1},"text":" Fix cubby "}],"cursor":{}}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("write");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let server = Server::anonymous(&format!("http://{addr}"));
+        let text = opencode_kit::async_task::block_on_fast(first_message(&server, "ses_a")).expect("message");
+        assert_eq!(text.as_deref(), Some("Fix cubby"));
+        assert!(request.join().expect("request").starts_with("GET /api/session/ses_a/message?type=user&limit=1&order=asc"));
     }
 }
