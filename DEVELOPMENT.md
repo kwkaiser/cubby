@@ -263,8 +263,36 @@ Microphone and Accessibility permissions, and later ones stay in the menu bar.
 ## Build and test
 
 `nix build` produces the packaged release binary (`nix/cubby.nix`). When bumping the pinned opencode
-or Rune revision, update the matching `outputHashes` there, and point the `ghostty` flake input at the
-`GHOSTTY_COMMIT` in opencode's `terminal` crate; the build fails if they disagree.
+or Rune revision, update the matching `hash` in `nix/vendor.nix`, and point the `opencode` flake
+input at the same revision and the `ghostty` input at the `GHOSTTY_COMMIT` in opencode's `terminal`
+crate; the build fails if they disagree.
+
+The package is built in three layers, each reused until its inputs change:
+
+| Layer | Rebuilt when |
+| --- | --- |
+| Vendored sources (`nix/vendor.nix`) | `Cargo.lock`, a new stdenv from nixpkgs |
+| Compiled dependencies (`cubby-deps`) | `Cargo.lock`, `Cargo.toml`, ghostty, a new rustc or stdenv from nixpkgs |
+| cubby itself | `src/`, `plugins/`, `assets/` |
+
+Only the last layer is referenced by the installed package, so `nix-collect-garbage` deletes the
+other two. Set `programs.cubby.keepBuildCache = true` on machines that build cubby to keep them.
+
+Within the dependency layer, rustc runs through [kache](https://github.com/kunobi-ninja/kache), so a
+changed `Cargo.lock` only recompiles the crates it affects. The cache lives outside the store in
+`/nix/var/cache/kache` (`compilerCacheDir` in `nix/cubby.nix`) and must be writable by the `nixbld`
+group; the kache module in nixos-cfg creates it. Without it the build carries on uncached. Anything
+that can write to that directory can change what gets built, and sandboxed builds also need it in
+`extra-sandbox-paths`.
+
+`cargo build --release` in the dev shell shares that cache. kache only matches crates read from the
+same path, so the shell's `cargo` (`nix/cargo.nix`) points at nix's vendored sources through
+`.cargo/vendor.toml` while `Cargo.toml` and `Cargo.lock` match the ones the shell was built from. After
+changing either, cargo downloads as usual until direnv reloads. Dev-profile builds share between
+worktrees, but not with nix, which only builds the release profile.
+
+Release builds set `lto = "off"`, which skips the thin LTO Cargo otherwise runs within each crate.
+That makes cubby's own crate compile about 30% faster for a slightly larger binary.
 
 For development:
 

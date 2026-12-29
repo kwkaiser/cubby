@@ -224,7 +224,6 @@ dependencies = [
  "serde_json",
  "session-view",
  "toml",
- "ureq",
 ]
 
 [[package]]

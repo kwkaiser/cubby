@@ -55,6 +55,17 @@ in
       description = "The cubby package to install; null only writes configuration.";
     };
 
+    keepBuildCache = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Keep cubby's compiled dependencies and vendored sources in the
+        profile, so garbage collection leaves them alone and the next cubby
+        build only compiles cubby itself. Useful on machines that build cubby
+        rather than substitute it; costs about 1.2 GB of store space.
+      '';
+    };
+
     server = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -192,6 +203,10 @@ in
     };
 
     home.packages = lib.optional (cfg.package != null) cfg.package;
+
+    xdg.dataFile."cubby/build-cache" = lib.mkIf (cfg.keepBuildCache && cfg.package != null) {
+      source = cfg.package.buildCache;
+    };
 
     xdg.configFile."cubby/config.toml" = lib.mkIf (settings != { }) {
       source = toml.generate "cubby-config.toml" settings;

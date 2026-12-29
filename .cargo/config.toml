@@ -1,2 +1,4 @@
+include = [{ path = "vendor.toml", optional = true }]
+
 [net]
 git-fetch-with-cli = true
