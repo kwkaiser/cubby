@@ -80,7 +80,6 @@ pub struct State {
     path: Option<PathBuf>,
     dirty: bool,
     next: f64,
-    failing: bool,
 }
 
 impl State {
@@ -350,7 +349,6 @@ fn receive(s: &mut App) -> bool {
                 entry.done = done;
                 entry.attempts = 0;
                 s.auto_tags.dirty = true;
-                s.auto_tags.failing = false;
             }
             Outcome::Waiting => {}
             Outcome::Failed => {
@@ -359,10 +357,6 @@ fn receive(s: &mut App) -> bool {
                 entry.after = after;
                 entry.checked = None;
                 s.auto_tags.next = s.auto_tags.next.max(after);
-                if !std::mem::replace(&mut s.auto_tags.failing, true) {
-                    s.status = Some("Couldn't auto-tag a session".into());
-                    changed = true;
-                }
             }
         }
     }
@@ -866,8 +860,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         s.auto_tags.pending.insert("ses_new".into(), rx);
         drop(tx);
-        assert!(poll(&mut s, &mut Tx::default()));
-        assert!(s.status.is_some());
+        poll(&mut s, &mut Tx::default());
         assert!(s.tags.of("ses_new").is_empty());
     }
 
@@ -1105,23 +1098,21 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_bounded_and_reported_once() {
+    fn failures_are_bounded() {
         let mut s = queued_app();
         let since = s.auto_tags.ledger.since;
         list(&mut s, vec![session("ses_a", since + 1), session("ses_b", since + 2)]);
-        let (mut launched, mut reports) = (0, 0);
+        let mut launched = 0;
         for _ in 0..40 {
             tick(&mut s);
             let ids: Vec<String> = s.auto_tags.pending.keys().cloned().collect();
             for id in ids {
                 launched += 1;
                 land(&mut s, &id, Outcome::Failed);
-                reports += usize::from(s.status.take().is_some());
             }
             s.clock += SPACING;
         }
         assert_eq!(launched, 2 * usize::from(MAX_ATTEMPTS));
-        assert_eq!(reports, 1);
     }
 
     #[test]

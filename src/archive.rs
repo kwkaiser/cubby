@@ -46,7 +46,6 @@ impl App {
         {
             self.nav = self.current_item();
         }
-        self.status = Some(if self.archive.shown { "Showing archived sessions".into() } else { "Hiding archived sessions".into() });
         tx.animated();
     }
 
@@ -122,12 +121,7 @@ impl App {
         self.flag_archived(id, None);
     }
 
-    fn title_of(&self, id: &str) -> String {
-        self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into())
-    }
-
     pub fn archive_session(&mut self, id: &str, tx: &mut Tx) {
-        let title = self.title_of(id);
         let below: Vec<String> = self.descendants(id).into_iter().filter(|d| !self.is_archived(d)).collect();
         let mut hidden = below.clone();
         hidden.push(id.to_owned());
@@ -141,11 +135,6 @@ impl App {
             self.archive_one(d);
         }
         self.confirm_delete = None;
-        self.status = Some(match below.len() {
-            0 => format!("Archived “{title}”"),
-            1 => format!("Archived “{title}” and 1 session under it"),
-            n => format!("Archived “{title}” and {n} sessions under it"),
-        });
         if active_hidden {
             self.edit = rune::TextEdit::new("");
             self.edit.focused = true;
@@ -157,18 +146,12 @@ impl App {
     }
 
     pub fn restore_session(&mut self, id: &str, tx: &mut Tx) {
-        let title = self.title_of(id);
         let above: Vec<String> = self.ancestors(id).into_iter().filter(|a| self.is_archived(a)).collect();
         self.restore_one(id);
         for a in &above {
             self.restore_one(a);
         }
         self.confirm_delete = None;
-        self.status = Some(match above.len() {
-            0 => format!("Restored “{title}”"),
-            1 => format!("Restored “{title}” and its parent"),
-            n => format!("Restored “{title}” and {n} sessions above it"),
-        });
         tx.animated();
     }
 
@@ -185,10 +168,7 @@ pub fn poll(s: &mut App) -> bool {
             s.want_children();
             true
         }
-        Some(Err(e)) => {
-            s.status = Some(format!("Couldn't load archived sessions: {e}"));
-            true
-        }
+        Some(Err(_)) => false,
         None => false,
     }
 }
@@ -233,11 +213,9 @@ pub fn toggle(s: &App, p: &Pal) -> El {
 pub fn delete_key(s: &mut App, id: &str, next: Option<String>, tx: &mut Tx) {
     if s.confirm_delete.as_deref() == Some(id) {
         s.nav = next;
-        s.status = None;
         s.delete_session(id, tx);
     } else {
         s.confirm_delete = Some(id.to_owned());
-        s.status = Some(format!("Press {} again to delete permanently", s.keys.label(crate::keymap::Scope::Nav, "delete")));
     }
 }
 

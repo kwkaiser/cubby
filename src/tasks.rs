@@ -117,11 +117,6 @@ impl App {
         self.tags.set_task(id, task.map(|t| t.dir.clone()));
         self.save_tags();
         *self.plugin_task.borrow_mut() = None;
-        let title = self.session(id).map(|i| i.title.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
-        self.status = Some(match task {
-            Some(task) => format!("Task for “{title}”: {}", task.topic),
-            None => format!("Cleared task for “{title}”"),
-        });
     }
 
     pub fn task_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -310,7 +305,6 @@ mod tests {
         };
         s.apply_task("ses_a", Some(&task));
         assert_eq!(s.tags.task("ses_a"), Some(task.dir.as_str()));
-        assert!(s.status.as_deref().unwrap().contains("personal-one"));
         s.apply_task("ses_a", None);
         assert_eq!(s.tags.task("ses_a"), None);
         s.tags.set_task("ses_a", Some(task.dir.clone()));

@@ -137,7 +137,6 @@ fn redeem(link: String, waker: Option<rune::Waker>) -> Receiver<Result<Paired, S
 impl App {
     pub fn open_pair(&mut self, tx: &mut Tx) {
         let Some(server) = self.link().map(|l| l.server.clone()) else {
-            self.status = Some("Pairing needs a live opencode server".into());
             return;
         };
         self.nav = None;
@@ -373,9 +372,8 @@ fn link_row(p: &Pal, key: String, label: &str, url: &str) -> El {
                         .radius(6.0)
                         .hover_fill(p.hover)
                         .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                        .on_press(move |_s: &mut App, tx: &mut Tx| {
                             tx.copy(copy.clone());
-                            s.status = Some("Pairing link copied".into());
                         })
                         .child(icon(&ic::COPY, 13.0).color(p.icon))
                         .child(text("Copy").font(LABEL).color(p.muted)),

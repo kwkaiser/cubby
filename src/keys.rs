@@ -77,9 +77,6 @@ impl App {
                 tx.animated();
             }
             None => {
-                self.status = Some(match pick {
-                    Pick::Tab => "Nothing to rename yet".into(),
-                });
                 self.close_rename(tx);
             }
         }

@@ -58,10 +58,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             s.server_replaced();
             crate::app::go_live(s, server, tx)
         }
-        Err(e) => {
-            s.status = Some(e);
-            true
-        }
+        Err(_) => true,
     }
 }
 

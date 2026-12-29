@@ -136,7 +136,6 @@ impl DockHost for App {
     fn dock_submit_form(&mut self, id: &str) {
         let Some(Pending::Form { fields, .. }) = self.pending.iter().find(|p| p.id() == id) else { return };
         let Some(answer) = self.dock.answer(id, fields) else {
-            self.status = Some("Answer the questions first".into());
             return;
         };
         let Some((session, directory)) = self.take_form(id) else { return };

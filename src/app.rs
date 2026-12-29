@@ -86,7 +86,6 @@ pub struct App {
     pub pickers: Pickers,
     pub confirm_delete: Option<String>,
     pub confirm_remove: Option<String>,
-    pub status: Option<String>,
     pub pending_open: Option<String>,
     pub sessions_loaded: bool,
     pub dock: session_view::dock::Dock,
@@ -199,9 +198,8 @@ impl opencode_ui::popup::PopupHost for App {
 
 impl App {
     pub fn init() -> Self {
-        let (mut cfg, err) = config::load();
-        let (keys, key_errors) = crate::keymap::Keymap::new(&cfg.keys);
-        let err = err.or_else(|| (!key_errors.is_empty()).then(|| key_errors.join("; ")));
+        let (mut cfg, _) = config::load();
+        let (keys, _) = crate::keymap::Keymap::new(&cfg.keys);
         let providers = crate::connect::State::new(&cfg.providers);
         let tags = crate::tags::Tags::load();
         if let Some(width) = tags.sidebar_width {
@@ -255,7 +253,6 @@ impl App {
             pickers: Pickers::default(),
             confirm_delete: None,
             confirm_remove: None,
-            status: err,
             pending_open: arg("--session"),
             sessions_loaded: false,
             dock: Default::default(),
@@ -608,14 +605,13 @@ impl App {
                 self.nav = None;
                 self.toggle_panel(panel, tx);
             }
-            None => self.status = Some("The task review plugin is disabled".into()),
+            None => {}
         }
     }
 
     pub fn toggle_context(&mut self, tx: &mut Tx) {
-        match self.plugin_panel_id("context", "main") {
-            Some(panel) => self.toggle_panel(panel, tx),
-            None => self.status = Some("The context plugin is disabled".into()),
+        if let Some(panel) = self.plugin_panel_id("context", "main") {
+            self.toggle_panel(panel, tx);
         }
     }
 
@@ -663,7 +659,6 @@ impl App {
             _ => 1.0,
         };
         self.cfg.zoom = (z * 10.0).round().clamp(5.0, 30.0) / 10.0;
-        self.status = Some(format!("Zoom {:.0}%", self.cfg.zoom * 100.0));
     }
 
     pub fn note_dark(&self, dark: bool) {
