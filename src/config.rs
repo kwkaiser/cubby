@@ -56,6 +56,7 @@ pub struct Config {
     pub timeline: std::collections::HashMap<String, String>,
     pub keys: crate::keymap::Overrides,
     pub auto_tags: AutoTags,
+    pub mcp_profile: Option<String>,
 }
 
 impl Default for Config {
@@ -80,6 +81,7 @@ impl Default for Config {
             timeline: Default::default(),
             keys: Default::default(),
             auto_tags: AutoTags::default(),
+            mcp_profile: None,
         }
     }
 }

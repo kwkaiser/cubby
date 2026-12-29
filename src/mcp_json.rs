@@ -30,6 +30,8 @@ enum Op {
 struct Overrides {
     #[serde(default)]
     disabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
 }
 
 pub struct State {
@@ -39,6 +41,8 @@ pub struct State {
     live: bool,
     next_scan: f64,
     disabled: BTreeSet<String>,
+    profile: Option<String>,
+    profiles: Vec<String>,
     global: Option<PathBuf>,
     replies: (Sender<Reply>, Receiver<Reply>),
 }
@@ -52,6 +56,8 @@ impl Default for State {
             live: false,
             next_scan: 0.0,
             disabled: BTreeSet::new(),
+            profile: None,
+            profiles: Vec::new(),
             global: None,
             replies: channel(),
         }
@@ -64,6 +70,7 @@ impl State {
         if let Some(path) = state_path() {
             state.load_from(&path);
         }
+        state.refresh_profiles();
         state
     }
 
@@ -72,17 +79,21 @@ impl State {
             && let Ok(file) = toml::from_str::<Overrides>(&text)
         {
             self.disabled = file.disabled.into_iter().collect();
+            self.profile = file.profile;
         }
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         if let Some(path) = state_path() {
             self.save_to(&path);
         }
     }
 
     fn save_to(&self, path: &Path) {
-        let file = Overrides { disabled: self.disabled.iter().cloned().collect() };
+        let file = Overrides {
+            disabled: self.disabled.iter().cloned().collect(),
+            profile: self.profile.clone(),
+        };
         let Ok(body) = toml::to_string_pretty(&file) else { return };
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
@@ -95,6 +106,54 @@ impl State {
         if changed {
             self.save();
         }
+    }
+
+    fn refresh_profiles(&mut self) -> bool {
+        let names = match self.global.as_deref() {
+            Some(path) => match profile_names(path) {
+                Ok(names) => names,
+                Err(_) => return false,
+            },
+            None => Vec::new(),
+        };
+        if names == self.profiles {
+            return false;
+        }
+        self.profiles = names;
+        true
+    }
+
+    pub fn profiles(&self) -> &[String] {
+        &self.profiles
+    }
+
+    pub fn active_profile(&self, declared: Option<&str>) -> Option<String> {
+        if self.profiles.is_empty() {
+            return None;
+        }
+        self.profile
+            .as_deref()
+            .filter(|name| self.profiles.iter().any(|p| p == name))
+            .or_else(|| declared.filter(|name| self.profiles.iter().any(|p| p == name)))
+            .map(str::to_owned)
+            .or_else(|| self.profiles.first().cloned())
+    }
+
+    pub fn select_profile(&mut self, name: &str) -> bool {
+        if !self.profiles.iter().any(|p| p == name) {
+            return false;
+        }
+        if self.profile.as_deref() == Some(name) {
+            return true;
+        }
+        self.profile = Some(name.to_owned());
+        self.next_scan = 0.0;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn set_profiles(&mut self, profiles: Vec<String>) {
+        self.profiles = profiles;
     }
 }
 
@@ -175,6 +234,7 @@ pub fn poll(s: &mut App) -> bool {
             s.mcp_json.next_scan = s.mcp_json.next_scan.max(s.clock + 2.0);
             changed = true;
         } else {
+            s.mcp_json.next_scan = 0.0;
             crate::mcp::resync(s, &dir);
         }
     }
@@ -197,6 +257,10 @@ pub fn poll(s: &mut App) -> bool {
         s.mcp_json.live = true;
     }
 
+    if s.mcp_json.refresh_profiles() {
+        changed = true;
+    }
+
     let dir = active_directory(s);
     if dir.is_empty() {
         return changed;
@@ -211,8 +275,9 @@ pub fn poll(s: &mut App) -> bool {
         return changed;
     }
 
+    let profile = s.mcp_json.active_profile(s.cfg.mcp_profile.as_deref());
     let focus = focus_directory(s, &dir);
-    let mut target = match load_focus(&focus, s.mcp_json.global.as_deref()) {
+    let mut target = match load_focus(&focus, s.mcp_json.global.as_deref(), profile.as_deref()) {
         Ok(target) => target,
         Err(_) => return changed,
     };
@@ -402,12 +467,12 @@ fn diff(old: &Configs, target: &Configs) -> Vec<Op> {
     ops
 }
 
-fn load_focus(dir: &str, global: Option<&Path>) -> Result<Configs, String> {
+fn load_focus(dir: &str, global: Option<&Path>, profile: Option<&str>) -> Result<Configs, String> {
     let base = std::env::vars().collect();
-    load_focus_with_env(dir, &base, global)
+    load_focus_with_env(dir, &base, global, profile)
 }
 
-fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>) -> Result<Configs, String> {
+fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile: Option<&str>) -> Result<Configs, String> {
     let root = Path::new(dir);
     if !root.is_dir() {
         return Ok(Configs::new());
@@ -436,11 +501,71 @@ fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>) -> Result<C
         }
     }
     let mut configs = match global {
-        Some(path) if path.is_file() => parse_mcp_file(path, root, &env, &file_env)?,
+        Some(path) if path.is_file() => parse_global_file(path, root, &env, &file_env, profile)?,
         _ => Configs::new(),
     };
     configs.extend(repo);
     Ok(configs)
+}
+
+fn profile_names(path: &Path) -> Result<Vec<String>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(profiles) = root.get("profiles") else { return Ok(Vec::new()) };
+    if profiles.is_null() {
+        return Ok(Vec::new());
+    }
+    let profiles = profiles.as_object().ok_or_else(|| format!("{}: profiles must be an object", path.display()))?;
+    Ok(profiles.keys().cloned().collect())
+}
+
+fn parse_servers(
+    servers: &Map<String, Value>,
+    path: &Path,
+    dir: &Path,
+    env: &Env,
+    file_env: &Env,
+    out: &mut Configs,
+) -> Result<(), String> {
+    for (name, raw) in servers {
+        if name.is_empty() {
+            continue;
+        }
+        let config = convert_server(raw, env, file_env, dir).map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+        if let Some(config) = config {
+            out.insert(name.clone(), config);
+        }
+    }
+    Ok(())
+}
+
+fn parse_global_file(path: &Path, dir: &Path, env: &Env, file_env: &Env, profile: Option<&str>) -> Result<Configs, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let obj = root.as_object().ok_or_else(|| format!("{}: expected an object", path.display()))?;
+    let mut out = Configs::new();
+    if let Some(servers) = obj.get("mcpServers") {
+        let servers = servers.as_object().ok_or_else(|| format!("{}: mcpServers must be an object", path.display()))?;
+        parse_servers(servers, path, dir, env, file_env, &mut out)?;
+    }
+    if let Some(profiles) = obj.get("profiles") {
+        let profiles = profiles.as_object().ok_or_else(|| format!("{}: profiles must be an object", path.display()))?;
+        if let Some(name) = profile {
+            let entry = profiles
+                .get(name)
+                .ok_or_else(|| format!("{}: unknown MCP profile {name}", path.display()))?;
+            let servers = entry
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("{}: profile {name} is missing mcpServers", path.display()))?;
+            parse_servers(servers, path, dir, env, file_env, &mut out)?;
+        }
+    }
+    Ok(out)
 }
 
 fn parse_mcp_file(path: &Path, dir: &Path, env: &Env, file_env: &Env) -> Result<Configs, String> {
@@ -451,15 +576,7 @@ fn parse_mcp_file(path: &Path, dir: &Path, env: &Env, file_env: &Env) -> Result<
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{}: missing mcpServers", path.display()))?;
     let mut out = Configs::new();
-    for (name, raw) in servers {
-        if name.is_empty() {
-            continue;
-        }
-        let config = convert_server(raw, env, file_env, dir).map_err(|e| format!("{}: {name}: {e}", path.display()))?;
-        if let Some(config) = config {
-            out.insert(name.clone(), config);
-        }
-    }
+    parse_servers(servers, path, dir, env, file_env, &mut out)?;
     Ok(out)
 }
 
@@ -837,7 +954,7 @@ mod tests {
         )
         .unwrap();
         let base = env_map(&[]);
-        let configs = load_focus_with_env(sub.to_str().unwrap(), &base, None).unwrap();
+        let configs = load_focus_with_env(sub.to_str().unwrap(), &base, None, None).unwrap();
         assert_eq!(configs.len(), 4);
         assert_eq!(configs["gone"]["url"], "http://old");
         assert_eq!(configs["shared"]["type"], "remote");
@@ -896,7 +1013,7 @@ mod tests {
     #[test]
     fn load_directory_is_empty_without_file() {
         let root = temp_dir("empty");
-        assert!(load_focus_with_env(root.to_str().unwrap(), &Env::new(), None).unwrap().is_empty());
+        assert!(load_focus_with_env(root.to_str().unwrap(), &Env::new(), None, None).unwrap().is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1057,11 +1174,102 @@ mod tests {
         let mut state = State::default();
         state.disabled.insert("docs".into());
         state.disabled.insert("grafana".into());
+        state.profile = Some("work".into());
         state.save_to(&path);
         let mut loaded = State::default();
         loaded.load_from(&path);
         assert_eq!(loaded.disabled, state.disabled);
+        assert_eq!(loaded.profile, state.profile);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn profiles_merge_common_and_override_by_name() {
+        let root = temp_dir("profiles");
+        let repo = root.join("repo");
+        let config = root.join("config");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let global = config.join("mcp.json");
+        fs::write(
+            &global,
+            r#"{
+                "mcpServers": {
+                    "shared": {"url": "https://shared.test"},
+                    "notion": {"url": "https://personal.test"}
+                },
+                "profiles": {
+                    "work": {
+                        "mcpServers": {
+                            "notion": {"url": "https://work.test"},
+                            "slack": {"url": "https://slack.test"}
+                        }
+                    },
+                    "personal": {"mcpServers": {}},
+                    "empty": {"mcpServers": {}}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile_names(&global).unwrap(), vec!["work", "personal", "empty"]);
+        assert!(profile_names(&config.join("missing.json")).unwrap().is_empty());
+        fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"shared":{"url":"https://repo.test"}}}"#).unwrap();
+        let work = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("work")).unwrap();
+        assert_eq!(work["shared"]["url"], "https://repo.test");
+        assert_eq!(work["notion"]["url"], "https://work.test");
+        assert_eq!(work["slack"]["url"], "https://slack.test");
+        let personal = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("personal")).unwrap();
+        assert_eq!(personal["shared"]["url"], "https://repo.test");
+        assert_eq!(personal["notion"]["url"], "https://personal.test");
+        assert!(!personal.contains_key("slack"));
+        assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("missing")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn switching_profiles_diffs_out_old_profile_servers() {
+        let root = temp_dir("profile-diff");
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let global = config.join("mcp.json");
+        fs::write(
+            &global,
+            r#"{
+                "mcpServers": {"shared": {"url": "https://shared.test"}},
+                "profiles": {
+                    "work": {"mcpServers": {"notion": {"url": "https://notion.test"}}},
+                    "personal": {"mcpServers": {}}
+                }
+            }"#,
+        )
+        .unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+        let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap();
+        let personal = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("personal")).unwrap();
+        let ops = diff(&work, &personal);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], Op::Delete(name) if name == "notion"));
+        let mut state = State { profiles: vec!["work".into(), "personal".into()], ..State::default() };
+        state.next_scan = 99.0;
+        assert!(state.select_profile("personal"));
+        assert_eq!(state.next_scan, 0.0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn active_profile_prefers_selected_then_declared_then_first() {
+        let mut state = State { profiles: vec!["work".into(), "personal".into()], ..State::default() };
+        assert_eq!(state.active_profile(None).as_deref(), Some("work"));
+        assert_eq!(state.active_profile(Some("personal")).as_deref(), Some("personal"));
+        state.profile = Some("personal".into());
+        assert_eq!(state.active_profile(Some("work")).as_deref(), Some("personal"));
+        state.profile = Some("missing".into());
+        assert_eq!(state.active_profile(Some("work")).as_deref(), Some("work"));
+        assert!(state.select_profile("personal"));
+        assert!(!state.select_profile("missing"));
+        assert_eq!(state.profile.as_deref(), Some("personal"));
+        state.profiles.clear();
+        assert_eq!(state.active_profile(Some("personal")), None);
     }
 
     #[test]
@@ -1091,14 +1299,14 @@ mod tests {
         .unwrap();
         fs::write(repo.join(".env.mcp"), "GLOBAL_TOKEN=from-env\n").unwrap();
         fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"shared":{"url":"https://repo.test"}}}"#).unwrap();
-        let configs = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global)).unwrap();
+        let configs = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), None).unwrap();
         assert_eq!(configs["global"]["url"], "https://global.test/from-env");
         assert_eq!(configs["shared"]["url"], "https://repo.test");
         assert_eq!(configs["oauth"]["oauth"]["client_id"], "client");
         assert_eq!(configs["oauth"]["oauth"]["callback_port"], 3118);
         assert_eq!(configs["local"]["cwd"], json!(repo.to_string_lossy()));
         assert_eq!(configs["off"]["oauth"], false);
-        assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&config.join("missing.json"))).unwrap().len() == 1);
+        assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&config.join("missing.json")), None).unwrap().len() == 1);
         fs::remove_dir_all(&root).unwrap();
     }
 

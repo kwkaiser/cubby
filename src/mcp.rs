@@ -3,10 +3,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use opencode_feature_mcp::{self as mcp, Mcp, McpHost, McpJob, McpReply};
 use opencode_kit::servers::ServerKey;
 use opencode_pickers::PickerHost;
-use rune::{Cx, El, Key, KeyEvent, Tx};
+use opencode_ui::widgets::LABEL;
+use rune::{Cursor, Cx, El, Key, KeyEvent, Tx, el, row, text};
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::keymap::Scope;
 
 pub struct State {
     pub mcp: Mcp,
@@ -24,6 +26,39 @@ fn active_directory(s: &App) -> String {
 }
 
 impl App {
+    pub fn mcp_profiles(&self) -> &[String] {
+        self.mcp_json.profiles()
+    }
+
+    pub fn mcp_profile(&self) -> Option<String> {
+        self.mcp_json.active_profile(self.cfg.mcp_profile.as_deref())
+    }
+
+    pub fn set_mcp_profile(&mut self, name: &str, tx: &mut Tx) -> bool {
+        if !self.mcp_json.select_profile(name) {
+            self.status = Some(format!("Unknown MCP profile {name}"));
+            tx.instant();
+            return false;
+        }
+        if !self.headless {
+            self.mcp_json.save();
+        }
+        self.status = Some(format!("MCP profile: {name}"));
+        tx.instant();
+        true
+    }
+
+    pub fn cycle_mcp_profile(&mut self, tx: &mut Tx) -> bool {
+        let profiles = self.mcp_profiles().to_vec();
+        if profiles.is_empty() {
+            return false;
+        }
+        let active = self.mcp_profile();
+        let at = profiles.iter().position(|p| Some(p.as_str()) == active.as_deref()).unwrap_or(profiles.len().saturating_sub(1));
+        let next = (at + 1) % profiles.len();
+        self.set_mcp_profile(&profiles[next], tx)
+    }
+
     pub fn mcp_modal_open(&self) -> bool {
         let m = &self.mcp.mcp;
         m.open.is_some() || m.sign_in.is_some() || m.sign_out.is_some()
@@ -116,6 +151,10 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if m.sign_in.is_some() || m.sign_out.is_some() {
         return ev.key == Key::Escape && mcp::key(s, ev, tx);
     }
+    if !s.mcp_profiles().is_empty() && s.keys.hit(Scope::Dialog, "mcp-profile", ev) {
+        s.cycle_mcp_profile(tx);
+        return true;
+    }
     mcp::key(s, ev, tx)
 }
 
@@ -153,8 +192,66 @@ pub fn resync_loaded(s: &mut App, loc: Option<&str>) {
     }
 }
 
+fn profile_bar(s: &App, p: &Pal, width: f32) -> Option<El> {
+    let profiles = s.mcp_profiles();
+    if profiles.is_empty() {
+        return None;
+    }
+    let active = s.mcp_profile();
+    let mut chips = Vec::new();
+    for name in profiles {
+        let selected = active.as_deref() == Some(name.as_str());
+        let pick = name.clone();
+        chips.push(
+            row()
+                .key(format!("mcp-profile-{name}"))
+                .role("button")
+                .label(format!("MCP profile {name}"))
+                .checked(selected)
+                .px(8.0)
+                .h(24.0)
+                .center()
+                .radius(6.0)
+                .fill(if selected { p.row_active } else { p.bg_base })
+                .hover_fill(p.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.set_mcp_profile(&pick, tx);
+                })
+                .child(text(name.clone()).font(LABEL).color(if selected { p.text } else { p.muted })),
+        );
+    }
+    let hint = s.keys.label(Scope::Dialog, "mcp-profile");
+    Some(
+        row()
+            .key("mcp-profile-bar")
+            .w(width)
+            .mt(6.0)
+            .px(10.0)
+            .h(34.0)
+            .gap(6.0)
+            .center_y()
+            .radius(9.0)
+            .fill(p.bg_base)
+            .border(1.0, p.border)
+            .child(text("MCP profile").font(LABEL).color(p.muted))
+            .children(chips)
+            .child(el().grow(1.0))
+            .child(text(format!("{hint} cycle")).font(LABEL).color(p.faint)),
+    )
+}
+
 pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let mut out = mcp::view::layer(s, p, cx);
+    if s.mcp.mcp.open.is_some()
+        && let Some(modal) = out.get_mut(1)
+    {
+        let win = opencode_ui::widgets::dialog_window(cx, s.cfg.zoom);
+        let width = opencode_ui::widgets::DialogSize::Large.width(win[0]);
+        if let Some(bar) = profile_bar(s, p, width) {
+            modal.push_child(bar);
+        }
+    }
     out.extend(mcp::sign_in::layer(s, p, cx));
     out.extend(mcp::view::sign_out_layer(s, p, cx));
     out
@@ -254,6 +351,32 @@ mod tests {
         assert!(press(&mut s, &key(Key::Escape), &mut tx));
         assert!(s.mcp.mcp.sign_in.is_none());
         assert!(s.mcp.mcp.open.is_some());
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_mcp_profiles_inside_the_dialog() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.cfg.mcp_profile = Some("work".into());
+        s.mcp_json.set_profiles(vec!["work".into(), "personal".into()]);
+        let dir = s.directory.clone();
+        opencode_feature_mcp::open_dialog(&mut s, dir, None, &mut tx);
+        assert_eq!(s.mcp_profile().as_deref(), Some("work"));
+        let cycle = KeyEvent { key: Key::Tab, mods: Mods { ctrl: true, ..Mods::NONE } };
+        assert!(press(&mut s, &cycle, &mut tx));
+        assert_eq!(s.mcp_profile().as_deref(), Some("personal"));
+        assert_eq!(s.status.as_deref(), Some("MCP profile: personal"));
+        assert!(press(&mut s, &cycle, &mut tx));
+        assert_eq!(s.mcp_profile().as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn unknown_profile_is_rejected() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.mcp_json.set_profiles(vec!["work".into()]);
+        assert!(!s.set_mcp_profile("missing", &mut tx));
+        assert_eq!(s.status.as_deref(), Some("Unknown MCP profile missing"));
     }
 
     #[test]

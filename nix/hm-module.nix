@@ -31,7 +31,16 @@ let
   explicit = lib.filterAttrs (_: v: v != null) {
     inherit (cfg) server password opencode;
   };
-  settings = lib.recursiveUpdate cfg.settings (lib.optionalAttrs (keys != { }) { inherit keys; } // explicit);
+  settings = lib.recursiveUpdate cfg.settings (
+    lib.optionalAttrs (keys != { }) { inherit keys; }
+    // explicit
+    // lib.optionalAttrs (cfg.mcpProfile != null) { mcp_profile = cfg.mcpProfile; }
+  );
+  mcpConfig = {
+    mcpServers = cfg.mcpServers;
+  } // lib.optionalAttrs (cfg.mcpProfiles != { }) {
+    profiles = lib.mapAttrs (_: profile: { inherit (profile) mcpServers; }) cfg.mcpProfiles;
+  };
 in
 {
   imports = [ ./dictation.nix ];
@@ -95,9 +104,46 @@ in
       '';
       description = ''
         Global MCP servers in the `mcpServers` shape (`command`/`args`/`env`,
-        or `type`/`url`/`headers`/`oauth`, with `''${VAR}` env references).
-        Written to {file}`$XDG_CONFIG_HOME/cubby/mcp.json`. Servers from
-        `.mcp.json` files in a session's folder take precedence over these.
+        or `type`/`url`/`headers`/`oauth`, with `''${VAR}` env references)
+        shared by every MCP profile. Written to
+        {file}`$XDG_CONFIG_HOME/cubby/mcp.json`. Servers from `.mcp.json`
+        files in a session's folder take precedence over these.
+      '';
+    };
+
+    mcpProfiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options.mcpServers = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+          description = "MCP servers available only while this profile is active.";
+        };
+      });
+      default = { };
+      example = lib.literalExpression ''
+        {
+          work.mcpServers.notion = {
+            type = "http";
+            url = "https://mcp.notion.com/mcp";
+          };
+          personal.mcpServers = { };
+        }
+      '';
+      description = ''
+        Named MCP profiles, each adding to or overriding `mcpServers` with its
+        own servers while it is the active profile. Switch profiles in Cubby's
+        MCP dialog; the default is chosen by {option}`mcpProfile`, then the
+        first profile.
+      '';
+    };
+
+    mcpProfile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "work";
+      description = ''
+        Default MCP profile when Cubby has no saved profile choice from the UI.
+        Written as `mcp_profile` to {file}`$XDG_CONFIG_HOME/cubby/config.toml`.
       '';
     };
 
@@ -140,14 +186,19 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = lib.optional (cfg.mcpProfile != null && !(cfg.mcpProfiles ? ${cfg.mcpProfile})) {
+      assertion = false;
+      message = "programs.cubby.mcpProfile (${cfg.mcpProfile}) is not defined in programs.cubby.mcpProfiles.";
+    };
+
     home.packages = lib.optional (cfg.package != null) cfg.package;
 
     xdg.configFile."cubby/config.toml" = lib.mkIf (settings != { }) {
       source = toml.generate "cubby-config.toml" settings;
     };
 
-    xdg.configFile."cubby/mcp.json" = lib.mkIf (cfg.mcpServers != { }) {
-      source = json.generate "cubby-mcp.json" { inherit (cfg) mcpServers; };
+    xdg.configFile."cubby/mcp.json" = lib.mkIf (cfg.mcpServers != { } || cfg.mcpProfiles != { }) {
+      source = json.generate "cubby-mcp.json" mcpConfig;
     };
   };
 }
