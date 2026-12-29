@@ -1,3 +1,4 @@
+mod highlight;
 pub(crate) mod nodes;
 
 use std::cell::RefCell;
@@ -116,6 +117,10 @@ fn local<'a>(key: Option<&'a str>, id: &str) -> Option<&'a str> {
     key?.strip_prefix(id)?.strip_prefix(':')
 }
 
+fn palette(name: &str, dark: bool) -> Option<rune::Color> {
+    highlight::color(name, dark).or_else(|| opencode_plugin_runtime::theme::palette(name, dark))
+}
+
 fn hex(c: rune::Color) -> String {
     let q = |v: f32| (rune::color::srgb_encode(v).clamp(0.0, 1.0) * 255.0).round() as u8;
     let (r, g, b, a) = (q(c.r), q(c.g), q(c.b), (c.a.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -187,7 +192,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
         .node(opencode_plugin_runtime::ui_nodes::node("code", nodes::code));
     opts
         .strict_props(false)
-        .palette(Rc::new(opencode_plugin_runtime::theme::palette))
+        .palette(Rc::new(palette))
         .on_log(move |level, line| eprintln!("cubby plugin {log_id} {level:?}: {line}"))
         .setup(move |host| {
             opencode_plugin_runtime::contribs::register_modules(host)?;
@@ -236,7 +241,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                     let out = if name.starts_with('#') {
                         name
                     } else {
-                        opencode_plugin_runtime::theme::palette(&name, dark).map_or_else(|| "#808080ff".to_owned(), hex)
+                        palette(&name, dark).map_or_else(|| "#808080ff".to_owned(), hex)
                     };
                     Ok(ctx.new_str(&out))
                 });
@@ -268,6 +273,11 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                     Ok(Val::UNDEFINED)
                 });
             }
+            opencode_plugin_runtime::js::method(ctx, obj, "highlight", move |ctx, args| {
+                let path = arg_str(ctx, args, 0)?;
+                let blocks: Vec<String> = serde_json::from_value(arg_json(ctx, args, 1)).unwrap_or_default();
+                ret(ctx, &json!(highlight::blocks(&path, &blocks)))
+            });
             let request_shared = shared.clone();
             let req = host.async_function("request", move |ctx, args, done| {
                 let text = |i: usize| args.get(i).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
@@ -436,7 +446,7 @@ impl Plugins {
         sh.state = state;
         drop(sh);
         for p in &self.list {
-            p.script.set_palette(Rc::new(opencode_plugin_runtime::theme::palette));
+            p.script.set_palette(Rc::new(palette));
         }
         true
     }

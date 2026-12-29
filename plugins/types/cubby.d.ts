@@ -128,7 +128,10 @@ interface CubbyActions {
     pluginFieldBlur: Record<string, never>;
     blurComposer: Record<string, never>;
     refreshTask: Record<string, never>;
+    reveal: { scope: string; key: string };
 }
+
+type CubbyHighlightSpan = [start: number, end: number, color: Color];
 
 interface CubbyNative {
     id(): string;
@@ -142,6 +145,7 @@ interface CubbyNative {
     patchComposer(patch: Partial<CubbyComposerState>): void;
     request<T>(method: string, path: string, body: unknown, timeout: number): Promise<ServerResponse<T>>;
     review(dirs: string[], mode: string): Promise<CubbyReview>;
+    highlight(path: string, blocks: string[]): CubbyHighlightSpan[][][];
     readFile(dir: string, path: string): Promise<CubbyReadFile>;
     definitions(dirs: string[], word: string): Promise<CubbyDefinitions>;
 }

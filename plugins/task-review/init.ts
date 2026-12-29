@@ -15,7 +15,8 @@ const LINE_H = 24;
 const FILE_ROW_H = 28;
 const HUNK_H = 24;
 const FILE_HEADER_H = 36;
-const TREE_INDENT = 12;
+const TREE_INDENT = 18;
+const MAX_LINE_SPANS = 2000;
 
 type Side = "old" | "new";
 type LineKind = "context" | "add" | "del";
@@ -77,11 +78,14 @@ interface Selection {
 }
 
 interface TreeRow {
-    kind: "dir" | "file";
+    kind: "repo" | "dir" | "file";
     worktree: string;
     path: string;
     name: string;
     depth: number;
+    collapsed: boolean;
+    expandable: boolean;
+    file: ReviewFile | null;
 }
 
 interface DirNode {
@@ -122,7 +126,6 @@ interface State {
     fileCursor: number;
     worktrees: ReviewWorktree[];
     collapsed: Set<string>;
-    dirCollapsed: Set<string>;
     selected: { worktree: string; path: string } | null;
     line: number;
     col: number;
@@ -149,7 +152,6 @@ const st: State = {
     fileCursor: 0,
     worktrees: [],
     collapsed: new Set<string>(),
-    dirCollapsed: new Set<string>(),
     selected: null,
     line: 0,
     col: 0,
@@ -272,42 +274,54 @@ function findWorktree(path: string): ReviewWorktree | null {
     return st.worktrees.find((w) => w.path === path) || null;
 }
 
-function toggleCollapsed(path: string): void {
-    if (st.collapsed.has(path)) st.collapsed.delete(path);
-    else st.collapsed.add(path);
-    clampFileCursor();
-}
-
 function dirKey(worktree: string, dir: string): string {
     return `${worktree}\u0000${dir}`;
 }
 
-function isDirCollapsed(worktree: string, dir: string): boolean {
-    return st.dirCollapsed.has(dirKey(worktree, dir));
+function parentPath(path: string): string {
+    const idx = path.lastIndexOf("/");
+    return idx >= 0 ? path.slice(0, idx) : "";
 }
 
 function expandAncestors(worktree: string, path: string): void {
-    const parts = path.split("/");
-    let dir = "";
-    for (let i = 0; i < parts.length - 1; i++) {
-        dir = dir ? `${dir}/${parts[i]}` : parts[i];
-        st.dirCollapsed.delete(dirKey(worktree, dir));
+    let dir = path;
+    while (dir !== "") {
+        dir = parentPath(dir);
+        st.collapsed.delete(dirKey(worktree, dir));
     }
 }
 
-function toggleDir(worktree: string, dir: string): void {
-    const key = dirKey(worktree, dir);
-    const before = treeRows();
-    const prev = before.length > 0 ? before[Math.max(0, Math.min(st.fileCursor, before.length - 1))] : null;
-    const collapse = !st.dirCollapsed.has(key);
-    if (collapse) st.dirCollapsed.add(key);
-    else st.dirCollapsed.delete(key);
-    if (collapse && prev && prev.worktree === worktree && prev.path.startsWith(dir + "/")) {
-        const rows = treeRows();
-        const index = rows.findIndex((row) => row.kind === "dir" && row.worktree === worktree && row.path === dir);
-        if (index >= 0) st.fileCursor = index;
+function cursorRow(): TreeRow | null {
+    const rows = treeRows();
+    return rows[Math.max(0, Math.min(st.fileCursor, rows.length - 1))] || null;
+}
+
+function placeCursor(target: Pick<TreeRow, "kind" | "worktree" | "path"> | null): void {
+    const rows = treeRows();
+    if (target) {
+        const exact = rows.findIndex((row) => row.kind === target.kind && row.worktree === target.worktree && row.path === target.path);
+        if (exact >= 0) {
+            st.fileCursor = exact;
+            return;
+        }
+        let dir = target.path;
+        while (dir !== "") {
+            dir = parentPath(dir);
+            const above = rows.findIndex((row) => row.kind !== "file" && row.worktree === target.worktree && row.path === dir);
+            if (above >= 0) {
+                st.fileCursor = above;
+                return;
+            }
+        }
     }
     clampFileCursor();
+}
+
+function setCollapsed(worktree: string, dir: string, collapse: boolean): void {
+    const before = cursorRow();
+    if (collapse) st.collapsed.add(dirKey(worktree, dir));
+    else st.collapsed.delete(dirKey(worktree, dir));
+    placeCursor(before);
 }
 
 function currentFile(): ReviewFile | null {
@@ -360,65 +374,80 @@ function sortedFiles(node: DirNode): ReviewFile[] {
     return [...node.files].sort((a, b) => compareNames(baseName(a.path), baseName(b.path)));
 }
 
-function appendTreeRows(rows: TreeRow[], worktree: string, node: DirNode, depth: number): void {
+function appendTreeRows(rows: TreeRow[], worktree: string, node: DirNode, depth: number, everything: boolean): void {
     for (const dir of sortedDirs(node)) {
-        rows.push({ kind: "dir", worktree, path: dir.path, name: dir.name, depth });
-        if (!isDirCollapsed(worktree, dir.path)) appendTreeRows(rows, worktree, dir, depth + 1);
+        const collapsed = !everything && st.collapsed.has(dirKey(worktree, dir.path));
+        rows.push({ kind: "dir", worktree, path: dir.path, name: dir.name, depth, collapsed, expandable: true, file: null });
+        if (!collapsed) appendTreeRows(rows, worktree, dir, depth + 1, everything);
     }
     for (const file of sortedFiles(node)) {
-        rows.push({ kind: "file", worktree, path: file.path, name: baseName(file.path), depth });
+        rows.push({ kind: "file", worktree, path: file.path, name: baseName(file.path), depth, collapsed: false, expandable: false, file });
     }
 }
 
-function treeRows(): TreeRow[] {
+function treeRows(everything = false): TreeRow[] {
     const rows: TreeRow[] = [];
     for (const wt of st.worktrees) {
-        if (!wt.ok || st.collapsed.has(wt.path)) continue;
-        appendTreeRows(rows, wt.path, buildDirTree(wt.files), 0);
+        const expandable = wt.ok && wt.files.length > 0;
+        const collapsed = expandable && !everything && st.collapsed.has(dirKey(wt.path, ""));
+        rows.push({ kind: "repo", worktree: wt.path, path: "", name: wt.name, depth: 0, collapsed, expandable, file: null });
+        if (expandable && !collapsed) appendTreeRows(rows, wt.path, buildDirTree(wt.files), 1, everything);
     }
     return rows;
 }
 
+function rowKey(row: TreeRow): string {
+    return row.kind === "repo" ? `wt-${row.worktree}` : `${row.kind}-${row.worktree}-${row.path}`;
+}
+
 function clampFileCursor(): void {
-    const rows = treeRows();
-    if (rows.length === 0) st.fileCursor = 0;
-    else st.fileCursor = Math.max(0, Math.min(st.fileCursor, rows.length - 1));
+    st.fileCursor = Math.max(0, Math.min(st.fileCursor, treeRows().length - 1));
 }
 
 function syncFileCursor(): void {
-    if (st.selected) {
-        const wt = findWorktree(st.selected.worktree);
-        if (wt && wt.ok && !st.collapsed.has(wt.path)) expandAncestors(st.selected.worktree, st.selected.path);
-    }
-    const rows = treeRows();
-    if (rows.length === 0) {
-        st.fileCursor = 0;
-        return;
-    }
-    if (st.selected) {
-        const idx = rows.findIndex((row) => row.kind === "file" && row.worktree === st.selected!.worktree && row.path === st.selected!.path);
-        if (idx >= 0) {
-            st.fileCursor = idx;
-            return;
-        }
-    }
-    clampFileCursor();
+    placeCursor(st.selected ? { kind: "file", ...st.selected } : null);
 }
 
-function restoreFileCursor(prev: TreeRow | null): void {
-    const rows = treeRows();
-    if (rows.length === 0) {
-        st.fileCursor = 0;
-        return;
+function statusMark(file: ReviewFile): { letter: string; color: Color } {
+    if (file.status === "added") return { letter: "A", color: "status-success" };
+    if (file.status === "deleted") return { letter: "D", color: "status-danger" };
+    if (file.status === "renamed") return { letter: "R", color: "status-info" };
+    return { letter: "M", color: "status-warning" };
+}
+
+function styledLine(text: string, spans: CubbyHighlightSpan[]): UiRichItem[] {
+    const items: UiRichItem[] = [];
+    let at = 0;
+    for (const [start, end, color] of spans) {
+        if (start > at) items.push(text.slice(at, start));
+        items.push({ text: text.slice(start, end), color });
+        at = end;
     }
-    if (prev) {
-        const idx = rows.findIndex((row) => row.kind === prev.kind && row.worktree === prev.worktree && row.path === prev.path);
-        if (idx >= 0) {
-            st.fileCursor = idx;
-            return;
-        }
-    }
-    syncFileCursor();
+    if (at < text.length) items.push(text.slice(at));
+    return items;
+}
+
+const styledFiles = new WeakMap<ReviewFile, (UiRichItem[] | null)[]>();
+
+function styledLines(file: ReviewFile): (UiRichItem[] | null)[] {
+    const cached = styledFiles.get(file);
+    if (cached) return cached;
+    const blocks: string[][] = [];
+    const places = file.lines.map((line) => {
+        const oldBlock = line.hunk * 2;
+        while (blocks.length < oldBlock + 2) blocks.push([]);
+        if (line.kind !== "add") blocks[oldBlock].push(line.text);
+        if (line.kind !== "del") blocks[oldBlock + 1].push(line.text);
+        const block = line.kind === "del" ? oldBlock : oldBlock + 1;
+        return { block, row: blocks[block].length - 1 };
+    });
+    const spans = native.highlight(file.path, blocks.map((block) => block.join("\n")));
+    const out = file.lines.map((line, i) => {
+        const found = spans[places[i].block]?.[places[i].row];
+        return found && found.length > 0 && found.length <= MAX_LINE_SPANS ? styledLine(line.text, found) : null;
+    });
+    styledFiles.set(file, out);
+    return out;
 }
 
 function lineNumber(line: DiffLine, side: Side): number | null {
@@ -541,14 +570,13 @@ export default plugin.defineWindow((ctx) => {
             st.visualAnchor = null;
             return;
         }
-        const visible = st.worktrees.filter((wt) => !st.collapsed.has(wt.path) && wt.files.length > 0);
-        const candidates = visible.length > 0 ? visible : st.worktrees.filter((wt) => wt.files.length > 0);
-        for (const wt of candidates) {
-            st.selected = { worktree: wt.path, path: wt.files[0].path };
+        const hiddenFile = treeRows(true).find((row) => row.kind === "file");
+        if (hiddenFile) {
+            st.selected = { worktree: hiddenFile.worktree, path: hiddenFile.path };
             st.line = 0;
             st.col = 0;
             st.visualAnchor = null;
-            expandAncestors(wt.path, wt.files[0].path);
+            expandAncestors(hiddenFile.worktree, hiddenFile.path);
             return;
         }
         st.selected = null;
@@ -594,14 +622,65 @@ export default plugin.defineWindow((ctx) => {
         fire();
     }
 
+    function moveFile(delta: 1 | -1): void {
+        const files = treeRows(true).filter((row) => row.kind === "file");
+        const shown = new Set(treeRows().map(rowKey));
+        const selected = st.selected;
+        const current = selected ? files.findIndex((row) => row.worktree === selected.worktree && row.path === selected.path) : -1;
+        const from = current < 0 && delta < 0 ? 0 : current;
+        for (let step = 1; step <= files.length; step++) {
+            const row = files[(from + delta * step + files.length * 2) % files.length];
+            if (!shown.has(rowKey(row))) continue;
+            if (selected && row.worktree === selected.worktree && row.path === selected.path) return;
+            st.selected = { worktree: row.worktree, path: row.path };
+            st.line = 0;
+            st.col = 0;
+            st.visualAnchor = null;
+            st.message = "";
+            syncFileCursor();
+            return;
+        }
+    }
+
+    function collapseAtCursor(): void {
+        const row = cursorRow();
+        if (!row) return;
+        if (row.expandable && !row.collapsed) setCollapsed(row.worktree, row.path, true);
+        else if (row.kind !== "repo") setCollapsed(row.worktree, parentPath(row.path), true);
+    }
+
+    function expandAtCursor(): void {
+        const row = cursorRow();
+        if (!row) return;
+        if (row.kind === "file") openFileAtCursor();
+        else if (row.collapsed) setCollapsed(row.worktree, row.path, false);
+    }
+
+    function diffLineKey(file: ReviewFile): string {
+        if (st.line === 0) return st.layout === "split" ? "split-hunk-0" : "hunk-0";
+        if (st.layout !== "split") return `line-${st.line}`;
+        return `split-row-${buildSplitRows(file).findIndex((row) => row.leftIndex === st.line || row.rightIndex === st.line)}`;
+    }
+
+    function cursorPosition(): string {
+        return [st.fileCursor, st.selected?.worktree, st.selected?.path, st.line].join("\u0000");
+    }
+
+    function revealCursor(): void {
+        const row = cursorRow();
+        if (row) native.act("reveal", { scope: "task-review-sidebar", key: rowKey(row) });
+        const file = currentFile();
+        if (file) native.act("reveal", { scope: "task-review-diff-scroll", key: diffLineKey(file) });
+    }
+
     function openFileAtCursor(): void {
         const rows = treeRows();
         if (rows.length === 0) return;
         const idx = Math.max(0, Math.min(st.fileCursor, rows.length - 1));
         const row = rows[idx];
         st.fileCursor = idx;
-        if (row.kind === "dir") {
-            toggleDir(row.worktree, row.path);
+        if (row.kind !== "file") {
+            if (row.expandable) setCollapsed(row.worktree, row.path, !row.collapsed);
             st.visualAnchor = null;
             st.pending = "";
             st.message = "";
@@ -677,8 +756,7 @@ export default plugin.defineWindow((ctx) => {
         const prevLine = prevFile && prevFile.lines.length > 0 ? prevFile.lines[Math.max(0, Math.min(st.line, prevFile.lines.length - 1))] : null;
         const prevSide = prevLine ? lineSide(prevLine) : null;
         const prevNum = prevLine && prevSide ? lineNumber(prevLine, prevSide) : null;
-        const rowsBefore = treeRows();
-        const prevCursor = rowsBefore.length > 0 ? rowsBefore[Math.max(0, Math.min(st.fileCursor, rowsBefore.length - 1))] : null;
+        const prevCursor = cursorRow();
         const prevSelected = st.selected ? { ...st.selected } : null;
         st.worktrees = next;
         let kept = false;
@@ -704,7 +782,7 @@ export default plugin.defineWindow((ctx) => {
             ensureSelection();
             syncFileCursor();
         } else {
-            restoreFileCursor(prevCursor);
+            placeCursor(prevCursor);
         }
     }
 
@@ -842,7 +920,6 @@ export default plugin.defineWindow((ctx) => {
         if (!wt) return;
         const file = wt.files.find((f) => f.path === j.path);
         if (!file) return;
-        st.collapsed.delete(j.worktree);
         expandAncestors(j.worktree, j.path);
         st.selected = { worktree: j.worktree, path: j.path };
         let index = file.lines.findIndex((l) => (l.newNo ?? l.oldNo) === j.line);
@@ -1142,7 +1219,6 @@ export default plugin.defineWindow((ctx) => {
             target = synthetic;
             index = Math.max(0, Math.min(match.line - 1, synthetic.lines.length - 1));
         }
-        st.collapsed.delete(match.worktree);
         expandAncestors(match.worktree, match.path);
         st.selected = { worktree: match.worktree, path: match.path };
         st.line = index;
@@ -1153,6 +1229,7 @@ export default plugin.defineWindow((ctx) => {
         syncFileCursor();
         st.message = `Jumped to definition of ${word} at ${match.path}:${match.line}`;
         native.act("blurComposer", {});
+        revealCursor();
         fire();
     }
 
@@ -1213,7 +1290,9 @@ export default plugin.defineWindow((ctx) => {
         const meta = ev.meta;
         const shifted = ev.shift;
         if (key === "Tab") {
-            toggleFocus();
+            st.pending = "";
+            moveFile(shifted ? -1 : 1);
+            fire();
             return true;
         }
         if (st.pending === "w") {
@@ -1298,7 +1377,7 @@ export default plugin.defineWindow((ctx) => {
         }
         if (ctrl || alt || meta) return false;
         if (key === "?") {
-            st.message = "Tab/S-Tab switch pane · C-w h/l · Space b file panel · files: j/k gg/G C-d/u Enter · diff: j/k gg/G v c add/edit d gd []c · r or Space r: c/d/C/r/l/h/o/i · leader shift F fullscreen · q abort · Q submit";
+            st.message = "Tab/S-Tab next/previous file · C-w h/l or Space b switch pane · files: j/k gg/G C-d/u, h/l collapse/expand, Enter open · diff: j/k gg/G v c add/edit d gd []c · r or Space r: c/d/C/r/l/h/o/i · q abort · Q submit";
             fire();
             return true;
         }
@@ -1358,6 +1437,16 @@ export default plugin.defineWindow((ctx) => {
             }
             if (key === "Enter") {
                 openFileAtCursor();
+                return true;
+            }
+            if (key === "h" || key === "ArrowLeft") {
+                collapseAtCursor();
+                fire();
+                return true;
+            }
+            if (key === "l" || key === "ArrowRight") {
+                expandAtCursor();
+                fire();
                 return true;
             }
             return false;
@@ -1464,7 +1553,12 @@ export default plugin.defineWindow((ctx) => {
         return false;
     }
 
-    extra.OnPanelKey(handleKey);
+    extra.OnPanelKey((ev) => {
+        const before = cursorPosition();
+        const handled = handleKey(ev);
+        if (cursorPosition() !== before) revealCursor();
+        return handled;
+    });
 
     void task.spawn(async () => {
         while (!task.signal.aborted) {
@@ -1598,6 +1692,12 @@ export default plugin.defineWindow((ctx) => {
         ]);
     }
 
+    function renderCode(file: ReviewFile, index: number, key: string): UiNode {
+        const props = { key, ...T_MONO, grow: 1, shrink: true, minW: 0, noWrap: true } as const;
+        const styled = st.highlight ? styledLines(file)[index] : null;
+        return styled ? ui.rich(styled, props) : ui.text(file.lines[index].text, props);
+    }
+
     function renderDiff(view: View, file: ReviewFile, viewportWidth: number): UiNode {
         const children: UiNode[] = [];
         let lastHunk = -2;
@@ -1687,14 +1787,7 @@ export default plugin.defineWindow((ctx) => {
                     },
                     [ui.text(comment ? "●" : "+", { size: 13, color: comment ? "text-interactive" : "text-weaker" })],
                 ),
-                ui.text(line.text, {
-                    key: `code-${i}`,
-                    ...T_MONO,
-                    grow: 1,
-                    shrink: true,
-                    minW: 0,
-                    noWrap: true,
-                }),
+                renderCode(file, i, `code-${i}`),
             ];
             children.push(
                 ui.row(
@@ -1856,13 +1949,7 @@ export default plugin.defineWindow((ctx) => {
                         [ui.text(hasComment ? "●" : "+", { size: 13, color: hasComment ? "text-interactive" : "text-weaker" })],
                     ),
                     ui.text(marker, { w: 14, size: 12, color: markerColor, mono: true }),
-                    ui.text(line.text, {
-                        ...T_MONO,
-                        grow: 1,
-                        shrink: true,
-                        minW: 0,
-                        noWrap: true,
-                    }),
+                    renderCode(file, index, `${rowKey}-${side}-code`),
                 ],
             );
         };
@@ -2008,241 +2095,150 @@ export default plugin.defineWindow((ctx) => {
         );
     }
 
-    function renderTreeNodes(view: View, wt: ReviewWorktree, node: DirNode, depth: number, indices: Map<string, number>): UiNode[] {
-        const out: UiNode[] = [];
-        for (const dir of sortedDirs(node)) {
-            const collapsed = isDirCollapsed(wt.path, dir.path);
-            const index = indices.get(`${wt.path}\u0000${dir.path}`);
-            const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
-            out.push(
-                ui.row(
-                    {
-                        key: `dir-${wt.path}-${dir.path}`,
-                        w: "full",
-                        h: FILE_ROW_H,
-                        pl: 6 + depth * TREE_INDENT,
-                        pr: 6,
-                        gap: 4,
-                        align: "center",
-                        radius: 6,
-                        fill: focused ? "accent-subtle" : undefined,
-                        role: "button",
-                        label: `${collapsed ? "Expand" : "Collapse"} ${dir.name}`,
-                        hover: "surface-hover",
-                        hoverTransition: "instant",
-                        cursor: "pointer",
-                        onPress: view.Handler(() => {
-                            native.act("blurComposer", {});
-                            toggleDir(wt.path, dir.path);
-                            fire();
-                        }),
-                    },
-                    [
-                        ui.icon(collapsed ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }),
-                        ui.text(dir.name, {
-                            size: 13,
-                            weight: "medium",
-                            color: focused ? "text-strong" : "text-chrome",
-                            grow: 1,
-                            shrink: true,
-                            minW: 0,
-                            truncate: true,
-                        }),
-                    ],
-                ),
-            );
-            if (!collapsed) {
-                out.push(
-                    ui.col(
-                        {
-                            key: `dir-children-${wt.path}-${dir.path}`,
-                            w: "full",
-                            gap: 1,
-                            enter: "fade slide-down",
-                            exit: "fade slide-up",
-                        },
-                        renderTreeNodes(view, wt, dir, depth + 1, indices),
-                    ),
-                );
-            }
+    function pressRow(row: TreeRow): void {
+        native.act("blurComposer", {});
+        if (row.kind === "file") {
+            selectFile(row.worktree, row.path);
+            return;
         }
-        for (const file of sortedFiles(node)) {
-            const active = st.selected !== null && st.selected.worktree === wt.path && st.selected.path === file.path;
-            const index = indices.get(`${wt.path}\u0000${file.path}`);
-            const focused = st.focus === "files" && index !== undefined && index === st.fileCursor;
-            const count = st.comments.filter((c) => c.worktree === wt.path && c.path === file.path).length;
-            const statusLetter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
-            out.push(
-                ui.row(
-                    {
-                        key: `file-${wt.path}-${file.path}`,
-                        w: "full",
-                        h: FILE_ROW_H,
-                        pl: 6 + depth * TREE_INDENT,
-                        pr: 6,
-                        gap: 4,
-                        align: "center",
-                        radius: 6,
-                        fill: focused ? "accent-subtle" : active ? "surface-selected" : undefined,
-                        hover: "surface-hover",
-                        hoverTransition: "instant",
-                        cursor: "pointer",
-                        onPress: view.Handler(() => selectFile(wt.path, file.path)),
-                    },
-                    [
-                        ui.text(statusLetter, {
-                            size: 12,
-                            weight: "medium",
-                            color: file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak",
-                            w: 10,
-                            textAlign: "center",
-                        }),
-                        ui.text(baseName(file.path), {
-                            size: 13,
-                            color: active || focused ? "text-strong" : "text-chrome",
-                            grow: 1,
-                            shrink: true,
-                            minW: 0,
-                            truncate: true,
-                        }),
-                        ui.text(count > 0 ? `●${count}` : "", {
-                            w: 18,
-                            size: 12,
-                            color: "text-interactive",
-                            tabular: true,
-                            textAlign: "end",
-                            noWrap: true,
-                        }),
-                        ui.text(`+${file.additions}`, {
-                            w: 38,
-                            size: 12,
-                            color: "status-success",
-                            tabular: true,
-                            textAlign: "end",
-                            noWrap: true,
-                        }),
-                        ui.text(`-${file.deletions}`, {
-                            w: 38,
-                            size: 12,
-                            color: "status-danger",
-                            tabular: true,
-                            textAlign: "end",
-                            noWrap: true,
-                        }),
-                    ],
-                ),
-            );
-        }
-        return out;
+        st.focus = "files";
+        placeCursor(row);
+        if (row.expandable) setCollapsed(row.worktree, row.path, !row.collapsed);
+        fire();
     }
 
-    function sidebarWidth(panelWidth: number, fullscreen: boolean): number {
-        return fullscreen
-            ? Math.max(160, Math.min(300, Math.round(panelWidth * 0.22)))
-            : Math.max(240, Math.min(300, Math.round(panelWidth * 0.34)));
+    function renderChevron(row: TreeRow): UiNode {
+        return ui.box({ w: 16, h: FILE_ROW_H, center: true, shrink: false }, [
+            row.expandable ? ui.icon(row.collapsed ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }) : null,
+        ]);
     }
 
-    function renderSidebar(view: View, panelWidth: number, fullscreen: boolean): UiNode {
-        const width = sidebarWidth(panelWidth, fullscreen);
-        const rows: UiNode[] = [];
-        const entries = treeRows();
-        const indices = new Map<string, number>();
-        for (let i = 0; i < entries.length; i++) indices.set(`${entries[i].worktree}\u0000${entries[i].path}`, i);
-        for (const wt of st.worktrees) {
-            const canCollapse = wt.ok && wt.files.length > 0;
-            const collapsed = canCollapse && st.collapsed.has(wt.path);
-            const active = st.selected !== null && st.selected.worktree === wt.path;
-            const additions = wt.files.reduce((n, f) => n + f.additions, 0);
-            const deletions = wt.files.reduce((n, f) => n + f.deletions, 0);
-            const countLabel = `${wt.files.length} file${wt.files.length === 1 ? "" : "s"}`;
-            const summary = canCollapse
-                ? ui.row({ w: "full", gap: 6, align: "center", pl: 16 }, [
-                      wt.branch
-                          ? ui.text(wt.branch, { ...T_FAINT, grow: 1, shrink: true, minW: 0, truncate: true })
-                          : ui.box({ grow: 1 }),
-                      ui.text(`+${additions}`, { ...T_FAINT, color: "status-success", tabular: true, noWrap: true, shrink: false }),
-                      ui.text(`-${deletions}`, { ...T_FAINT, color: "status-danger", tabular: true, noWrap: true, shrink: false }),
-                  ])
-                : wt.branch
-                  ? ui.text(wt.branch, { ...T_FAINT, truncate: true })
-                  : null;
-            rows.push(
-                ui.col(
-                    {
-                        key: `wt-${wt.path}`,
-                        w: "full",
-                        px: 6,
-                        py: 5,
-                        gap: 2,
-                        fill: collapsed && active ? "surface-selected" : "surface-1",
-                        radius: 6,
-                        role: canCollapse ? "button" : undefined,
-                        label: canCollapse ? `${collapsed ? "Expand" : "Collapse"} ${wt.name}` : undefined,
-                        hover: canCollapse ? "surface-hover" : undefined,
-                        hoverTransition: canCollapse ? "instant" : undefined,
-                        cursor: canCollapse ? "pointer" : undefined,
-                        onPress: canCollapse
-                            ? view.Handler(() => {
-                                  native.act("blurComposer", {});
-                                  toggleCollapsed(wt.path);
-                                  fire();
-                              })
-                            : undefined,
-                    },
-                    [
-                        ui.row({ w: "full", gap: 4, align: "center" }, [
-                            canCollapse ? ui.icon(collapsed ? "chevron-right" : "chevron-down", { size: 12, color: "icon-weak" }) : null,
-                            ui.text(wt.name, { ...T_MED, grow: 1, shrink: true, minW: 0, truncate: true }),
-                            canCollapse ? ui.text(countLabel, { ...T_FAINT, tabular: true, noWrap: true, shrink: false }) : null,
-                        ]),
-                        summary,
-                    ],
-                ),
-            );
-            if (!wt.ok) {
-                rows.push(ui.text(wt.error || "Failed to read changes", { ...T_SMALL, color: "status-danger", px: 8, py: 6, wrap: true }));
-                continue;
+    function renderCount(text: string, color: Color): UiNode {
+        return ui.text(text, { size: 12, color, tabular: true, noWrap: true, shrink: false });
+    }
+
+    function renderRepoRow(view: View, row: TreeRow, wt: ReviewWorktree, focused: boolean, first: boolean): UiNode {
+        const active = row.collapsed && st.selected !== null && st.selected.worktree === wt.path;
+        return ui.col(
+            {
+                key: rowKey(row),
+                w: "full",
+                pr: 8,
+                py: 4,
+                mt: first ? 0 : 10,
+                mb: 2,
+                fill: focused ? "accent-subtle" : active ? "surface-selected" : "surface-2",
+                radius: 6,
+                role: "button",
+                label: row.expandable ? `${row.collapsed ? "Expand" : "Collapse"} ${wt.name}` : wt.name,
+                hover: "surface-hover",
+                hoverTransition: "instant",
+                cursor: "pointer",
+                onPress: view.Handler(() => pressRow(row)),
+            },
+            [
+                ui.row({ w: "full", gap: 4, align: "center" }, [
+                    renderChevron(row),
+                    ui.icon("cube", { size: 14, color: "icon-strong" }),
+                    ui.text(wt.name, { size: 14, weight: "semibold", color: "text-strong", grow: 1, shrink: true, minW: 0, truncate: true }),
+                    renderCount(`${wt.files.length} file${wt.files.length === 1 ? "" : "s"}`, "text-weak"),
+                ]),
+                wt.branch ? ui.text(wt.branch, { ...T_FAINT, pl: 38, truncate: true }) : null,
+            ],
+        );
+    }
+
+    function renderTreeRow(view: View, row: TreeRow, focused: boolean): UiNode {
+        const file = row.file;
+        const active = file !== null && st.selected !== null && st.selected.worktree === row.worktree && st.selected.path === row.path;
+        const guides = Array.from({ length: row.depth }, (_, i) =>
+            ui.row({ key: `guide-${i}`, w: TREE_INDENT, h: FILE_ROW_H, pl: 8, shrink: false }, [ui.box({ w: 1, h: FILE_ROW_H, fill: "border-strong" })]),
+        );
+        const mark = file ? statusMark(file) : null;
+        const comments = file ? commentsFor(file).length : 0;
+        return ui.row(
+            {
+                key: rowKey(row),
+                w: "full",
+                h: FILE_ROW_H,
+                pr: 8,
+                gap: 0,
+                align: "center",
+                radius: 6,
+                fill: focused ? "accent-subtle" : active ? "surface-selected" : undefined,
+                role: "button",
+                label: file ? row.name : `${row.collapsed ? "Expand" : "Collapse"} ${row.name}`,
+                hover: "surface-hover",
+                hoverTransition: "instant",
+                cursor: "pointer",
+                onPress: view.Handler(() => pressRow(row)),
+            },
+            [
+                ...guides,
+                file ? null : renderChevron(row),
+                ui.box({ w: 18, h: FILE_ROW_H, center: true, shrink: false }, [
+                    mark ? ui.text(mark.letter, { size: 12, weight: "bold", mono: true, color: mark.color }) : ui.icon("folder", { size: 14, color: "icon-base" }),
+                ]),
+                ui.text(row.name, {
+                    size: 13,
+                    weight: file ? "regular" : "medium",
+                    color: active || focused ? "text-strong" : file ? "text-chrome" : "text-muted",
+                    pl: 4,
+                    grow: 1,
+                    shrink: true,
+                    minW: 0,
+                    truncate: true,
+                }),
+                file
+                    ? ui.row({ gap: 6, align: "center", shrink: false }, [
+                          comments > 0 ? renderCount(`●${comments}`, "text-interactive") : null,
+                          file.additions > 0 ? renderCount(`+${file.additions}`, "status-success") : null,
+                          file.deletions > 0 ? renderCount(`-${file.deletions}`, "status-danger") : null,
+                      ])
+                    : null,
+            ],
+        );
+    }
+
+    function sidebarWidth(panelWidth: number): number {
+        return Math.max(220, Math.min(380, Math.round(panelWidth * 0.25)));
+    }
+
+    function renderSidebar(view: View, panelWidth: number): UiNode {
+        const nodes: UiNode[] = [];
+        treeRows().forEach((row, i) => {
+            const focused = st.focus === "files" && i === st.fileCursor;
+            if (row.kind !== "repo") {
+                nodes.push(renderTreeRow(view, row, focused));
+                return;
             }
-            if (wt.files.length === 0) {
-                rows.push(ui.text("No changes", { ...T_FAINT, px: 8, py: 6 }));
-                continue;
-            }
-            if (collapsed) continue;
-            rows.push(
-                ui.col(
-                    {
-                        key: `wt-tree-${wt.path}`,
-                        w: "full",
-                        gap: 1,
-                        enter: "fade slide-down",
-                        exit: "fade slide-up",
-                    },
-                    renderTreeNodes(view, wt, buildDirTree(wt.files), 0, indices),
-                ),
-            );
-        }
+            const wt = findWorktree(row.worktree);
+            if (!wt) return;
+            nodes.push(renderRepoRow(view, row, wt, focused, i === 0));
+            if (!wt.ok) nodes.push(ui.text(wt.error || "Failed to read changes", { ...T_SMALL, color: "status-danger", px: 8, py: 6, wrap: true }));
+            else if (wt.files.length === 0) nodes.push(ui.text("No changes", { ...T_FAINT, pl: 38, py: 4 }));
+        });
         return ui.frame(
             {
                 key: "task-review-sidebar",
                 direction: "col",
-                w: width,
+                w: sidebarWidth(panelWidth),
                 h: "full",
                 minH: 0,
                 scrollY: true,
                 borderSides: [0, 1, 0, 0],
                 border: st.focus === "files" ? "accent" : "border-base",
                 fill: "bg-weak",
-                px: 4,
-                py: 4,
-                gap: 1,
+                px: 6,
+                py: 6,
+                gap: 0,
             },
-            rows,
+            nodes,
         );
     }
 
     function renderFileHeader(file: ReviewFile): UiNode {
-        const letter = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
-        const statusColor: Color = file.status === "added" ? "status-success" : file.status === "deleted" ? "status-danger" : "text-weak";
+        const mark = statusMark(file);
         return ui.frame(
             {
                 key: "task-review-file-header",
@@ -2257,7 +2253,7 @@ export default plugin.defineWindow((ctx) => {
                 fill: "bg-base",
             },
             [
-                ui.text(letter, { size: 12, weight: "medium", color: statusColor, w: 14, textAlign: "center" }),
+                ui.text(mark.letter, { size: 12, weight: "bold", mono: true, color: mark.color, w: 14, textAlign: "center" }),
                 ui.text(file.path, { ...T_MED, grow: 1, shrink: true, minW: 0, truncate: true }),
                 ui.text(file.worktreeName, { ...T_FAINT, truncate: true, shrink: true }),
                 file.additions + file.deletions > 0
@@ -2292,14 +2288,13 @@ export default plugin.defineWindow((ctx) => {
             const task = state.task || null;
             void load(task);
             const file = currentFile();
-            const fullscreen = !!state.panelFullscreen;
             const panelWidth = typeof props.width === "number" && props.width > 0 ? props.width : 640;
-            const diffWidth = Math.max(0, panelWidth - sidebarWidth(panelWidth, fullscreen));
+            const diffWidth = Math.max(0, panelWidth - sidebarWidth(panelWidth));
             const body =
                 !task || task.worktrees.length === 0 || st.worktrees.length === 0
                     ? renderEmpty(task)
                     : file
-                      ? ui.col({ key: "task-review-file", w: "full", grow: 1, minH: 0, minW: 0 }, [
+                      ? ui.col({ key: `task-review-view-${file.worktree}-${file.path}`, w: "full", grow: 1, minH: 0, minW: 0 }, [
                             renderFileHeader(file),
                             ui.col({ key: "task-review-diff-scroll", w: "full", grow: 1, minH: 0, scrollY: true, scrollX: true, px: 0, py: 0 }, [
                                 st.layout === "split" ? renderSplitDiff(view, file, diffWidth) : renderDiff(view, file, diffWidth),
@@ -2320,7 +2315,7 @@ export default plugin.defineWindow((ctx) => {
                 [
                     renderHeader(view, task),
                     ui.row({ key: "task-review-body", w: "full", grow: 1, minH: 0 }, [
-                        renderSidebar(view, panelWidth, fullscreen),
+                        renderSidebar(view, panelWidth),
                         ui.col({ key: "task-review-diff", grow: 1, minH: 0, minW: 0 }, [body]),
                     ]),
                 ],

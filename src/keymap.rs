@@ -63,7 +63,7 @@ use Scope::{Dialog, Filter, Find, Global, Leader, Nav, Picker};
 pub const ACTIONS: &[Action] = &[
     act(Global, "leader", &["ctrl+a"], "leader"),
     act(Global, "new-session", &["mod+n"], "new session"),
-    act(Global, "review", &["mod+shift+r"], "review panel"),
+    act(Global, "review", &["mod+shift+r"], "toggle review"),
     act(Global, "costs", &["mod+shift+c"], "costs breakdown"),
     act(Global, "mcp", &["mod+;"], "MCP servers"),
     act(Global, "zoom-in", &["mod+=", "mod+plus"], "zoom in"),
@@ -91,11 +91,12 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "tab-10", &["0", "shift+0"], "terminal tab 10"),
     act(Leader, "close-tab", &["q"], "close terminal tab"),
     act(Leader, "rename-tab", &["r w"], "rename tab"),
-    act(Leader, "steps", &["s"], "steps panel"),
-    act(Leader, "review-fullscreen", &["F"], "review fullscreen"),
+    act(Leader, "review", &["d r"], "toggle review"),
+    act(Leader, "steps", &["d s", "s"], "toggle steps"),
+    act(Leader, "context", &["d c"], "toggle context"),
     act(Leader, "find", &["f s"], "find in session"),
     act(Leader, "session-search", &["f f"], "search sessions"),
-    act(Leader, "cycle-detail", &["d"], "cycle timeline detail"),
+    act(Leader, "cycle-detail", &["d d"], "cycle timeline detail"),
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),
     act(Leader, "tag-filter", &["b t"], "sidebar tag filter"),
     act(Leader, "connect", &["i"], "connect a provider"),
@@ -400,7 +401,6 @@ mod tests {
         assert_eq!(k.find(Scope::Nav, &text("J", true)), Some("move-down"));
         assert_eq!(k.find(Scope::Nav, &text("j", false)), Some("down"));
         assert_eq!(k.find(Scope::Leader, &text("?", true)), Some("help"));
-        assert_eq!(k.find(Scope::Leader, &text("F", true)), Some("review-fullscreen"));
         assert_eq!(k.find(Scope::Leader, &text("f", false)), None);
     }
 
@@ -421,7 +421,11 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("t", false)]), Walk::Done("tag-filter")));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("z", false)]), Walk::Miss));
         assert!(matches!(k.walk(Scope::Leader, &[text("M", true)]), Walk::Done("dictate")));
-        assert!(matches!(k.walk(Scope::Leader, &[text("F", true)]), Walk::Done("review-fullscreen")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false)]), Walk::Prefix));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("r", false)]), Walk::Done("review")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("s", false)]), Walk::Done("steps")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("c", false)]), Walk::Done("context")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("d", false)]), Walk::Done("cycle-detail")));
         assert!(matches!(k.walk(Scope::Leader, &[text("f", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("f", false), text("f", false)]), Walk::Done("session-search")));
     }

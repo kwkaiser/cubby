@@ -104,6 +104,7 @@ pub struct App {
     pub composer_mode: Option<String>,
     pub plugin_field: TextEdit,
     pub plugin_field_normal: bool,
+    pub plugin_field_parked: Option<(Panel, bool)>,
     pub plugin_task: std::cell::RefCell<Option<(String, serde_json::Value)>>,
     pub dictation: opencode_feature_dictation::Dictation,
     pub leader_dictate: bool,
@@ -272,6 +273,7 @@ impl App {
             composer_mode: None,
             plugin_field: TextEdit::new(""),
             plugin_field_normal: false,
+            plugin_field_parked: None,
             plugin_task: std::cell::RefCell::new(None),
             dictation: Default::default(),
             leader_dictate: false,
@@ -575,14 +577,18 @@ impl App {
         self.save_tags();
     }
 
-    pub fn review_panel(&self) -> Option<Panel> {
-        let pi = self.plugins.find("task-review")?;
-        let si = self.plugins.list[pi].panels.iter().position(|p| p.id == "task")?;
+    fn plugin_panel_id(&self, plugin: &str, panel: &str) -> Option<Panel> {
+        let pi = self.plugins.find(plugin)?;
+        let si = self.plugins.list[pi].panels.iter().position(|p| p.id == panel)?;
         Some(Panel::Plugin(pi as u16, si as u16))
     }
 
+    pub fn review_panel(&self) -> Option<Panel> {
+        self.plugin_panel_id("task-review", "task")
+    }
+
     pub fn panel_fullscreen(&self) -> bool {
-        self.panel.is_some() && self.panel_fullscreen
+        self.panel.is_some() && (self.panel_fullscreen || self.panel == self.review_panel())
     }
 
     pub fn toggle_panel_fullscreen(&mut self, tx: &mut Tx) {
@@ -597,22 +603,19 @@ impl App {
     }
 
     pub fn toggle_review(&mut self, tx: &mut Tx) {
-        if let Some(panel) = self.review_panel() {
-            self.toggle_panel(panel, tx);
+        match self.review_panel() {
+            Some(panel) => {
+                self.nav = None;
+                self.toggle_panel(panel, tx);
+            }
+            None => self.status = Some("The task review plugin is disabled".into()),
         }
     }
 
-    pub fn toggle_review_fullscreen(&mut self, tx: &mut Tx) {
-        let Some(panel) = self.review_panel() else { return };
-        if self.panel == Some(panel) {
-            self.toggle_panel_fullscreen(tx);
-            return;
-        }
-        self.toggle_panel(panel, tx);
-        if self.panel == Some(panel) {
-            self.panel_fullscreen = true;
-            self.edit.focused = false;
-            tx.instant();
+    pub fn toggle_context(&mut self, tx: &mut Tx) {
+        match self.plugin_panel_id("context", "main") {
+            Some(panel) => self.toggle_panel(panel, tx),
+            None => self.status = Some("The context plugin is disabled".into()),
         }
     }
 
@@ -677,25 +680,39 @@ impl App {
     }
 
     pub fn toggle_panel(&mut self, panel: Panel, tx: &mut Tx) {
-        let was_steps = self.panel == Some(Panel::Steps);
-        self.panel = if self.panel == Some(panel) { None } else { Some(panel) };
-        self.panel_fullscreen = false;
-        let now_steps = self.panel == Some(Panel::Steps);
-        if was_steps || now_steps || panel == Panel::Steps {
+        if panel == Panel::Steps || self.panel == Some(Panel::Steps) {
             self.steps_stamp = self.steps_stamp.wrapping_add(1);
         }
-        if matches!(self.panel, Some(Panel::Plugin(_, _))) {
+        if self.panel == Some(panel) {
+            self.close_panel(tx);
+            return;
+        }
+        self.leave_plugin_field();
+        self.panel = Some(panel);
+        self.panel_fullscreen = false;
+        if matches!(panel, Panel::Plugin(_, _)) {
             self.edit.focused = false;
+        }
+        if let Some((_, normal)) = self.plugin_field_parked.take_if(|(parked, _)| *parked == panel) {
+            self.plugin_field.focused = true;
+            self.plugin_field_normal = normal;
         }
         tx.animated();
     }
 
+    pub fn leave_plugin_field(&mut self) {
+        if self.plugin_field.focused {
+            self.plugin_field_parked = self.panel.map(|panel| (panel, self.plugin_field_normal));
+        }
+        self.plugin_field.focused = false;
+        self.plugin_field_normal = false;
+    }
+
     pub fn close_panel(&mut self, tx: &mut Tx) -> bool {
+        self.leave_plugin_field();
         let open = self.panel.take().is_some();
         self.panel_fullscreen = false;
         self.panel_dragging = false;
-        self.plugin_field.focused = false;
-        self.plugin_field_normal = false;
         if !open {
             return false;
         }
