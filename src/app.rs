@@ -73,6 +73,7 @@ pub struct App {
     pub prefetched: Vec<String>,
     pub hover_prefetch: Option<(String, f64)>,
     pub busy: HashSet<String>,
+    pub sync: crate::sync::State,
     pub unseen: HashSet<String>,
     pub unseen_since: Option<(String, f64)>,
     pub edit: TextEdit,
@@ -239,6 +240,7 @@ impl App {
             prefetched: Vec::new(),
             hover_prefetch: None,
             busy: HashSet::new(),
+            sync: Default::default(),
             unseen: HashSet::new(),
             unseen_since: None,
             edit,
@@ -507,6 +509,7 @@ impl App {
         self.view.expanded.clear();
         if let Some(t) = self.transcripts.get(id) {
             self.view.media.transcript_ready(t);
+            self.refresh_stale(id);
         } else {
             self.request_session(id);
         }
@@ -820,7 +823,7 @@ impl App {
             t.messages.push(Message::User { id: mid.clone(), text: prompt.text.clone().into() });
             self.note_transcript_changed(&session);
         }
-        self.busy.insert(session.clone());
+        self.set_busy(&session, true);
         self.drafts.remove(&session);
         if let Some(key) = draft_key {
             self.drafts.remove(&key);
@@ -889,7 +892,7 @@ pub fn poll_conn(s: &mut App, tx: &mut Tx) -> bool {
         s.reload_catalog();
         opencode_feature_connect::sync_catalogs(s, None);
         s.refresh_sessions();
-        s.read(Request::Active { epoch: 0 });
+        s.request_active();
     }
     tx.instant();
     true
@@ -912,13 +915,14 @@ pub fn poll_prefetches(s: &mut App, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
     for (session, result) in done {
-        s.pending_sessions.remove(&session);
         match result {
             Ok(messages) => {
-                if s.transcripts.contains_key(&session) {
+                let known = s.transcripts.contains_key(&session);
+                s.page_landed(&session, messages);
+                if known {
+                    changed = true;
                     continue;
                 }
-                crate::events::messages_loaded(s, session.clone(), messages);
                 if s.active.as_deref() == Some(session.as_str()) {
                     s.land_place(&session, tx);
                 } else {
@@ -932,10 +936,12 @@ pub fn poll_prefetches(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
-            Err(_) if s.active.as_deref() == Some(session.as_str()) => {
-                s.request_session(&session);
+            Err(_) => {
+                s.page_failed(&session);
+                if s.active.as_deref() == Some(session.as_str()) {
+                    s.request_session(&session);
+                }
             }
-            Err(_) => {}
         }
     }
     changed

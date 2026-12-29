@@ -25,6 +25,7 @@ mod tags;
 mod tasks;
 mod task_review;
 mod suggest;
+mod sync;
 mod term;
 mod theme;
 mod tmt;

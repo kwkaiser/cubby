@@ -19,18 +19,9 @@ impl App {
     }
 
     pub fn load_pending(&mut self, session: &str) {
+        self.sync.pending_epoch += 1;
         let directory = self.session(session).map(|i| i.directory.as_str().to_owned());
-        self.read(Request::Pending { session: session.to_owned(), directory, epoch: 0 });
-    }
-
-    pub fn set_pending(&mut self, session: &str, items: Vec<Pending>) -> bool {
-        self.pending.retain(|p| p.session() != session);
-        for p in items {
-            if !self.pending.iter().any(|q| q.id() == p.id()) {
-                self.pending.push(p);
-            }
-        }
-        true
+        self.read(Request::Pending { session: session.to_owned(), directory, epoch: self.sync.pending_epoch });
     }
 
     pub fn pending_event(&mut self, ty: &str, data: &Value) -> bool {
@@ -38,6 +29,7 @@ impl App {
             "permission.asked" | "form.created" => {
                 let parsed = if ty == "form.created" { parse_form(data) } else { parse_permission(data) };
                 let Some(p) = parsed else { return false };
+                self.note_request(p.id(), true);
                 if self.pending.iter().any(|q| q.id() == p.id()) {
                     return false;
                 }
@@ -46,6 +38,7 @@ impl App {
             }
             "permission.replied" | "form.replied" | "form.cancelled" => {
                 let id = ["requestID", "formID", "id"].iter().find_map(|k| data[*k].as_str()).unwrap_or("");
+                self.note_request(id, false);
                 let before = self.pending.len();
                 self.pending.retain(|p| p.id() != id);
                 self.replying.remove(id);
