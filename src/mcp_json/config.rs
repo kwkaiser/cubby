@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,20 +8,25 @@ use super::dotenv::{Env, expand, parse_dotenv};
 
 pub type Configs = BTreeMap<String, Value>;
 
+pub struct Loaded {
+    pub configs: Configs,
+    pub local: BTreeSet<String>,
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn load_focus(dir: &str, global: Option<&Path>, profile: Option<&str>) -> Result<Configs, String> {
+pub fn load_focus(dir: &str, global: Option<&Path>, profile: Option<&str>) -> Result<Loaded, String> {
     let base = std::env::vars().collect();
     load_focus_with_env(dir, &base, global, profile)
 }
 
-pub fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile: Option<&str>) -> Result<Configs, String> {
+pub fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile: Option<&str>) -> Result<Loaded, String> {
     let root = Path::new(dir);
     if !root.is_dir() {
-        return Ok(Configs::new());
+        return Ok(Loaded { configs: Configs::new(), local: BTreeSet::new() });
     }
     let mut chain = Vec::new();
     let mut current = Some(root.to_path_buf());
@@ -33,6 +38,7 @@ pub fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile
     let mut env = base.clone();
     let mut file_env = Env::new();
     let mut repo = Configs::new();
+    let mut local = BTreeSet::new();
     for dir in chain {
         for name in [".env", ".env.mcp"] {
             if let Ok(text) = fs::read_to_string(dir.join(name)) {
@@ -43,6 +49,7 @@ pub fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile
         }
         if dir.join(".mcp.json").is_file() {
             let entries = parse_mcp_file(&dir.join(".mcp.json"), &dir, &env, &file_env)?;
+            local.extend(entries.keys().cloned());
             repo.extend(entries);
         }
     }
@@ -51,7 +58,7 @@ pub fn load_focus_with_env(dir: &str, base: &Env, global: Option<&Path>, profile
         _ => Configs::new(),
     };
     configs.extend(repo);
-    Ok(configs)
+    Ok(Loaded { configs, local })
 }
 
 pub fn profile_names(path: &Path) -> Result<Vec<String>, String> {

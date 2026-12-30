@@ -3,11 +3,14 @@ use std::time::Duration;
 
 use opencode_feature_mcp::{self as mcp, Mcp, McpHost, McpJob, McpReply};
 use opencode_kit::async_task::BoxFuture;
+use opencode_kit::integration::McpStatus;
 use opencode_kit::servers::ServerKey;
 use opencode_pickers::PickerHost;
+use opencode_ui::dialog::compact_group_heading;
+use opencode_ui::palette::{Pal, kit};
 use opencode_ui::widgets::LABEL;
 use rune::{Cursor, Cx, El, Key, KeyEvent, Tx, el, row, text};
-use session_view::palette::Pal;
+use rune_kit::Switch;
 
 use crate::app::App;
 use crate::keymap::Scope;
@@ -136,7 +139,80 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.cycle_mcp_profile(tx);
         return true;
     }
+    if list_key(s, ev, tx) {
+        return true;
+    }
     mcp::key(s, ev, tx)
+}
+
+fn dialog_order(s: &App) -> Vec<String> {
+    let mut global = Vec::new();
+    let mut local = Vec::new();
+    for server in mcp::view::rows(s) {
+        if s.mcp_json.is_local(&server.name) {
+            local.push(server.name);
+        } else {
+            global.push(server.name);
+        }
+    }
+    global.extend(local);
+    global
+}
+
+fn list_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let ready = s
+        .mcp
+        .mcp
+        .open
+        .as_ref()
+        .is_some_and(|open| matches!(open.detail, mcp::Detail::Closed) && !open.search.is_composing());
+    if !ready {
+        return false;
+    }
+    if let Some(step) = opencode_ui::popover::nav_step_tx(ev, false, tx) {
+        let names = dialog_order(s);
+        if names.is_empty() {
+            return false;
+        }
+        let active = s.mcp.mcp.open.as_ref().and_then(|open| open.active.as_deref());
+        let at = active.and_then(|name| names.iter().position(|candidate| candidate == name));
+        let next = names[opencode_ui::popover::cycle(names.len(), at, step)].clone();
+        if let Some(open) = s.mcp.mcp.open.as_mut() {
+            open.active = Some(next);
+        }
+        tx.instant();
+        return true;
+    }
+    if ev.key == Key::Enter {
+        let name = s
+            .mcp
+            .mcp
+            .open
+            .as_ref()
+            .and_then(|open| open.active.clone())
+            .or_else(|| dialog_order(s).into_iter().next());
+        let Some(name) = name else { return false };
+        mcp::view::select(s, &name, tx);
+        return true;
+    }
+    false
+}
+
+fn sync_active(s: &mut App) -> bool {
+    let ready = s.mcp.mcp.open.as_ref().is_some_and(|open| {
+        matches!(open.detail, mcp::Detail::Closed) && !open.search.is_composing() && open.active.is_none()
+    });
+    if !ready {
+        return false;
+    }
+    let first = dialog_order(s).into_iter().next();
+    if first.is_none() {
+        return false;
+    }
+    if let Some(open) = s.mcp.mcp.open.as_mut() {
+        open.active = first;
+    }
+    true
 }
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
@@ -152,6 +228,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         let dir = App::active_directory(s);
         opencode_feature_connect::sync_catalogs(s, Some(dir));
     }
+    changed |= sync_active(s);
     changed
 }
 
@@ -222,11 +299,94 @@ fn profile_bar(s: &App, p: &Pal, width: f32) -> Option<El> {
     )
 }
 
+fn key_path(el: &El, key: &str) -> Option<Vec<usize>> {
+    if el.key_ref() == Some(key) {
+        return Some(Vec::new());
+    }
+    for (i, child) in el.children.iter().enumerate() {
+        if let Some(mut path) = key_path(child, key) {
+            path.insert(0, i);
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_key_mut<'a>(mut el: &'a mut El, key: &str) -> Option<&'a mut El> {
+    let path = key_path(el, key)?;
+    for i in path {
+        el = &mut el.children[i];
+    }
+    Some(el)
+}
+
+fn add_disable_switch(s: &App, p: &Pal, mut row: El, name: &str) -> El {
+    let Some(open) = s.mcp.mcp.open.as_ref() else { return row };
+    let Some(server) = s
+        .mcp
+        .mcp
+        .servers_on(&open.server, &open.dir)
+        .and_then(|list| list.iter().find(|server| server.name == name))
+    else {
+        return row;
+    };
+    if !matches!(server.status, McpStatus::NeedsAuth(_)) || server.integration.is_none() {
+        return row;
+    }
+    let busy = s.mcp.mcp.is_busy_on(&open.server, &open.dir, name);
+    let Some(trailing) = find_key_mut(&mut row, "mcp-trailing") else { return row };
+    let (server, dir, owned) = (open.server.clone(), open.dir.clone(), name.to_owned());
+    let switch = Switch::new(true)
+        .web()
+        .label(name.to_owned())
+        .hide_label()
+        .disabled(busy)
+        .on_toggle_tx(move |s: &mut App, tx: &mut Tx| {
+            mcp::view::toggle_from_ui(s, &server, &dir, &owned, false, tx);
+        })
+        .build(&kit(p))
+        .key("mcp-disable-switch");
+    trailing.push_child(switch);
+    row
+}
+
+fn decorate_dialog(s: &App, p: &Pal, modal: &mut El) {
+    let Some(results) = find_key_mut(modal, "mcp-results") else { return };
+    let rows = std::mem::take(&mut results.children);
+    let mut global = Vec::new();
+    let mut local = Vec::new();
+    for row in rows {
+        let Some(name) = row.key_ref().and_then(|key| key.strip_prefix("mcp-row-")).map(str::to_owned) else {
+            global.push(row);
+            continue;
+        };
+        let row = add_disable_switch(s, p, row, &name);
+        if s.mcp_json.is_local(&name) {
+            local.push(row);
+        } else {
+            global.push(row);
+        }
+    }
+    let mut children = Vec::new();
+    if local.is_empty() {
+        children.extend(global);
+    } else {
+        if !global.is_empty() {
+            children.push(compact_group_heading(p, "mcp-group-global", "Global MCPs"));
+            children.extend(global);
+        }
+        children.push(compact_group_heading(p, "mcp-group-local", "Local MCPs"));
+        children.extend(local);
+    }
+    results.children = children;
+}
+
 pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let mut out = mcp::view::layer(s, p, cx);
     if s.mcp.mcp.open.is_some()
         && let Some(modal) = out.get_mut(1)
     {
+        decorate_dialog(s, p, modal);
         let win = opencode_ui::widgets::dialog_window(cx, s.cfg.zoom);
         let width = opencode_ui::widgets::DialogSize::Large.width(win[0]);
         if let Some(bar) = profile_bar(s, p, width) {
@@ -391,6 +551,93 @@ mod tests {
         let request = McpRequest::ListServers { dir: "/work".into() };
         McpHost::spawn_job(&mut s, McpJob::Server { delay: Duration::ZERO, request });
         assert!(matches!(s.mcp.replies.1.recv_timeout(WAIT), Ok(McpReply::ServersListed { result: Err(_), .. })));
+    }
+
+    fn find_key<'a>(mut el: &'a El, key: &str) -> Option<&'a El> {
+        let path = key_path(el, key)?;
+        for i in path {
+            el = &el.children[i];
+        }
+        Some(el)
+    }
+
+    fn mock_row(name: &str) -> El {
+        row()
+            .key(format!("mcp-row-{name}"))
+            .child(row().key("mcp-trailing").child(row().key("mcp-sign-in")))
+    }
+
+    #[test]
+    fn needs_auth_rows_get_a_disable_switch() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        let dir = s.directory.clone();
+        let server = ServerKey::sidecar();
+        opencode_feature_mcp::open_dialog(&mut s, dir.clone(), None, &mut tx);
+        s.mcp.mcp.insert_list(
+            &server,
+            dir,
+            vec![
+                McpServer { name: "jira".into(), status: McpStatus::NeedsAuth("Sign in".into()), integration: Some("jira".into()) },
+                McpServer { name: "ok".into(), status: McpStatus::Connected, integration: None },
+            ],
+            &mut tx,
+        );
+        let p = s.pal(true);
+        let mut modal = rune::col().key("mcp-modal").child(rune::col().key("mcp-results").children([mock_row("jira"), mock_row("ok")]));
+        decorate_dialog(&s, &p, &mut modal);
+        let results = find_key(&modal, "mcp-results").unwrap();
+        let jira = find_key(&results.children[0], "mcp-row-jira").unwrap();
+        let ok = find_key(&results.children[1], "mcp-row-ok").unwrap();
+        assert!(find_key(jira, "mcp-disable-switch").is_some());
+        assert!(find_key(ok, "mcp-disable-switch").is_none());
+        assert_eq!(results.children.iter().map(|row| row.key_ref()).collect::<Vec<_>>(), vec![Some("mcp-row-jira"), Some("mcp-row-ok")]);
+    }
+
+    #[test]
+    fn dialog_groups_global_and_local_servers() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        s.mcp_json.set_local(["local-a".into(), "local-b".into()]);
+        let dir = s.directory.clone();
+        let server = ServerKey::sidecar();
+        opencode_feature_mcp::open_dialog(&mut s, dir.clone(), None, &mut tx);
+        s.mcp.mcp.insert_list(
+            &server,
+            dir,
+            vec![
+                McpServer { name: "global-a".into(), status: McpStatus::Connected, integration: None },
+                McpServer { name: "local-a".into(), status: McpStatus::Connected, integration: None },
+                McpServer { name: "global-b".into(), status: McpStatus::Connected, integration: None },
+                McpServer { name: "local-b".into(), status: McpStatus::Connected, integration: None },
+            ],
+            &mut tx,
+        );
+        assert_eq!(dialog_order(&s), ["global-a", "global-b", "local-a", "local-b"]);
+        let p = s.pal(true);
+        let mut modal = rune::col()
+            .key("mcp-modal")
+            .child(rune::col().key("mcp-results").children([mock_row("global-a"), mock_row("local-a"), mock_row("global-b"), mock_row("local-b")]));
+        decorate_dialog(&s, &p, &mut modal);
+        let results = find_key(&modal, "mcp-results").unwrap();
+        assert_eq!(
+            results.children.iter().map(|row| row.key_ref()).collect::<Vec<_>>(),
+            vec![
+                Some("mcp-group-global"),
+                Some("mcp-row-global-a"),
+                Some("mcp-row-global-b"),
+                Some("mcp-group-local"),
+                Some("mcp-row-local-a"),
+                Some("mcp-row-local-b"),
+            ]
+        );
+        assert!(sync_active(&mut s));
+        assert_eq!(s.mcp.mcp.open.as_ref().unwrap().active.as_deref(), Some("global-a"));
+        let down = key(Key::Down);
+        assert!(list_key(&mut s, &down, &mut tx));
+        assert_eq!(s.mcp.mcp.open.as_ref().unwrap().active.as_deref(), Some("global-b"));
+        assert!(list_key(&mut s, &down, &mut tx));
+        assert_eq!(s.mcp.mcp.open.as_ref().unwrap().active.as_deref(), Some("local-a"));
     }
 
     #[test]

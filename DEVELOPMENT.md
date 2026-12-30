@@ -158,7 +158,8 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   from `.mcp.json` files for the repo the session is working in, following shell `workdir`, `cd`,
   and file-tool paths in the transcript into repos (and their ancestors). Profiles hold their own
   `mcpServers` that add to or override the shared global servers; only the active profile's servers
-  are loaded. The profile bar under the MCP dialog switches profiles by click or the
+  are loaded. The dialog separates these Global MCPs from the Local MCPs discovered in the focused
+  folder's `.mcp.json` files. The profile bar under the MCP dialog switches profiles by click or the
   `mcp-profile` action under `[keys.dialog]` (default `ctrl+tab`, which cycles); the choice is saved in
   `~/.local/state/cubby/mcp.toml`, falling back to `mcp_profile` in `config.toml`, then the first
   profile. Switching profiles reloads the server's MCP list once the selection settles, after a
@@ -169,7 +170,9 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   location and refreshes the MCP list. Changes reload while the session is active; runtime servers
   are re-applied after `location.shutdown` or a server reconnect. Toggling a server off in Cubby
   records a persistent override in `~/.local/state/cubby/mcp.toml`; matching global, profile or
-  `.mcp.json` servers stay disabled until toggled back on.
+  `.mcp.json` servers stay disabled until toggled back on. Servers that need OAuth sign-in also
+  have an off switch beside Sign in, so they can be disabled without authenticating; disabled
+  servers show the regular off switch without the sign-in prompt.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.

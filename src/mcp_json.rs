@@ -47,6 +47,7 @@ pub struct State {
     live: bool,
     next_scan: f64,
     disabled: BTreeSet<String>,
+    local: BTreeSet<String>,
     profile: Option<String>,
     profile_due: Option<f64>,
     profiles: Vec<String>,
@@ -63,6 +64,7 @@ impl Default for State {
             live: false,
             next_scan: 0.0,
             disabled: BTreeSet::new(),
+            local: BTreeSet::new(),
             profile: None,
             profile_due: None,
             profiles: Vec::new(),
@@ -132,6 +134,10 @@ impl State {
         &self.profiles
     }
 
+    pub fn is_local(&self, name: &str) -> bool {
+        self.local.contains(name)
+    }
+
     pub fn active_profile(&self, declared: Option<&str>) -> Option<String> {
         if self.profiles.is_empty() {
             return None;
@@ -160,6 +166,11 @@ impl State {
     #[cfg(test)]
     pub fn set_profiles(&mut self, profiles: Vec<String>) {
         self.profiles = profiles;
+    }
+
+    #[cfg(test)]
+    pub fn set_local(&mut self, names: impl IntoIterator<Item = String>) {
+        self.local = names.into_iter().collect();
     }
 }
 
@@ -203,6 +214,7 @@ fn reset(state: &mut State) {
     state.in_flight.clear();
     state.active = None;
     state.live = false;
+    state.local.clear();
     state.next_scan = 0.0;
 }
 
@@ -276,10 +288,12 @@ pub fn poll(s: &mut App) -> bool {
 
     let profile = s.mcp_json.active_profile(s.cfg.mcp_profile.as_deref());
     let focus = focus_directory(s, &dir);
-    let mut target = match load_focus(&focus, s.mcp_json.global.as_deref(), profile.as_deref()) {
-        Ok(target) => target,
+    let loaded = match load_focus(&focus, s.mcp_json.global.as_deref(), profile.as_deref()) {
+        Ok(loaded) => loaded,
         Err(e) => return s.hold(MCP_FILE, "Couldn't read the MCP config", e) || changed,
     };
+    s.mcp_json.local = loaded.local;
+    let mut target = loaded.configs;
     changed |= s.release(MCP_FILE);
     apply_overrides(&mut target, &s.mcp_json.disabled);
     let old = s.mcp_json.applied.get(&dir).cloned().unwrap_or_default();

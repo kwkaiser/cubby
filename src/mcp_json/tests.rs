@@ -81,7 +81,9 @@ fn loads_ancestor_configs_with_env_substitution() {
     )
     .unwrap();
     let base = env_map(&[]);
-    let configs = load_focus_with_env(sub.to_str().unwrap(), &base, None, None).unwrap();
+    let loaded = load_focus_with_env(sub.to_str().unwrap(), &base, None, None).unwrap();
+    assert_eq!(loaded.local, ["custom", "gone", "local", "shared"].into_iter().map(String::from).collect());
+    let configs = loaded.configs;
     assert_eq!(configs.len(), 4);
     assert_eq!(configs["gone"]["url"], "http://old");
     assert_eq!(configs["shared"]["type"], "remote");
@@ -140,7 +142,7 @@ fn ignores_non_matching_servers_and_errors() {
 #[test]
 fn load_directory_is_empty_without_file() {
     let root = temp_dir("empty");
-    assert!(load_focus_with_env(root.to_str().unwrap(), &Env::new(), None, None).unwrap().is_empty());
+    assert!(load_focus_with_env(root.to_str().unwrap(), &Env::new(), None, None).unwrap().configs.is_empty());
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -337,11 +339,11 @@ fn profiles_merge_common_and_override_by_name() {
     assert_eq!(profile_names(&global).unwrap(), vec!["work", "personal", "empty"]);
     assert!(profile_names(&config.join("missing.json")).unwrap().is_empty());
     fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"shared":{"url":"https://repo.test"}}}"#).unwrap();
-    let work = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("work")).unwrap();
+    let work = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("work")).unwrap().configs;
     assert_eq!(work["shared"]["url"], "https://repo.test");
     assert_eq!(work["notion"]["url"], "https://work.test");
     assert_eq!(work["slack"]["url"], "https://slack.test");
-    let personal = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("personal")).unwrap();
+    let personal = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), Some("personal")).unwrap().configs;
     assert_eq!(personal["shared"]["url"], "https://repo.test");
     assert_eq!(personal["notion"]["url"], "https://personal.test");
     assert!(!personal.contains_key("slack"));
@@ -367,8 +369,8 @@ fn switching_profiles_diffs_out_old_profile_servers() {
     )
     .unwrap();
     let root_text = root.to_string_lossy().into_owned();
-    let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap();
-    let personal = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("personal")).unwrap();
+    let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap().configs;
+    let personal = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("personal")).unwrap().configs;
     let ops = diff(&work, &personal);
     assert_eq!(ops.len(), 1);
     assert!(matches!(&ops[0], Op::Delete(name) if name == "notion"));
@@ -423,14 +425,16 @@ fn loads_global_servers_with_repo_overrides() {
     .unwrap();
     fs::write(repo.join(".env.mcp"), "GLOBAL_TOKEN=from-env\n").unwrap();
     fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"shared":{"url":"https://repo.test"}}}"#).unwrap();
-    let configs = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), None).unwrap();
+    let loaded = load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&global), None).unwrap();
+    assert_eq!(loaded.local, ["shared".to_owned()].into_iter().collect());
+    let configs = loaded.configs;
     assert_eq!(configs["global"]["url"], "https://global.test/from-env");
     assert_eq!(configs["shared"]["url"], "https://repo.test");
     assert_eq!(configs["oauth"]["oauth"]["client_id"], "client");
     assert_eq!(configs["oauth"]["oauth"]["callback_port"], 3118);
     assert_eq!(configs["local"]["cwd"], json!(repo.to_string_lossy()));
     assert_eq!(configs["off"]["oauth"], false);
-    assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&config.join("missing.json")), None).unwrap().len() == 1);
+    assert!(load_focus_with_env(repo.to_str().unwrap(), &Env::new(), Some(&config.join("missing.json")), None).unwrap().configs.len() == 1);
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -578,7 +582,7 @@ fn profile_app(name: &str) -> (crate::app::App, PathBuf, PathBuf, String) {
     )
     .unwrap();
     let root_text = root.to_string_lossy().into_owned();
-    let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap();
+    let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap().configs;
     let mut s = crate::testing::app();
     s.mcp_json = State::default();
     s.mcp_json.global = Some(global.clone());
