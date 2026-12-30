@@ -279,6 +279,13 @@ impl AudioEngine {
             let _ = worker.join();
         }
     }
+
+    pub fn stop_after(self, delay: Duration) {
+        let _ = thread::Builder::new().name("voice-audio-stop".into()).spawn(move || {
+            thread::sleep(delay);
+            self.stop();
+        });
+    }
 }
 
 impl Drop for AudioEngine {

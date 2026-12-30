@@ -15,7 +15,7 @@ use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
 use crate::voice_audio::{AudioEngine, AudioEvent};
-use crate::voice_cues::{CONNECTING_REPEAT, CueSink, VoiceCue};
+use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL};
 use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
 const TICK: Duration = Duration::from_millis(25);
@@ -157,6 +157,7 @@ struct Call {
     events: Receiver<Event>,
     cues: Option<Box<dyn CueSink>>,
     cue_next: Option<Instant>,
+    last_connecting: Option<Instant>,
     muted: bool,
     user: String,
     user_done: bool,
@@ -270,7 +271,7 @@ fn start_with_audio(
             let (_, events) = channel();
             begin(s, Call {
                 status: Status::Error, error: Some(e), audio: None, audio_rx, client: None, events,
-                cues: None, cue_next: None,
+                cues: None, cue_next: None, last_connecting: None,
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
                 handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
@@ -286,7 +287,7 @@ fn start_with_audio(
     let cues = audio.cue_sink();
     let mut call = Call {
         status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
-        cues: Some(Box::new(cues)), cue_next: None,
+        cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
         handoffs: Default::default(), pending: Vec::new(), instructions,
@@ -305,33 +306,65 @@ fn begin(s: &mut App, call: Call, tx: &mut Tx) {
 fn begin_connecting_cues(call: &mut Call, now: Instant) {
     let Some(cues) = &call.cues else { return };
     cues.play(VoiceCue::Connecting);
+    call.last_connecting = Some(now);
     call.cue_next = Some(now + CONNECTING_REPEAT);
 }
 
-fn poll_connecting_cue(call: &mut Call, now: Instant) {
-    if call.status != Status::Connecting { return; }
+fn poll_cues(call: &mut Call, now: Instant) {
+    if !active_status(call.status) { return; }
     let Some(next) = call.cue_next else { return };
     if now < next { return; }
-    let Some(cues) = &call.cues else { return };
-    cues.play(VoiceCue::Connecting);
-    call.cue_next = Some(now + CONNECTING_REPEAT);
+    match call.status {
+        Status::Connecting => {
+            let Some(cues) = &call.cues else { return };
+            cues.play(VoiceCue::Connecting);
+            call.last_connecting = Some(now);
+            call.cue_next = Some(now + CONNECTING_REPEAT);
+        }
+        Status::Live => {
+            call.cue_next = None;
+            play_connected_cue(call);
+        }
+        _ => {}
+    }
 }
 
-fn mark_live(call: &mut Call) {
-    if call.status != Status::Connecting { return; }
-    call.status = Status::Live;
-    call.cue_next = None;
+fn play_connected_cue(call: &mut Call) {
     if let Some(cues) = &call.cues {
         cues.clear();
         cues.play(VoiceCue::Connected);
     }
 }
 
+fn mark_live(call: &mut Call, now: Instant) {
+    if call.status != Status::Connecting { return; }
+    call.status = Status::Live;
+    let ready = call.last_connecting.map(|at| at + CONNECTING_DURATION).unwrap_or(now);
+    call.last_connecting = None;
+    if call.cues.is_none() || now >= ready {
+        call.cue_next = None;
+        play_connected_cue(call);
+    } else {
+        call.cue_next = Some(ready);
+    }
+}
+
 fn stop(call: &mut Call) {
+    let was_live = call.status == Status::Live;
     call.cue_next = None;
-    if let Some(cues) = &call.cues { cues.clear(); }
+    call.last_connecting = None;
+    if let Some(cues) = &call.cues {
+        cues.clear();
+        if was_live { cues.play(VoiceCue::Disconnected); }
+    }
     if let Some(client) = call.client.take() { client.close(); }
-    if let Some(audio) = call.audio.take() { audio.stop(); }
+    if let Some(audio) = call.audio.take() {
+        if was_live {
+            audio.stop_after(DISCONNECTED_DURATION + Duration::from_millis(100));
+        } else {
+            audio.stop();
+        }
+    }
 }
 
 fn end_call(s: &mut App, tx: &mut Tx) {
@@ -646,7 +679,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
-            Event::Connected => mark_live(&mut call),
+            Event::Connected => mark_live(&mut call, Instant::now()),
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => {
@@ -685,7 +718,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         call.error = (!error.is_empty()).then_some(error);
         changed = true;
     } else {
-        poll_connecting_cue(&mut call, Instant::now());
+        poll_cues(&mut call, Instant::now());
         let current = instructions(s);
         if current != call.instructions {
             if let Some(client) = &call.client { client.send(Command::UpdateInstructions(current.clone())); }
@@ -887,7 +920,7 @@ mod tests {
         let (_, events) = channel();
         Call {
             status: if client.is_some() { Status::Live } else { Status::Ended },
-            error: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, muted: false,
+            error: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
             handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
@@ -928,7 +961,7 @@ mod tests {
             Self {
                 call: Call {
                     status, error: None, audio: None, audio_rx, client, events,
-                    cues: Some(cues), cue_next: None, muted: false,
+                    cues: Some(cues), cue_next: None, last_connecting: None, muted: false,
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
                     transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(),
@@ -953,13 +986,15 @@ mod tests {
     #[test]
     fn connecting_cue_plays_and_repeats_until_live() {
         let mut h = Harness::new(Status::Connecting, Some(RealtimeClient::stub()));
-        let start = Instant::now();
+        let start = Instant::now() + Duration::from_secs(10);
         begin_connecting_cues(&mut h.call, start);
         assert_eq!(h.log(), vec![CueCall::Play(VoiceCue::Connecting)]);
-        poll_connecting_cue(&mut h.call, start + CONNECTING_REPEAT - Duration::from_millis(1));
+        poll_cues(&mut h.call, start + CONNECTING_REPEAT - Duration::from_millis(1));
         assert_eq!(h.log().len(), 1);
-        poll_connecting_cue(&mut h.call, start + CONNECTING_REPEAT);
+        let repeat = start + CONNECTING_REPEAT;
+        poll_cues(&mut h.call, repeat);
         assert_eq!(h.log(), vec![CueCall::Play(VoiceCue::Connecting), CueCall::Play(VoiceCue::Connecting)]);
+        let due = repeat + CONNECTING_DURATION;
         let mut s = crate::testing::app_with(&[]);
         let (events, _audio, log) = h.install(&mut s);
         events.send(Event::Connected).unwrap();
@@ -967,7 +1002,13 @@ mod tests {
         assert!(poll(&mut s, &mut tx));
         let call = s.voice_call.call.as_ref().unwrap();
         assert_eq!(call.status, Status::Live);
-        assert_eq!(call.cue_next, None);
+        assert_eq!(call.cue_next, Some(due));
+        assert_eq!(call.last_connecting, None);
+        assert_eq!(h_connected_count(&log.lock().unwrap()), 0);
+        poll_cues(s.voice_call.call.as_mut().unwrap(), due - Duration::from_millis(1));
+        assert_eq!(h_connected_count(&log.lock().unwrap()), 0);
+        poll_cues(s.voice_call.call.as_mut().unwrap(), due);
+        assert_eq!(s.voice_call.call.as_ref().unwrap().cue_next, None);
         assert_eq!(h_connected_count(&log.lock().unwrap()), 1);
         assert_eq!(log.lock().unwrap().last(), Some(&CueCall::Play(VoiceCue::Connected)));
         events.send(Event::Connected).unwrap();
@@ -981,8 +1022,50 @@ mod tests {
         events.send(Event::Disconnected("bye".into())).unwrap();
         poll(&mut s, &mut tx);
         assert_eq!(h_connected_count(&log.lock().unwrap()), 1);
-        assert_eq!(log.lock().unwrap().last(), Some(&CueCall::Clear));
+        assert_eq!(h_disconnected_count(&log.lock().unwrap()), 1);
+        assert_eq!(log.lock().unwrap().last(), Some(&CueCall::Play(VoiceCue::Disconnected)));
         assert_eq!(s.voice_call.call.as_ref().unwrap().status, Status::Ended);
+    }
+
+    #[test]
+    fn ending_live_call_plays_disconnected_cue() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (_events, _audio, log) = h.install(&mut s);
+        end_call(&mut s, &mut Tx::default());
+        assert_eq!(s.voice_call.call.as_ref().unwrap().status, Status::Ended);
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![CueCall::Clear, CueCall::Play(VoiceCue::Disconnected)]);
+    }
+
+    #[test]
+    fn connected_cue_plays_immediately_once_connecting_cue_has_finished() {
+        let mut h = Harness::new(Status::Connecting, None);
+        let start = Instant::now();
+        begin_connecting_cues(&mut h.call, start);
+        mark_live(&mut h.call, start + CONNECTING_DURATION);
+        assert_eq!(h.call.status, Status::Live);
+        assert_eq!(h.call.cue_next, None);
+        assert_eq!(h.log(), vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear, CueCall::Play(VoiceCue::Connected)]);
+    }
+
+    #[test]
+    fn ending_while_connected_cue_is_deferred_cancels_it() {
+        let h = Harness::new(Status::Connecting, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (_events, _audio, log) = h.install(&mut s);
+        let start = Instant::now();
+        begin_connecting_cues(s.voice_call.call.as_mut().unwrap(), start);
+        mark_live(s.voice_call.call.as_mut().unwrap(), start + Duration::from_millis(100));
+        assert_eq!(s.voice_call.call.as_ref().unwrap().cue_next, Some(start + CONNECTING_DURATION));
+        end_call(&mut s, &mut Tx::default());
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Ended);
+        assert_eq!(call.cue_next, None);
+        poll_cues(s.voice_call.call.as_mut().unwrap(), start + CONNECTING_DURATION);
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear, CueCall::Play(VoiceCue::Disconnected)]);
+        assert_eq!(h_connected_count(&entries), 0);
     }
 
     #[test]
@@ -1002,10 +1085,15 @@ mod tests {
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear]);
         assert_eq!(h_connected_count(&entries), 0);
+        assert_eq!(h_disconnected_count(&entries), 0);
     }
 
     fn h_connected_count(entries: &[CueCall]) -> usize {
         entries.iter().filter(|call| **call == CueCall::Play(VoiceCue::Connected)).count()
+    }
+
+    fn h_disconnected_count(entries: &[CueCall]) -> usize {
+        entries.iter().filter(|call| **call == CueCall::Play(VoiceCue::Disconnected)).count()
     }
 
     #[test]
@@ -1019,6 +1107,7 @@ mod tests {
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear]);
         assert_eq!(h_connected_count(&entries), 0);
+        assert_eq!(h_disconnected_count(&entries), 0);
     }
 
     #[test]
@@ -1041,8 +1130,8 @@ mod tests {
         call.cues = None;
         begin_connecting_cues(call, Instant::now());
         assert_eq!(call.cue_next, None);
-        poll_connecting_cue(call, Instant::now() + CONNECTING_REPEAT);
-        mark_live(call);
+        poll_cues(call, Instant::now() + CONNECTING_REPEAT);
+        mark_live(call, Instant::now());
         assert_eq!(call.status, Status::Live);
         assert!(log.lock().unwrap().is_empty());
     }
@@ -1368,7 +1457,7 @@ mod tests {
     fn live_call() -> Call {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None,
+        Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
             handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
@@ -1473,7 +1562,7 @@ mod tests {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
         Call {
-            status, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, muted: false,
+            status, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript_delta: transcript, handoffs: Default::default(),
             pending: Vec::new(), instructions: String::new(),

@@ -4,16 +4,23 @@ use std::time::Duration;
 
 use crate::voice_audio::SAMPLE_RATE;
 
-pub const CONNECTING_SECONDS: f32 = 1.5;
+const CONNECTING_MILLIS: u64 = 1500;
+pub const CONNECTING_SECONDS: f32 = CONNECTING_MILLIS as f32 / 1000.0;
+pub const CONNECTING_DURATION: Duration = Duration::from_millis(CONNECTING_MILLIS);
 pub const CONNECTED_SECONDS: f32 = 0.96;
+const DISCONNECTED_MILLIS: u64 = 600;
+pub const DISCONNECTED_SECONDS: f32 = DISCONNECTED_MILLIS as f32 / 1000.0;
+pub const DISCONNECTED_DURATION: Duration = Duration::from_millis(DISCONNECTED_MILLIS);
 pub const CONNECTING_REPEAT: Duration = Duration::from_millis(1400);
 const CONNECTING_PEAK: f32 = 0.12;
 const CONNECTED_PEAK: f32 = 0.2;
+const DISCONNECTED_PEAK: f32 = 0.16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceCue {
     Connecting,
     Connected,
+    Disconnected,
 }
 
 pub trait CueSink {
@@ -24,9 +31,11 @@ pub trait CueSink {
 pub fn pcm(cue: VoiceCue) -> &'static [u8] {
     static CONNECTING: OnceLock<Vec<u8>> = OnceLock::new();
     static CONNECTED: OnceLock<Vec<u8>> = OnceLock::new();
+    static DISCONNECTED: OnceLock<Vec<u8>> = OnceLock::new();
     match cue {
         VoiceCue::Connecting => CONNECTING.get_or_init(|| encode(&connecting())),
         VoiceCue::Connected => CONNECTED.get_or_init(|| encode(&connected())),
+        VoiceCue::Disconnected => DISCONNECTED.get_or_init(|| encode(&disconnected())),
     }
 }
 
@@ -128,6 +137,37 @@ fn connected() -> Vec<f32> {
     out
 }
 
+fn disconnected() -> Vec<f32> {
+    let rate = SAMPLE_RATE as f32;
+    let length = DISCONNECTED_SECONDS;
+    let count = (length * rate).round() as usize;
+    let mut out = vec![0.0f32; count];
+    let notes = [(0.0f32, 587.33f32, 1.0f32), (0.18, 392.0, 0.9)];
+    for (index, sample) in out.iter_mut().enumerate() {
+        let t = index as f32 / rate;
+        let mut value = 0.0f32;
+        for (at, freq, gain) in notes {
+            if t >= at {
+                let dt = t - at;
+                let attack = 1.0 - (-dt / 0.008).exp();
+                let decay = (-dt / 0.16).exp();
+                let tone = (2.0 * PI * freq * dt).sin()
+                    + 0.2 * (2.0 * PI * freq * 0.5 * dt).sin()
+                    + 0.15 * (2.0 * PI * freq * 2.0 * dt).sin();
+                value += gain * attack * decay * tone;
+            }
+        }
+        let fade = if t > length - 0.08 {
+            ((length - t) / 0.08).clamp(0.0, 1.0).powi(2)
+        } else {
+            1.0
+        };
+        *sample = value * fade;
+    }
+    normalize(&mut out, DISCONNECTED_PEAK);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,7 +192,11 @@ mod tests {
 
     #[test]
     fn cues_are_24k_mono_i16_le_and_audible() {
-        for (cue, seconds) in [(VoiceCue::Connecting, CONNECTING_SECONDS), (VoiceCue::Connected, CONNECTED_SECONDS)] {
+        for (cue, seconds) in [
+            (VoiceCue::Connecting, CONNECTING_SECONDS),
+            (VoiceCue::Connected, CONNECTED_SECONDS),
+            (VoiceCue::Disconnected, DISCONNECTED_SECONDS),
+        ] {
             let pcm = pcm(cue);
             assert_eq!(pcm.len(), (seconds * SAMPLE_RATE as f32).round() as usize * 2);
             let samples = samples(cue);
@@ -170,14 +214,20 @@ mod tests {
     fn connecting_and_connected_are_distinct() {
         let connecting = samples(VoiceCue::Connecting);
         let connected = samples(VoiceCue::Connected);
+        let disconnected = samples(VoiceCue::Disconnected);
         assert!(connecting.len() > connected.len());
+        assert!(connected.len() > disconnected.len());
         assert_ne!(pcm(VoiceCue::Connecting), pcm(VoiceCue::Connected));
+        assert_ne!(pcm(VoiceCue::Connecting), pcm(VoiceCue::Disconnected));
+        assert_ne!(pcm(VoiceCue::Connected), pcm(VoiceCue::Disconnected));
         assert!(peak(&connected) > peak(&connecting));
         let connecting = quarter_rms(&connecting);
         let connected = quarter_rms(&connected);
+        let disconnected = quarter_rms(&disconnected);
         assert!(connecting[1] > connecting[0] && connecting[2] > connecting[3]);
         assert!(connected[0] > connected[1] && connected[1] > connected[2] && connected[2] > connected[3]);
         assert!(connected[0] > connecting[0] * 2.0);
+        assert!(disconnected[0] > disconnected[3]);
         assert!(CONNECTING_REPEAT < Duration::from_secs_f32(CONNECTING_SECONDS));
     }
 
@@ -185,8 +235,10 @@ mod tests {
     fn synthesis_is_deterministic() {
         assert_eq!(connecting(), connecting());
         assert_eq!(connected(), connected());
+        assert_eq!(disconnected(), disconnected());
         assert_eq!(pcm(VoiceCue::Connecting), pcm(VoiceCue::Connecting));
         assert_eq!(pcm(VoiceCue::Connected), pcm(VoiceCue::Connected));
+        assert_eq!(pcm(VoiceCue::Disconnected), pcm(VoiceCue::Disconnected));
     }
 
     #[test]
