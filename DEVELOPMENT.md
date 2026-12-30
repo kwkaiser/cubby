@@ -99,6 +99,15 @@ OpenCode's config and to `PATCH /api/experimental/config`, and makes the `sessio
 it (see Default model). It carries its own test in `packages/core/test/tool-cross-session.test.ts`.
 Refresh it with the other patch.
 
+A second patch, `nix/cubby-session-lookup.patch`, gives every local session
+`opencode.session.list`, `search` and `read`, so an agent can find an earlier session the user
+refers to and prompt it instead of starting over. They cover all projects, read tags from
+`metadata["cubby.tags"]`, and include a test
+(`packages/core/test/tool-session-lookup.test.ts`, run with `bun test` there). `search` always
+matches titles, tags and directories, but scans only the newest 50,000 messages for text and says
+so with `partial`. They replace upstream's `search` and `read` when its `sqlite_fts` flag is on.
+`busy` covers only work run by the server answering the call.
+
 ## What cubby adds
 
 - **Default model**: `default_model` in `config.toml`, or the Default model section in Settings,

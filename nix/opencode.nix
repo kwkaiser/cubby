@@ -19,5 +19,6 @@ package.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [
     ./cubby-prompts.patch
     ./cubby-default-model.patch
+    ./cubby-session-lookup.patch
   ];
 })
