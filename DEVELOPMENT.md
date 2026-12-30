@@ -190,7 +190,9 @@ patch when bumping the pinned revision.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a m`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
 - **Voice call**: the phone button or `C-a M` (`voice-call` under `[keys.leader]`) starts a realtime
-  voice conversation and delegates requests to the current coding session. The first call prompts
+  voice conversation. The voice model talks with you and only delegates to the current coding session
+  when you ask for research or an action, or to tell or ask the session something; after a
+  delegation it can't send another until you speak again. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
   button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
