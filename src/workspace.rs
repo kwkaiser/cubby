@@ -270,6 +270,8 @@ impl App {
         };
         let dir = dir.trim_end_matches('/').to_owned();
         if !Path::new(&dir).is_dir() {
+            self.warn("Not a directory", crate::app::short_dir(&dir));
+            tx.instant();
             return;
         }
         let dir = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or(dir);

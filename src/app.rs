@@ -137,12 +137,13 @@ pub struct App {
     pub keys: crate::keymap::Keymap,
     pub help: bool,
     pub rename: Option<crate::keys::Rename>,
+    pub toasts: crate::toasts::State,
 }
 
 impl App {
     pub fn init() -> Self {
-        let (mut cfg, _) = config::load();
-        let (keys, _) = crate::keymap::Keymap::new(&cfg.keys);
+        let (mut cfg, config_error) = config::load();
+        let (keys, key_errors) = crate::keymap::Keymap::new(&cfg.keys);
         let providers = crate::connect::State::new(&cfg.providers);
         let tags = crate::tags::Tags::load();
         if let Some(width) = tags.sidebar_width {
@@ -162,7 +163,7 @@ impl App {
             .unwrap_or_default();
         let mut edit = TextEdit::new("");
         edit.focused = true;
-        Self {
+        let mut app = Self {
             directory,
             knobs: Knobs::default(),
             clock: 0.0,
@@ -258,8 +259,11 @@ impl App {
             keys,
             help: false,
             rename: None,
+            toasts: Default::default(),
             cfg,
-        }
+        };
+        app.startup_errors(config_error, &key_errors);
+        app
     }
 
     pub fn setup(&mut self, waker: Waker) {

@@ -58,7 +58,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             s.server_replaced();
             crate::app::link::go_live(s, server, tx)
         }
-        Err(_) => true,
+        Err(e) => s.hold(crate::toasts::RECOVERY, "Couldn't bring the opencode server back", e),
     }
 }
 

@@ -35,6 +35,7 @@ mod term;
 mod testing;
 mod theme;
 mod tmt;
+mod toasts;
 mod ui;
 mod view;
 mod voice;
@@ -90,6 +91,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= s.view.media.poll();
     changed |= session_view::poll(s, now, tx);
     changed |= opencode_pickers::hover::poll(s, now, tx);
+    changed |= toasts::poll(s, now, tx);
     changed
 }
 
@@ -116,6 +118,11 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     panel_key && close && s.plugin_panel_key(ev, tx)
+}
+
+fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {
+    dictation::visibility(s, shown, tx);
+    opencode_ui::toast::visibility(s, shown, tx);
 }
 
 fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
@@ -147,6 +154,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if close && s.confirm.take().is_some() {
         tx.instant();
+        return true;
+    }
+    if opencode_ui::toast::key(s, ev, tx) {
         return true;
     }
     if close && s.panel.is_some() {
@@ -185,7 +195,7 @@ fn main() {
         .lazy_pua_fonts(ICON_FONTS)
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)
-        .on_visibility(dictation::visibility)
+        .on_visibility(on_visibility)
         .settle_ready(std::time::Duration::from_secs(30), App::settled)
         .run();
 }

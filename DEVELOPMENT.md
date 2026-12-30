@@ -209,9 +209,11 @@ Keybindings live under `[keys.<section>]` in the same file, by action id: `globa
 in Rune's chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift+j); leader keys may be
 space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
 `cubby --print-keys` prints every action with its defaults, and the table itself is
-`ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
-are ignored. `nav` actions work on the flat session list; `picker` binds tag
-editing, `filter` binds the sidebar tag filter, and `find` binds the in-session find bar.
+`ACTIONS` in `src/keymap.rs`. Unknown sections or actions and bad specs are skipped, and clashes
+within a section are left bound as written; a notice at startup lists the first six until it is
+dismissed. A config file that can't be read or parsed also shows a notice, and cubby then runs on
+its defaults. `nav` actions work on the flat session list; `picker` binds tag editing, `filter`
+binds the sidebar tag filter, and `find` binds the in-session find bar.
 
 ```toml
 [keys.global]

@@ -88,6 +88,8 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             false
         }
         m @ (Incoming::Opened | Incoming::Reconnected) => {
+            s.release(crate::toasts::CONNECTION);
+            s.release(crate::toasts::RECOVERY);
             crate::mcp_json::invalidate(s);
             s.refresh_sessions();
             if s.archive.shown {
@@ -101,6 +103,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             true
         }
         Incoming::StreamDown(_) | Incoming::Unanswered(_) => {
+            s.hold(crate::toasts::CONNECTION, "Lost the connection to opencode", "Trying to reconnect");
             s.stream_closed();
             crate::recovery::start(s);
             true
@@ -109,10 +112,16 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if let Some(session) = crate::sync::failed_page(&e) {
                 s.page_failed(session);
             }
+            s.request_failed(&e);
             true
         }
-        Incoming::SendFailed { session, .. } => {
+        Incoming::SendFailed { session, error, .. } => {
             s.set_busy(&session, false);
+            s.send_failed(&error);
+            true
+        }
+        Incoming::SessionWrite { error: Some(e), .. } => {
+            s.request_failed(&e);
             true
         }
         Incoming::Event { ty, data } => crate::term::event(s, &ty, &data) | event(s, &ty, &data),

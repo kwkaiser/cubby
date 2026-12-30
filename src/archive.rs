@@ -201,7 +201,11 @@ pub fn poll(s: &mut App) -> bool {
             s.want_children();
             true
         }
-        Some(Err(_)) | None => false,
+        Some(Err(e)) => {
+            s.warn("Couldn't load archived sessions", opencode_ui::toast::plain(&e));
+            true
+        }
+        None => false,
     };
     stale || loaded
 }
