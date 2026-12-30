@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 
 const STATE_FILE: &str = "opencode.toml";
+const LISTEN_HOST: &str = "0.0.0.0";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTING_WAIT: Duration = Duration::from_secs(5);
 const RETURN_GRACE: Duration = Duration::from_secs(10);
@@ -23,6 +24,8 @@ const POLL: Duration = Duration::from_millis(250);
 struct LocalServer {
     url: String,
     password: String,
+    #[serde(default)]
+    hostname: String,
 }
 
 pub fn ensure(cfg: &Config, paired: Option<&crate::remote::Paired>) -> Result<Server, String> {
@@ -139,6 +142,16 @@ fn probe(local: &LocalServer) -> Option<Server> {
     answers(&server).then_some(server)
 }
 
+fn local_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    for (wildcard, loopback) in [("0.0.0.0", "127.0.0.1"), ("[::]", "[::1]")] {
+        if let Some(after) = rest.strip_prefix(wildcard).filter(|a| a.is_empty() || a.starts_with(':') || a.starts_with('/')) {
+            return format!("{scheme}://{loopback}{after}");
+        }
+    }
+    url.to_owned()
+}
+
 fn answers(server: &Server) -> bool {
     let deadline = Instant::now() + STARTING_WAIT;
     while server.reachable() {
@@ -170,12 +183,13 @@ fn managed() -> Option<Server> {
 }
 
 fn existing(dir: &Path) -> Option<Server> {
-    probe(&load(&dir.join(STATE_FILE))?)
+    let local = load(&dir.join(STATE_FILE))?;
+    (local.hostname == LISTEN_HOST).then(|| probe(&local)).flatten()
 }
 
 fn parse_startup(line: &str, url: &mut Option<String>, password: &mut Option<String>) {
     if let Some(rest) = line.strip_prefix("server listening on ") {
-        *url = Some(rest.trim().to_owned());
+        *url = Some(local_url(rest.trim()));
     } else if let Some(rest) = line.strip_prefix("server password ") {
         *password = Some(rest.trim().to_owned());
     }
@@ -183,7 +197,7 @@ fn parse_startup(line: &str, url: &mut Option<String>, password: &mut Option<Str
 
 fn spawn(bin: &str, dir: &Path) -> Result<(LocalServer, Child), String> {
     let mut cmd = Command::new(bin);
-    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+    cmd.args(["serve", "--hostname", LISTEN_HOST, "--port", "0"])
         .current_dir(dir)
         .env_remove("OPENCODE_PASSWORD")
         .env_remove("OPENCODE_SERVER_PASSWORD")
@@ -230,7 +244,7 @@ fn spawn(bin: &str, dir: &Path) -> Result<(LocalServer, Child), String> {
             return Err(format!("`{bin} serve` did not report its address within {}s", BOOT_TIMEOUT.as_secs()));
         }
     };
-    Ok((LocalServer { url, password }, child))
+    Ok((LocalServer { url, password, hostname: LISTEN_HOST.to_owned() }, child))
 }
 
 #[cfg(test)]
@@ -248,14 +262,25 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_listen_urls_become_local_loopback_urls() {
+        let mut url = None;
+        let mut password = None;
+        parse_startup("server listening on http://0.0.0.0:57217", &mut url, &mut password);
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:57217"));
+        parse_startup("server listening on http://[::]:57218", &mut url, &mut password);
+        assert_eq!(url.as_deref(), Some("http://[::1]:57218"));
+    }
+
+    #[test]
     fn local_server_state_round_trips() {
         let dir = std::env::temp_dir().join(format!("cubby-service-test-{}", std::process::id()));
         let path = dir.join("opencode.toml");
-        let local = LocalServer { url: "http://127.0.0.1:4096".into(), password: "pw".into() };
+        let local = LocalServer { url: "http://127.0.0.1:4096".into(), password: "pw".into(), hostname: LISTEN_HOST.into() };
         save_at(&path, &local).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.url, local.url);
         assert_eq!(loaded.password, local.password);
+        assert_eq!(loaded.hostname, LISTEN_HOST);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -291,7 +316,7 @@ mod tests {
             let url = serve("200 OK", r#"{"version":"2.6.7","pid":1}"#);
             let bin = dir.join("opencode");
             let script = format!(
-                "#!/bin/sh\npwd >> starts\nsleep 0.2\necho 'server listening on {url}'\necho 'server password pw'\n"
+                "#!/bin/sh\npwd >> starts\nprintf '%s\\n' \"$@\" >> args\nsleep 0.2\necho 'server listening on {url}'\necho 'server password pw'\n"
             );
             std::fs::write(&bin, script).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -302,8 +327,17 @@ mod tests {
             std::fs::read_to_string(self.dir.join("starts")).unwrap_or_default().lines().map(str::to_owned).collect()
         }
 
+        fn args(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("args")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+
         fn record(&self, url: &str) {
-            save_at(&self.dir.join(STATE_FILE), &LocalServer { url: url.into(), password: "pw".into() }).unwrap();
+            save_at(&self.dir.join(STATE_FILE), &LocalServer { url: url.into(), password: "pw".into(), hostname: LISTEN_HOST.into() }).unwrap();
+        }
+
+        fn record_legacy(&self, url: &str) {
+            let body = format!("url = \"{url}\"\npassword = \"pw\"\n");
+            std::fs::write(self.dir.join(STATE_FILE), body).unwrap();
         }
     }
 
@@ -350,10 +384,20 @@ mod tests {
         let (server, started) = local(&f.dir, &f.bin, || None, true);
         assert_eq!(server.unwrap().base, f.url);
         assert!(started);
+        assert_eq!(f.args(), ["serve", "--hostname", "0.0.0.0", "--port", "0"]);
         let (server, started) = local(&f.dir, &f.bin, || None, true);
         assert_eq!(server.unwrap().base, f.url);
         assert!(!started);
         assert_eq!(f.starts(), [f.dir.canonicalize().unwrap().display().to_string()]);
+    }
+
+    #[test]
+    fn legacy_loopback_record_is_replaced() {
+        let f = Fixture::new("legacy");
+        f.record_legacy(&f.url);
+        let (server, started) = local(&f.dir, &f.bin, || None, true);
+        assert_eq!(server.unwrap().base, f.url);
+        assert!(started);
     }
 
     #[test]

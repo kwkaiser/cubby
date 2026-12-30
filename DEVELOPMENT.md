@@ -223,7 +223,7 @@ same `{ "mcpServers": { ... } }` shape as `.mcp.json` (including `oauth` with `c
 By default cubby uses OpenCode's managed service when `~/.local/state/opencode/service.json`
 names one that answers; it never starts, upgrades or stops that service. Otherwise it reuses its own
 server, recorded in `~/.local/state/cubby/opencode.toml`, or starts
-`<opencode> serve --hostname 127.0.0.1 --port 0` and saves the address and password there. A lock
+`<opencode> serve --hostname 0.0.0.0 --port 0` and saves the loopback address and password there. A lock
 file keeps two cubby launches from both starting one. The server runs from cubby's state directory
 and outlives cubby. If the server in use disappears, cubby waits ten seconds for it or the managed
 service to return, then falls back the same way, starting at most three servers in ten minutes.
