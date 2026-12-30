@@ -370,19 +370,11 @@ fn candidates(store: &tags::Tags) -> Vec<String> {
 fn apply(s: &mut App, session: &str, picked: Vec<String>) -> bool {
     let mut added = false;
     for tag in picked {
-        if !s.tags.defined.iter().any(|defined| defined == &tag)
-            || tags::structural(&tag)
-            || !tags::selectable(&tag)
-            || tags::validate(&tag).is_err()
-        {
-            continue;
-        }
-        let current = s.tags.of(session);
-        if current.iter().any(|existing| existing == &tag) {
+        if !s.tags.defined.contains(&tag) {
             continue;
         }
         let k = tags::key(&tag);
-        if current.iter().any(|existing| tags::key(existing) == k) {
+        if s.tags.of(session).iter().any(|existing| tags::key(existing) == k) {
             continue;
         }
         s.tags.put(session, tag);
@@ -396,6 +388,26 @@ fn apply(s: &mut App, session: &str, picked: Vec<String>) -> bool {
 
 fn retryable(error: &WireError) -> bool {
     matches!(error.status(), Some(404) | Some(500..=599)) || error.transient()
+}
+
+async fn with_retries<F>(delays: &[Duration], failure: &str, send: impl Fn() -> F) -> Option<Value>
+where
+    F: Future<Output = Result<Value, WireError>>,
+{
+    let mut retries = 0;
+    loop {
+        match send().await {
+            Ok(response) => return Some(response),
+            Err(error) if retries < delays.len() && retryable(&error) => {
+                opencode_kit::async_task::sleep_async(delays[retries]).await;
+                retries += 1;
+            }
+            Err(error) => {
+                eprintln!("cubby: auto-tags: {failure} after {} attempt(s): {error}", retries + 1);
+                return None;
+            }
+        }
+    }
 }
 
 async fn classify(
@@ -430,20 +442,8 @@ async fn classify_with_delays(
         },
     };
     let body = request_body(&model, texts, candidates);
-    let mut retries = 0;
-    let response = loop {
-        match server.write("POST", DECISIONS_PATH, Some(body.clone())).await {
-            Ok(response) => break response,
-            Err(error) if retries < delays.len() && retryable(&error) => {
-                opencode_kit::async_task::sleep_async(delays[retries]).await;
-                retries += 1;
-            }
-            Err(error) => {
-                eprintln!("cubby: auto-tags: decision request failed after {} attempt(s): {error}", retries + 1);
-                return None;
-            }
-        }
-    };
+    let send = || server.write("POST", DECISIONS_PATH, Some(body.clone()));
+    let response = with_retries(delays, "decision request failed", send).await?;
     let data = response.get("data").unwrap_or(&response);
     let Some(answers) = data.get("answers").and_then(Value::as_array) else {
         eprintln!("cubby: auto-tags: decision response had no answers");
@@ -464,20 +464,8 @@ async fn pick_model(
     preferred_provider: Option<&str>,
     delays: &[Duration],
 ) -> Option<DecisionModel> {
-    let mut retries = 0;
-    let response = loop {
-        match server.get("/api/model?types=decision").await {
-            Ok(response) => break response,
-            Err(error) if retries < delays.len() && retryable(&error) => {
-                opencode_kit::async_task::sleep_async(delays[retries]).await;
-                retries += 1;
-            }
-            Err(error) => {
-                eprintln!("cubby: auto-tags: couldn't list decision models after {} attempt(s): {error}", retries + 1);
-                return None;
-            }
-        }
-    };
+    let list = || server.get("/api/model?types=decision");
+    let response = with_retries(delays, "couldn't list decision models", list).await?;
     let data = response.get("data").unwrap_or(&response);
     let Some(rows) = data.as_array() else {
         eprintln!("cubby: auto-tags: model list response had an unexpected shape");
@@ -760,12 +748,15 @@ mod tests {
                         break;
                     }
                 }
-                tx.send(String::from_utf8_lossy(&buf).into_owned()).ok();
-                let body = if status == 200 {
-                    r#"{"data":{"answers":[{"type":"predicate","name":"tag_0","probability":0.9}]}}"#
-                } else {
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                let body = if status != 200 {
                     r#"{"error":{"message":"cold boot"}}"#
+                } else if request.starts_with("GET /api/model?types=decision ") {
+                    r#"{"data":[{"providerID":"openrouter","id":"decision-model"}]}"#
+                } else {
+                    r#"{"data":{"answers":[{"type":"predicate","name":"tag_0","probability":0.9}]}}"#
                 };
+                tx.send(request).ok();
                 let response = format!(
                     "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     if status == 200 { "OK" } else { "Error" },
@@ -833,6 +824,84 @@ mod tests {
         ));
         assert_eq!(picked, None);
         assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    fn pick(statuses: Vec<u16>, delays: &[Duration]) -> (Option<String>, usize) {
+        let (server, requests) = mock_server(statuses);
+        let model = opencode_kit::async_task::block_on_fast(pick_model(&server, None, delays));
+        (model.map(|model| model.id), requests.try_iter().count())
+    }
+
+    #[test]
+    fn model_listing_retries_each_retryable_status_until_success() {
+        let picked = pick(vec![404, 429, 500, 599, 200], &[Duration::ZERO; 4]);
+        assert_eq!(picked, (Some("decision-model".to_owned()), 5));
+    }
+
+    #[test]
+    fn model_listing_stops_once_the_delays_run_out() {
+        assert_eq!(pick(vec![503, 503, 503, 200], &[Duration::ZERO; 2]), (None, 3));
+        assert_eq!(pick(vec![503, 200], &[]), (None, 1));
+    }
+
+    #[test]
+    fn model_listing_does_not_retry_other_errors() {
+        for status in [400, 401, 403] {
+            assert_eq!(pick(vec![status, 200], &[Duration::ZERO; 2]), (None, 1));
+        }
+        assert_eq!(pick(vec![503, 400, 200], &[Duration::ZERO; 2]), (None, 2));
+    }
+
+    #[test]
+    fn decision_request_stops_with_a_server_still_answering() {
+        let cfg = AutoTags { model: Some("openrouter/decision-model".into()), ..default_cfg() };
+        for (statuses, attempts) in [(vec![503, 503, 200], 2), (vec![400, 200], 1)] {
+            let (server, requests) = mock_server(statuses);
+            let picked = opencode_kit::async_task::block_on_fast(classify_with_delays(
+                &server,
+                &cfg,
+                &["Fix the flaky deploy".to_owned()],
+                &["spike".to_owned()],
+                None,
+                &[Duration::ZERO],
+            ));
+            assert_eq!(picked, None);
+            assert_eq!(requests.try_iter().count(), attempts);
+        }
+    }
+
+    #[test]
+    fn model_listing_and_decision_request_have_separate_retry_budgets() {
+        let (server, requests) = mock_server(vec![503, 200, 503, 200]);
+        let picked = opencode_kit::async_task::block_on_fast(classify_with_delays(
+            &server,
+            &AutoTags { model: None, ..default_cfg() },
+            &["Fix the flaky deploy".to_owned()],
+            &["spike".to_owned()],
+            None,
+            &[Duration::ZERO],
+        ));
+        assert_eq!(picked, Some(vec!["spike".to_owned()]));
+        let methods: Vec<String> = requests.try_iter().map(|request| request[..4].to_owned()).collect();
+        assert_eq!(methods, vec!["GET ", "GET ", "POST", "POST"]);
+    }
+
+    #[test]
+    fn delays_are_waited_in_turn_before_each_retry_only() {
+        let started = std::time::Instant::now();
+        assert_eq!(pick(vec![503, 503, 503], &[Duration::from_millis(40), Duration::from_millis(80)]), (None, 3));
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        let started = std::time::Instant::now();
+        assert_eq!(pick(vec![400], &[Duration::from_secs(30)]), (None, 1));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn apply_ignores_a_tag_undefined_while_the_request_was_in_flight() {
+        let mut s = app_with(&["spike", "tmt"], default_cfg());
+        s.tags.undefine("spike");
+        land(&mut s, "ses_new", Outcome::Picked { tags: vec!["spike".to_owned(), "tmt".to_owned()], seen: 1 });
+        assert_eq!(s.tags.of("ses_new"), &["tmt".to_owned()]);
     }
 
     #[test]
