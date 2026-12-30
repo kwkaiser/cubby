@@ -145,7 +145,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if dictation::escape(s, ev, tx) {
         return true;
     }
-    if close && s.confirm_delete.take().is_some() {
+    if close && s.confirm.take().is_some() {
         tx.instant();
         return true;
     }

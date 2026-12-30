@@ -647,7 +647,6 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
     let active = s.active.as_deref() == Some(id.as_str());
     let archived = s.is_archived(&id);
     let title = crate::workspace::title_of(info);
-    let confirming = s.confirm_delete.as_deref() == Some(id.as_str());
     let open_id = id.clone();
     let hover_id = id.clone();
     let mut r = row()
@@ -692,7 +691,7 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
             .role("img")
             .label(label)
     }));
-    let r = r.children(confirming.then(|| crate::archive::confirm_chip(p, &id).transition(fade(rm))));
+    let r = r.children(crate::archive::confirm_chip(s, p, &id).map(|chip| chip.transition(fade(rm))));
     nav_ring(s, p, &id, r)
 }
 

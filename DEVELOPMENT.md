@@ -120,6 +120,8 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`
   archives or restores it); `C-a H` shows or hides archived sessions inline in the sidebar.
+  Removing or deleting takes two presses; after the first, the session's row shows what the
+  second will do and its key.
 - **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys, which
   the vim-mode plugin uses.
 - **Task Review plugin**: the built-in `task-review` plugin reviews changes across every git

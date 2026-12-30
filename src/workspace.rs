@@ -464,9 +464,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
     if id != "find" && s.find.is_open() {
         crate::find::close(s, tx);
     }
-    if id != "delete" {
-        s.confirm_delete = None;
-    }
+    s.confirm.take_if(|c| c.action != id);
     match id {
         "new-session-in-directory" => s.open_directory_prompt(tx),
         "navigate" => {
@@ -501,15 +499,12 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
             }
         }
         "delete" => match s.tag_target() {
-            Some(id) if s.confirm_delete.as_deref() == Some(id.as_str()) => {
+            Some(id) if s.press_confirm(&id, Scope::Leader, "delete") => {
                 let next = s.neighbor(&id);
                 s.delete_session(&id, tx);
                 s.keep_nav(next);
             }
-            Some(id) => {
-                s.confirm_delete = Some(id);
-            }
-            None => {}
+            _ => {}
         },
         "close-tab" => crate::term::close_current(s, tx),
         "review" => s.toggle_review(tx),
@@ -564,12 +559,7 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some(items[i].clone())
     };
     let Some(action) = s.keys.find(Scope::Nav, ev) else { return true };
-    if action != "delete" {
-        s.confirm_delete = None;
-    }
-    if action != "remove" {
-        s.confirm_remove = None;
-    }
+    s.confirm.take_if(|c| c.action != action);
     let fallback = step(1).filter(|i| *i != cur).or_else(|| step(-1));
     let next = s.neighbor(&cur).into_iter().next().or(fallback);
     match action {
@@ -589,14 +579,10 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             leave_nav(s, tx);
         }
         "remove" => {
-            if !(s.is_archived(&cur) && s.cfg.remove == Remove::Archive) {
-                if s.confirm_remove.as_deref() == Some(cur.as_str()) {
-                    s.confirm_remove = None;
-                    s.nav = next;
-                    s.remove_session(&cur, tx);
-                } else {
-                    s.confirm_remove = Some(cur);
-                }
+            let done = s.is_archived(&cur) && s.cfg.remove == Remove::Archive;
+            if !done && s.press_confirm(&cur, Scope::Nav, action) {
+                s.nav = next;
+                s.remove_session(&cur, s.cfg.remove, tx);
             }
         }
         "restore" => {
@@ -604,7 +590,12 @@ fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.restore_session(&cur, tx);
             }
         }
-        "delete" => crate::archive::delete_key(s, &cur, next, tx),
+        "delete" => {
+            if s.press_confirm(&cur, Scope::Nav, action) {
+                s.nav = next;
+                s.delete_session(&cur, tx);
+            }
+        }
         "tags" => s.open_tag_picker("", tx),
         "leave" => leave_nav(s, tx),
         _ => {}
