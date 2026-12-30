@@ -21,6 +21,7 @@ pub struct State {
     stack: StatusToast,
     held: HashMap<&'static str, (String, u64)>,
     spoken: Vec<(String, LiveRegion)>,
+    pub(crate) suppress_fail: bool,
 }
 
 impl State {
@@ -74,6 +75,9 @@ impl opencode_kernel::AppFeedback for App {
         toast::succeed(self, title, description);
     }
     fn toast_fail(&mut self, title: String, description: String) {
+        if self.toasts.suppress_fail {
+            return;
+        }
         toast::fail(self, title, description);
     }
 }
