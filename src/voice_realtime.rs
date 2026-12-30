@@ -118,6 +118,12 @@ impl RealtimeClient {
         Self { commands, closed }
     }
 
+    #[cfg(test)]
+    pub fn stub() -> Self {
+        let (commands, _) = mpsc::channel();
+        Self { commands, closed: Arc::new(AtomicBool::new(false)) }
+    }
+
     pub fn send(&self, cmd: RealtimeCommand) {
         if matches!(cmd, RealtimeCommand::Close) {
             self.close();
@@ -134,14 +140,6 @@ impl RealtimeClient {
 impl Drop for RealtimeClient {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-#[cfg(test)]
-impl RealtimeClient {
-    pub(crate) fn stub() -> Self {
-        let (commands, _) = mpsc::channel();
-        Self { commands, closed: Arc::new(AtomicBool::new(true)) }
     }
 }
 

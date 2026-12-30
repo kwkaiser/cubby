@@ -12,6 +12,8 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use sonora::config::{EchoCanceller, HighPassFilter, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
+use crate::voice_cues::{CueSink, VoiceCue};
+
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const CHANNELS: u16 = 1;
 pub const CHUNK_MS: u32 = 100;
@@ -68,13 +70,13 @@ impl Resampler {
     }
 }
 
-struct Playback {
+struct Channel {
     samples: VecDeque<f32>,
     resampler: Resampler,
     pending_byte: Option<u8>,
 }
 
-impl Playback {
+impl Channel {
     fn new(rate: u32) -> Self {
         Self {
             samples: VecDeque::new(),
@@ -108,11 +110,67 @@ impl Playback {
         self.resampler.reset();
         self.pending_byte = None;
     }
+}
+
+struct Playback {
+    speech: Channel,
+    cue: Channel,
+}
+
+impl Playback {
+    fn new(rate: u32) -> Self {
+        Self {
+            speech: Channel::new(rate),
+            cue: Channel::new(rate),
+        }
+    }
+
+    fn push(&mut self, pcm: &[u8]) {
+        self.speech.push(pcm);
+    }
+
+    fn push_cue(&mut self, pcm: &[u8]) {
+        self.cue.push(pcm);
+    }
+
+    fn clear(&mut self) {
+        self.speech.clear();
+    }
+
+    fn clear_cue(&mut self) {
+        self.cue.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.speech.clear();
+        self.cue.clear();
+    }
 
     fn pull(&mut self, output: &mut [f32]) {
         for sample in output {
-            *sample = self.samples.pop_front().unwrap_or(0.0);
+            let speech = self.speech.samples.pop_front().unwrap_or(0.0);
+            let cue = self.cue.samples.pop_front().unwrap_or(0.0);
+            *sample = (speech + cue).clamp(-1.0, 1.0);
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct CueHandle {
+    playback: Arc<Mutex<Playback>>,
+    running: Arc<AtomicBool>,
+}
+
+impl CueSink for CueHandle {
+    fn play(&self, cue: VoiceCue) {
+        let mut playback = lock(&self.playback);
+        if self.running.load(Ordering::Acquire) {
+            playback.push_cue(crate::voice_cues::pcm(cue));
+        }
+    }
+
+    fn clear(&self) {
+        lock(&self.playback).clear_cue();
     }
 }
 
@@ -190,6 +248,13 @@ impl AudioEngine {
         lock(&self.playback).clear();
     }
 
+    pub fn cue_sink(&self) -> CueHandle {
+        CueHandle {
+            playback: self.playback.clone(),
+            running: self.running.clone(),
+        }
+    }
+
     pub fn set_muted(&self, muted: bool) {
         let mut state = self.mute.load(Ordering::Acquire);
         loop {
@@ -209,7 +274,7 @@ impl AudioEngine {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        self.clear();
+        lock(&self.playback).clear_all();
         if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
         }
@@ -558,6 +623,7 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice_cues::CONNECTED_SECONDS;
 
     #[test]
     fn resampler_upsamples_across_boundaries() {
@@ -613,6 +679,64 @@ mod tests {
         playback.push(&[0, 128, 0, 0]);
         playback.pull(&mut output);
         assert_eq!(output, [-1.0, -0.5, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn speech_clear_keeps_cues_and_mixes_without_clipping() {
+        let mut playback = Playback::new(SAMPLE_RATE);
+        let speech = 16384i16.to_le_bytes();
+        let cue = 8192i16.to_le_bytes();
+        playback.push(&speech);
+        playback.push(&speech);
+        playback.push_cue(&cue);
+        playback.push_cue(&cue);
+        let mut output = [0.0; 4];
+        playback.pull(&mut output);
+        assert_eq!(output[0], 0.75);
+        assert_eq!(output[1], 0.75);
+        playback.push(&speech);
+        playback.push_cue(&cue);
+        playback.clear();
+        let mut output = [0.0; 2];
+        playback.pull(&mut output);
+        assert_eq!(output, [0.25, 0.0]);
+        let loud_speech = 30000i16.to_le_bytes();
+        let loud_cue = 30000i16.to_le_bytes();
+        playback.push(&loud_speech);
+        playback.push_cue(&loud_cue);
+        let mut output = [0.0; 1];
+        playback.pull(&mut output);
+        assert_eq!(output, [1.0]);
+        playback.push_cue(&cue);
+        playback.clear_cue();
+        let mut output = [0.0; 1];
+        playback.pull(&mut output);
+        assert_eq!(output, [0.0]);
+    }
+
+    #[test]
+    fn cue_handle_plays_clears_and_respects_stop() {
+        let engine = AudioEngine {
+            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
+            running: Arc::new(AtomicBool::new(true)),
+            mute: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(None),
+        };
+        let cues = engine.cue_sink();
+        cues.play(VoiceCue::Connected);
+        engine.clear();
+        let mut output = vec![0.0; (CONNECTED_SECONDS * SAMPLE_RATE as f32) as usize];
+        lock(&engine.playback).pull(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 0.05));
+        cues.clear();
+        output.fill(0.0);
+        lock(&engine.playback).pull(&mut output);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        engine.stop();
+        cues.play(VoiceCue::Connecting);
+        output.fill(0.0);
+        lock(&engine.playback).pull(&mut output);
+        assert!(output.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
