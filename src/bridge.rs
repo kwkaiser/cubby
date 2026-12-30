@@ -26,7 +26,7 @@ fn byte(text: &str, units: usize) -> usize {
     text.len()
 }
 
-fn session_json(info: &SessionInfo, t: Option<&Transcript>, busy: bool) -> Value {
+fn session_json(info: &SessionInfo, t: Option<&Transcript>, busy: bool, cost: f64) -> Value {
     let last = t.and_then(|t| session_view::usage::last_with_usage(t, None, |_| true));
     let model = info.model.as_deref().filter(|m| !m.id.is_empty());
     let mut s = json!({
@@ -37,7 +37,7 @@ fn session_json(info: &SessionInfo, t: Option<&Transcript>, busy: bool) -> Value
         "parentId": info.parent.as_deref(),
         "agent": (!info.agent.is_empty()).then(|| info.agent.as_str()),
         "busy": busy,
-        "cost": 0.0,
+        "cost": cost,
         "providerId": model.map(|m| m.provider.as_str()),
         "modelId": model.map(|m| m.id.as_str()),
         "created": info.created as f64,
@@ -47,7 +47,7 @@ fn session_json(info: &SessionInfo, t: Option<&Transcript>, busy: bool) -> Value
     });
     let messages = t.map_or(0, |t| t.messages.len());
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (info.updated, messages, busy, last.as_ref().map(|(a, _)| a.id.as_str())).hash(&mut h);
+    (info.updated, messages, busy, cost.to_bits(), last.as_ref().map(|(a, _)| a.id.as_str())).hash(&mut h);
     let version = (h.finish() >> 11) as i64;
     let obj = s.as_object_mut().expect("object");
     obj.insert("version".into(), json!(version));
@@ -148,7 +148,7 @@ impl App {
         for (id, t) in &self.transcripts {
             let Some(info) = self.session(id) else { continue };
             let busy = self.busy.contains(id.as_str());
-            let s = session_json(info, Some(t), busy);
+            let s = session_json(info, Some(t), busy, self.session_cost(id));
             s.get("version").map(|v| v.to_string()).hash(&mut h);
             if let (Some(p), Some(m)) = (s.get("usageProviderId").and_then(Value::as_str), s.get("usageModelId").and_then(Value::as_str)) {
                 self.model_json(p, m, &mut models);
@@ -527,5 +527,18 @@ mod tests {
         s.tags.set_task("ses_b", Some(root.join("missing").to_string_lossy().into_owned()));
         assert_eq!(s.current_task(), Value::Null);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_session_cost_includes_subagents() {
+        let mut s = crate::testing::app_with(&["ses_root"]);
+        s.children.insert("ses_root".into(), vec![session("ses_child", "Child", "/tmp", 1)]);
+        s.transcripts.insert("ses_root".into(), Transcript::new("ses_root".into(), Vec::new()));
+        s.set_cost("ses_root", 1.0);
+        let (_, before) = s.plugin_state(true);
+        s.set_cost("ses_child", 0.5);
+        let (state, after) = s.plugin_state(true);
+        assert_eq!(state["sessions"]["ses_root"]["cost"], json!(1.5));
+        assert_ne!(before, after);
     }
 }

@@ -145,7 +145,8 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             with_transcript(s, &p.session_id.clone(), |t, now| t.apply(p.event_type(), &p.to_value(), now))
         }
         Incoming::UsageUpdated(u) => {
-            with_transcript(s, &u.session_id.clone(), |t, now| t.apply(u.event_type(), &u.to_value(), now))
+            let priced = u.cost.as_ref().and_then(|c| c.as_f64()).is_some_and(|cost| s.set_cost(&u.session_id, cost));
+            priced | with_transcript(s, &u.session_id.clone(), |t, now| t.apply(u.event_type(), &u.to_value(), now))
         }
         Incoming::ToolProgress { session_id, assistant_message_id, id, raw_metadata, mut prepared, .. } => {
             with_transcript(s, &session_id.clone(), |t, _| {
@@ -336,6 +337,26 @@ mod tests {
 
     fn delegation(instruction: &str) -> String {
         format!("Voice delegation. Header.\n{}", json!({ "instruction": instruction, "transcript_delta": [] }))
+    }
+
+    #[test]
+    fn subagent_usage_updates_parent_cost() {
+        let mut s = crate::testing::app_with(&["ses_root"]);
+        s.children.insert("ses_root".into(), vec![crate::testing::session("ses_child", "Child", "/tmp", 1)]);
+        let usage = |cost: f64| {
+            Incoming::UsageUpdated(opencode_kit::client::StreamUsageUpdated {
+                session_id: "ses_child".into(),
+                cost: serde_json::Number::from_f64(cost),
+                tokens: None,
+                location: None,
+                hub_at_us: None,
+            })
+        };
+        assert!(handle(&mut s, usage(0.5), &mut Tx::default()));
+        assert_eq!(s.session_cost("ses_root"), 0.5);
+        assert!(!handle(&mut s, usage(0.5), &mut Tx::default()));
+        assert!(handle(&mut s, usage(0.75), &mut Tx::default()));
+        assert_eq!(s.session_cost("ses_root"), 0.75);
     }
 
     #[test]

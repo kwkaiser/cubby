@@ -85,23 +85,38 @@ impl App {
         self.children.get(id).map_or(&[], Vec::as_slice)
     }
 
-    pub fn running_subagents(&self, id: &str) -> usize {
-        let mut seen = HashSet::from([id.to_owned()]);
-        let mut stack = vec![id.to_owned()];
-        let mut count = 0;
+    fn subagent_tree<'a>(&'a self, id: &'a str) -> Vec<&'a SessionInfo> {
+        let mut seen = HashSet::from([id]);
+        let mut stack = vec![id];
+        let mut tree = Vec::new();
         while let Some(parent) = stack.pop() {
-            for child in self.subagent_children(&parent) {
-                let child = child.id.to_string();
-                if !seen.insert(child.clone()) {
-                    continue;
+            for child in self.subagent_children(parent) {
+                if seen.insert(&child.id) {
+                    tree.push(child);
+                    stack.push(&child.id);
                 }
-                if self.busy.contains(&child) {
-                    count += 1;
-                }
-                stack.push(child);
             }
         }
-        count
+        tree
+    }
+
+    pub fn running_subagents(&self, id: &str) -> usize {
+        self.subagent_tree(id).into_iter().filter(|i| self.busy.contains(&*i.id)).count()
+    }
+
+    pub fn session_cost(&self, id: &str) -> f64 {
+        let own = self.session(id).map_or(0.0, |i| i.cost);
+        self.subagent_tree(id).into_iter().fold(own, |sum, i| sum + i.cost)
+    }
+
+    pub fn set_cost(&mut self, id: &str, cost: f64) -> bool {
+        let copies = self.sessions.iter_mut().chain(self.archive.sessions.iter_mut()).chain(self.children.values_mut().flatten());
+        let mut changed = false;
+        for info in copies.filter(|i| &*i.id == id && i.cost != cost) {
+            info.cost = cost;
+            changed = true;
+        }
+        changed
     }
 
     pub fn descends(&self, id: &str, ancestor: &str) -> bool {
@@ -787,5 +802,25 @@ mod tests {
         assert_eq!(s.running_subagents("ses_root"), 2);
         assert_eq!(s.running_subagents("ses_child"), 1);
         assert_eq!(s.running_subagents("ses_missing"), 0);
+    }
+
+    #[test]
+    fn session_cost_includes_every_level_of_subagents() {
+        let mut s = app_with(&["ses_root", "ses_other"]);
+        let priced = |id: &str, cost: f64| {
+            let mut info = crate::testing::session(id, id, "/tmp", 10);
+            info.cost = cost;
+            info
+        };
+        s.children.insert("ses_root".into(), vec![priced("ses_child", 0.5), priced("ses_sibling", 0.25)]);
+        s.children.insert("ses_child".into(), vec![priced("ses_grand", 2.0)]);
+        s.set_cost("ses_root", 1.0);
+        s.set_cost("ses_other", 8.0);
+        assert_eq!(s.session_cost("ses_root"), 3.75);
+        assert_eq!(s.session_cost("ses_child"), 2.5);
+        assert_eq!(s.session_cost("ses_other"), 8.0);
+        assert_eq!(s.session_cost("ses_missing"), 0.0);
+        s.children.insert("ses_grand".into(), vec![priced("ses_child", 0.5)]);
+        assert_eq!(s.session_cost("ses_root"), 3.75);
     }
 }
