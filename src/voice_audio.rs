@@ -38,6 +38,15 @@ const NOISE_MARGIN: f32 = 12.0;
 const NOISE_RISE: f32 = 0.05;
 const NOISE_FLOOR: f32 = -60.0;
 const DEVICE_POLL: Duration = Duration::from_millis(500);
+const RETRY_STEP: Duration = Duration::from_millis(300);
+const RETRY_CAP: Duration = Duration::from_secs(4);
+const FIRST_AUDIO: Duration = Duration::from_secs(4);
+const STALL: Duration = Duration::from_secs(2);
+const HEALTHY: Duration = Duration::from_secs(5);
+const FALLBACK_AFTER: u32 = 4;
+const AVOID: Duration = Duration::from_secs(30);
+const GIVE_UP: Duration = Duration::from_secs(30);
+const FIRST_GIVE_UP: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum AudioEvent {
@@ -131,6 +140,12 @@ impl Channel {
         self.resampler.reset();
         self.pending_byte = None;
     }
+
+    fn set_rate(&mut self, old: u32, new: u32) {
+        let queued: Vec<f32> = self.samples.drain(..).collect();
+        Resampler::new(old, new).push(&queued, &mut self.samples);
+        self.resampler = Resampler::new(SAMPLE_RATE, new);
+    }
 }
 
 struct Playback {
@@ -153,6 +168,14 @@ impl Playback {
             ducking: false,
             ducked: false,
             gain: 1.0,
+        }
+    }
+
+    fn set_rate(&mut self, rate: u32) {
+        if rate != self.rate {
+            self.speech.set_rate(self.rate, rate);
+            self.cue.set_rate(self.rate, rate);
+            self.rate = rate;
         }
     }
 
@@ -487,13 +510,9 @@ fn open_input_device(
     host: &cpal::Host,
     microphone: Option<&str>,
 ) -> Result<(cpal::Device, String, cpal::SupportedStreamConfig), String> {
-    if let Some(device) = selected_input(host, microphone)
-        && let Ok(config) = device.default_input_config()
-    {
-        let key = device_key(&device);
-        return Ok((device, key, config));
-    }
-    let device = host.default_input_device().ok_or("No microphone was found")?;
+    let device = selected_input(host, microphone)
+        .or_else(|| host.default_input_device())
+        .ok_or("No microphone was found")?;
     let key = device_key(&device);
     let config = device
         .default_input_config()
@@ -505,6 +524,175 @@ fn input_device_changed(current: &str, next: Option<&str>) -> bool {
     next != Some(current)
 }
 
+#[derive(Default)]
+struct Health {
+    beats: AtomicU64,
+    broken: AtomicBool,
+}
+
+struct Live {
+    _stream: cpal::Stream,
+    health: Arc<Health>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Keep,
+    Close,
+    Open,
+}
+
+struct Current {
+    key: String,
+    since: Instant,
+    beats: u64,
+    beat_at: Instant,
+}
+
+struct Supervisor {
+    current: Option<Current>,
+    attempts: u32,
+    retry_at: Instant,
+    failing: Option<Instant>,
+    avoid: Option<(String, Instant)>,
+    reason: String,
+}
+
+fn backoff(attempts: u32) -> Duration {
+    RETRY_STEP.saturating_mul(1 << attempts.saturating_sub(1).min(8)).min(RETRY_CAP)
+}
+
+impl Supervisor {
+    fn new(now: Instant) -> Self {
+        Self {
+            current: None,
+            attempts: 0,
+            retry_at: now,
+            failing: None,
+            avoid: None,
+            reason: String::new(),
+        }
+    }
+
+    fn pick<'a>(&mut self, now: Instant, selected: Option<&'a str>, present: bool) -> Option<&'a str> {
+        let id = selected.filter(|_| present);
+        if self.avoid.as_ref().is_some_and(|(avoided, until)| id != Some(avoided.as_str()) || now >= *until) {
+            self.avoid = None;
+        }
+        id.filter(|_| self.avoid.is_none())
+    }
+
+    fn check(&mut self, now: Instant, desired: Option<&str>, beats: u64, broken: bool, selected: Option<&str>) -> Action {
+        let due = now >= self.retry_at;
+        let Some(current) = &mut self.current else {
+            return if due { Action::Open } else { Action::Keep };
+        };
+        if beats != current.beats {
+            current.beats = beats;
+            current.beat_at = now;
+        }
+        let patience = if current.beats == 0 { FIRST_AUDIO } else { STALL };
+        let stalled = now.duration_since(current.beat_at) >= patience;
+        if broken || stalled {
+            let key = current.key.clone();
+            if current.beats > 0 && current.beat_at.duration_since(current.since) >= HEALTHY {
+                self.attempts = 0;
+                self.failing = None;
+            }
+            self.current = None;
+            let reason = if broken { "The audio stream was interrupted" } else { "The audio stream stopped" };
+            self.missed(now, Some(&key), selected, reason.into());
+            return Action::Close;
+        }
+        if input_device_changed(&current.key, desired) {
+            return if due { Action::Open } else { Action::Keep };
+        }
+        if current.beats > 0 && now.duration_since(current.since) >= HEALTHY {
+            self.attempts = 0;
+            self.failing = None;
+        }
+        Action::Keep
+    }
+
+    fn opened(&mut self, now: Instant, key: String) {
+        self.current = Some(Current { key, since: now, beats: 0, beat_at: now });
+        self.retry_at = now + backoff(self.attempts);
+        self.reason.clear();
+    }
+
+    fn missed(&mut self, now: Instant, key: Option<&str>, selected: Option<&str>, reason: String) {
+        self.attempts += 1;
+        self.failing.get_or_insert(now);
+        self.reason = reason;
+        if self.attempts >= FALLBACK_AFTER && key.is_some() && key == selected {
+            self.avoid = key.map(|key| (key.to_owned(), now + AVOID));
+            self.attempts = 0;
+        }
+        self.retry_at = now + backoff(self.attempts);
+    }
+
+    fn expired(&self, now: Instant, limit: Duration) -> bool {
+        self.current.is_none() && self.failing.is_some_and(|since| now.duration_since(since) >= limit)
+    }
+}
+
+fn health_of(live: &Option<Live>) -> (u64, bool) {
+    live.as_ref().map_or((0, false), |live| {
+        (live.health.beats.load(Ordering::Acquire), live.health.broken.load(Ordering::Acquire))
+    })
+}
+
+fn supervise_input(
+    host: &cpal::Host,
+    microphone: Option<&str>,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+    events: &mpsc::Sender<AudioEvent>,
+    limit: Duration,
+    build: impl FnOnce(&cpal::Device, &cpal::SupportedStreamConfig, Arc<Health>) -> Result<cpal::Stream, String>,
+) -> Result<Option<u32>, String> {
+    let now = Instant::now();
+    let selected = microphone.filter(|id| !id.is_empty());
+    let present = selected.is_some_and(|id| find_input(host, id).is_some());
+    let wanted = supervisor.pick(now, selected, present);
+    let desired = desired_input_key(host, wanted);
+    let (beats, broken) = health_of(live);
+    match supervisor.check(now, desired.as_deref(), beats, broken, selected) {
+        Action::Keep => {}
+        Action::Close => {
+            *live = None;
+            let _ = events.send(AudioEvent::Warning(format!("{}; reopening the microphone", supervisor.reason)));
+        }
+        Action::Open => {
+            let health = Arc::new(Health::default());
+            let opened = open_input_device(host, wanted).and_then(|(device, key, config)| {
+                let stream = build(&device, &config, health.clone())?;
+                stream
+                    .play()
+                    .map_err(|error| format!("Cannot start microphone: {error}"))?;
+                Ok((stream, key, config.sample_rate()))
+            });
+            match opened {
+                Ok((stream, key, rate)) => {
+                    supervisor.opened(Instant::now(), key);
+                    *live = Some(Live { _stream: stream, health });
+                    return Ok(Some(rate));
+                }
+                Err(error) => {
+                    if supervisor.reason != error {
+                        let _ = events.send(AudioEvent::Warning(error.clone()));
+                    }
+                    supervisor.missed(Instant::now(), desired.as_deref(), selected, error);
+                }
+            }
+        }
+    }
+    if supervisor.expired(Instant::now(), limit) {
+        return Err(format!("Microphone unavailable: {}", supervisor.reason));
+    }
+    Ok(None)
+}
+
 fn run_capture(
     ready: &SyncSender<Result<(), String>>,
     events: mpsc::Sender<AudioEvent>,
@@ -514,72 +702,60 @@ fn run_capture(
 ) -> Result<(), String> {
     let host = cpal::default_host();
     let mut announced = false;
+    let mut supervisor = Supervisor::new(Instant::now());
+    let mut live = None;
+    let mut capture: Option<(Receiver<MicSamples>, Resampler)> = None;
+    let mut samples = Vec::with_capacity(CHUNK * 2);
+    let mut checked: Option<Instant> = None;
     while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
-        let (input, key, config) = match open_input_device(&host, microphone) {
-            Ok(input) => input,
-            Err(error) => {
-                if announced {
-                    let _ = events.send(AudioEvent::Error(error.clone()));
+        if checked.is_none_or(|checked| checked.elapsed() >= DEVICE_POLL) {
+            checked = Some(Instant::now());
+            let mut next = None;
+            let limit = if announced { GIVE_UP } else { FIRST_GIVE_UP };
+            let opened = supervise_input(&host, microphone, &mut supervisor, &mut live, &events, limit, |device, config, health| {
+                let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
+                next = Some(rx);
+                open_input(device, config, tx, Arc::new(AtomicU64::new(0)), Arc::default(), health, events.clone())
+            });
+            match opened {
+                Ok(Some(rate)) => {
+                    capture = next.map(|rx| (rx, Resampler::new(rate, SAMPLE_RATE)));
+                    samples.clear();
+                    if !announced {
+                        if ready.send(Ok(())).is_err() {
+                            return Ok(());
+                        }
+                        announced = true;
+                    }
                 }
-                return Err(error);
-            }
-        };
-        let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
-        let stream = match open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), Arc::default(), events.clone()) {
-            Ok(stream) => stream,
-            Err(error) => {
-                if announced {
-                    let _ = events.send(AudioEvent::Error(error.clone()));
+                Ok(None) => {}
+                Err(error) => {
+                    if announced {
+                        let _ = events.send(AudioEvent::Error(error.clone()));
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
-        };
-        if let Err(error) = stream.play() {
-            let error = format!("Cannot start microphone: {error}");
-            if announced {
-                let _ = events.send(AudioEvent::Error(error.clone()));
+            if live.is_none() {
+                capture = None;
+                samples.clear();
             }
-            return Err(error);
         }
-        if !announced {
-            if ready.send(Ok(())).is_err() {
+        let Some((rx, rate)) = &mut capture else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(captured) => rate.push(&captured.samples, &mut samples),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => capture = None,
+        }
+        if samples.len() >= CHUNK {
+            let pcm = samples.drain(..).flat_map(pcm_sample).collect();
+            if events.send(AudioEvent::Mic { pcm, voice: false }).is_err() {
                 return Ok(());
             }
-            announced = true;
         }
-        let mut rate = Resampler::new(config.sample_rate(), SAMPLE_RATE);
-        let mut samples = Vec::with_capacity(CHUNK * 2);
-        let mut checked = Instant::now();
-        let mut rebuild = false;
-        while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(captured) => rate.push(&captured.samples, &mut samples),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    rebuild = true;
-                    break;
-                }
-            }
-            if samples.len() >= CHUNK {
-                let pcm = samples.drain(..).flat_map(pcm_sample).collect();
-                if events.send(AudioEvent::Mic { pcm, voice: false }).is_err() {
-                    return Ok(());
-                }
-            }
-            if checked.elapsed() >= DEVICE_POLL {
-                checked = Instant::now();
-                let next = desired_input_key(&host, microphone);
-                if input_device_changed(&key, next.as_deref()) {
-                    rebuild = true;
-                    break;
-                }
-            }
-        }
-        drop(stream);
-        if !rebuild {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
@@ -620,23 +796,38 @@ fn note_reroute(error: &cpal::Error, rerouted: &AtomicBool) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StreamFault {
+    Notice,
+    Rebuild,
+    Fatal,
+}
+
+fn classify(kind: cpal::ErrorKind) -> StreamFault {
+    use cpal::ErrorKind::*;
+    match kind {
+        Xrun | DeviceChanged | RealtimeDenied => StreamFault::Notice,
+        StreamInvalidated | DeviceNotAvailable | DeviceBusy | BackendError => StreamFault::Rebuild,
+        _ => StreamFault::Fatal,
+    }
+}
+
 fn emit_stream_error(
     events: &mpsc::Sender<AudioEvent>,
     what: &str,
     error: cpal::Error,
     warned: &AtomicBool,
+    broken: &AtomicBool,
 ) {
-    let recoverable = matches!(
-        error.kind(),
-        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
-    ) || (what == "Microphone" && error.kind() == cpal::ErrorKind::DeviceNotAvailable);
-    if recoverable {
-        if !warned.swap(true, Ordering::Relaxed) {
-            let _ = events.send(AudioEvent::Warning(format!("{what} error: {error}")));
-        }
-    } else {
+    let fault = classify(error.kind());
+    if fault == StreamFault::Rebuild {
+        broken.store(true, Ordering::Release);
+    }
+    if fault == StreamFault::Fatal {
         warned.store(true, Ordering::Relaxed);
         let _ = events.send(AudioEvent::Error(format!("{what} error: {error}")));
+    } else if !warned.swap(true, Ordering::Relaxed) {
+        let _ = events.send(AudioEvent::Warning(format!("{what} error: {error}")));
     }
 }
 
@@ -648,83 +839,121 @@ fn run_audio(
     microphone: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let initial_microphone = lock(&microphone).clone();
-    let (input, mut input_key, input_config) = open_input_device(&host, initial_microphone.as_deref())?;
-    let output = host
+    let output_config = host
         .default_output_device()
-        .ok_or("No output audio device was found")?;
-    let output_config = output
+        .ok_or("No output audio device was found")?
         .default_output_config()
         .map_err(|error| format!("Cannot configure output audio: {error}"))?;
     let playback = Arc::new(Mutex::new(Playback::new(output_config.sample_rate())));
     let rerouted = Arc::new(AtomicBool::new(false));
     let (mic_tx, mic_rx) = mpsc::sync_channel(QUEUE_SIZE);
     let (render_tx, render_rx) = mpsc::sync_channel(QUEUE_SIZE);
-    let output_stream = open_output(
-        &output,
-        &output_config,
-        playback.clone(),
-        render_tx,
-        rerouted.clone(),
-        events.clone(),
-    )?;
-    let input_stream = open_input(&input, &input_config, mic_tx.clone(), mute.clone(), rerouted.clone(), events.clone())?;
-    let mut processor = Processor::new(
-        input_config.sample_rate(),
-        output_config.sample_rate(),
-        events.clone(),
-    );
+    let mut processor = Processor::new(SAMPLE_RATE, output_config.sample_rate(), events.clone());
     processor.playback = Some(playback.clone());
     processor.rerouted = rerouted.clone();
-    output_stream
-        .play()
-        .map_err(|error| format!("Cannot start output audio: {error}"))?;
-    input_stream
-        .play()
-        .map_err(|error| format!("Cannot start microphone: {error}"))?;
-    let mut input_stream = Some(input_stream);
-    if ready.send(Ok(playback)).is_err() {
-        return Ok(());
-    }
-    let mut checked = Instant::now();
-    let mut switch_warned = false;
+    let mut output = None;
+    let mut input = None;
+    let mut output_supervisor = Supervisor::new(Instant::now());
+    let mut input_supervisor = Supervisor::new(Instant::now());
+    let mut checked: Option<Instant> = None;
+    let mut ready = Some(ready);
     while processor.pump(&mic_rx, &render_rx, &mute, &running) {
-        thread::sleep(Duration::from_millis(1));
-        if checked.elapsed() < DEVICE_POLL {
+        if checked.is_some_and(|checked| checked.elapsed() < DEVICE_POLL) {
+            thread::sleep(Duration::from_millis(1));
             continue;
         }
-        checked = Instant::now();
-        let selected = lock(&microphone).clone();
-        let next = desired_input_key(&host, selected.as_deref());
-        if !input_device_changed(&input_key, next.as_deref()) {
-            continue;
-        }
-        let opened = open_input_device(&host, selected.as_deref()).and_then(|(device, key, config)| {
-            let stream = open_input(&device, &config, mic_tx.clone(), mute.clone(), rerouted.clone(), events.clone())?;
-            stream
-                .play()
-                .map_err(|error| format!("Cannot start microphone: {error}"))?;
-            Ok((stream, key, config))
+        checked = Some(Instant::now());
+        let opened_output = supervise_output(&host, &mut output_supervisor, &mut output, &events, |device, config, health| {
+            lock(&playback).set_rate(config.sample_rate());
+            open_output(device, config, playback.clone(), render_tx.clone(), rerouted.clone(), health, events.clone())
         });
-        match opened {
-            Ok((stream, key, config)) => {
-                input_stream = Some(stream);
-                input_key = key;
-                processor.set_mic_rate(config.sample_rate());
-                while mic_rx.try_recv().is_ok() {}
-                switch_warned = false;
-            }
+        let opened_output = match opened_output {
+            Ok(rate) => rate,
             Err(error) => {
-                if !switch_warned {
-                    switch_warned = true;
-                    let _ = events.send(AudioEvent::Warning(error));
+                let _ = events.send(AudioEvent::Error(error));
+                break;
+            }
+        };
+        if let Some(rate) = opened_output {
+            while render_rx.try_recv().is_ok() {}
+            processor.set_render_rate(rate);
+        }
+        let selected = lock(&microphone).clone();
+        let opened_input = supervise_input(&host, selected.as_deref(), &mut input_supervisor, &mut input, &events, GIVE_UP, |device, config, health| {
+            open_input(device, config, mic_tx.clone(), mute.clone(), rerouted.clone(), health, events.clone())
+        });
+        match opened_input {
+            Ok(Some(rate)) => {
+                processor.set_mic_rate(rate);
+                while mic_rx.try_recv().is_ok() {}
+                while render_rx.try_recv().is_ok() {}
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = events.send(AudioEvent::Error(error));
+                break;
+            }
+        }
+        if let Some(ready) = ready.take()
+            && ready.send(Ok(playback.clone())).is_err()
+        {
+            break;
+        }
+    }
+    drop(input);
+    drop(output);
+    Ok(())
+}
+
+fn supervise_output(
+    host: &cpal::Host,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+    events: &mpsc::Sender<AudioEvent>,
+    build: impl FnOnce(&cpal::Device, &cpal::SupportedStreamConfig, Arc<Health>) -> Result<cpal::Stream, String>,
+) -> Result<Option<u32>, String> {
+    const DEFAULT: &str = "default";
+    let (beats, broken) = health_of(live);
+    match supervisor.check(Instant::now(), Some(DEFAULT), beats, broken, None) {
+        Action::Keep => {}
+        Action::Close => {
+            *live = None;
+            let _ = events.send(AudioEvent::Warning(format!("{}; reopening the output", supervisor.reason)));
+        }
+        Action::Open => {
+            let health = Arc::new(Health::default());
+            let opened = host
+                .default_output_device()
+                .ok_or_else(|| "No output audio device was found".to_string())
+                .and_then(|device| {
+                    let config = device
+                        .default_output_config()
+                        .map_err(|error| format!("Cannot configure output audio: {error}"))?;
+                    let stream = build(&device, &config, health.clone())?;
+                    stream
+                        .play()
+                        .map_err(|error| format!("Cannot start output audio: {error}"))?;
+                    Ok((stream, config.sample_rate()))
+                });
+            match opened {
+                Ok((stream, rate)) => {
+                    supervisor.opened(Instant::now(), DEFAULT.into());
+                    *live = Some(Live { _stream: stream, health });
+                    return Ok(Some(rate));
+                }
+                Err(error) => {
+                    if supervisor.reason != error {
+                        let _ = events.send(AudioEvent::Warning(error.clone()));
+                    }
+                    supervisor.missed(Instant::now(), None, None, error);
                 }
             }
         }
     }
-    drop(input_stream);
-    drop(output_stream);
-    Ok(())
+    if supervisor.expired(Instant::now(), GIVE_UP) {
+        return Err(format!("Output audio unavailable: {}", supervisor.reason));
+    }
+    Ok(None)
 }
 
 fn open_input(
@@ -733,11 +962,12 @@ fn open_input(
     tx: SyncSender<MicSamples>,
     mute: Arc<AtomicU64>,
     rerouted: Arc<AtomicBool>,
+    health: Arc<Health>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     macro_rules! build {
         ($ty:ty) => {
-            input_stream::<$ty>(device, config.config(), tx, mute, rerouted, events)
+            input_stream::<$ty>(device, config.config(), tx, mute, rerouted, health, events)
         };
     }
     match config.sample_format() {
@@ -763,6 +993,7 @@ fn input_stream<T: SizedSample>(
     tx: SyncSender<MicSamples>,
     mute: Arc<AtomicU64>,
     rerouted: Arc<AtomicBool>,
+    health: Arc<Health>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String>
 where
@@ -774,6 +1005,7 @@ where
     let warned = Arc::new(AtomicBool::new(false));
     let data_warned = warned.clone();
     let error_warned = warned.clone();
+    let error_health = health.clone();
     device
         .build_input_stream(
             config,
@@ -800,10 +1032,11 @@ where
                     "Microphone",
                 );
                 data_warned.store(false, Ordering::Relaxed);
+                health.beats.fetch_add(1, Ordering::Release);
             },
             move |error| {
                 note_reroute(&error, &rerouted);
-                emit_stream_error(&errors, "Microphone", error, &error_warned);
+                emit_stream_error(&errors, "Microphone", error, &error_warned, &error_health.broken);
             },
             Some(Duration::from_secs(5)),
         )
@@ -816,11 +1049,12 @@ fn open_output(
     playback: Arc<Mutex<Playback>>,
     tx: SyncSender<Vec<f32>>,
     rerouted: Arc<AtomicBool>,
+    health: Arc<Health>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     macro_rules! build {
         ($ty:ty) => {
-            output_stream::<$ty>(device, config.config(), playback, tx, rerouted, events)
+            output_stream::<$ty>(device, config.config(), playback, tx, rerouted, health, events)
         };
     }
     match config.sample_format() {
@@ -846,6 +1080,7 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     playback: Arc<Mutex<Playback>>,
     tx: SyncSender<Vec<f32>>,
     rerouted: Arc<AtomicBool>,
+    health: Arc<Health>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels).max(1);
@@ -854,6 +1089,7 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     let warned = Arc::new(AtomicBool::new(false));
     let data_warned = warned.clone();
     let error_warned = warned.clone();
+    let error_health = health.clone();
     device
         .build_output_stream(
             config,
@@ -865,10 +1101,11 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
                 }
                 send_samples(&tx, mono, &overflow, &events, "Output");
                 data_warned.store(false, Ordering::Relaxed);
+                health.beats.fetch_add(1, Ordering::Release);
             },
             move |error| {
                 note_reroute(&error, &rerouted);
-                emit_stream_error(&errors, "Output", error, &error_warned);
+                emit_stream_error(&errors, "Output", error, &error_warned, &error_health.broken);
             },
             Some(Duration::from_secs(5)),
         )
@@ -989,6 +1226,12 @@ impl Processor {
         self.mic.clear();
         self.chunk.clear();
         self.reset_voice();
+        self.warmup = WARMUP_FRAMES;
+    }
+
+    fn set_render_rate(&mut self, rate: u32) {
+        self.render_rate = Resampler::new(rate, SAMPLE_RATE);
+        self.render.clear();
         self.warmup = WARMUP_FRAMES;
     }
 
@@ -1397,7 +1640,9 @@ mod tests {
     fn buffer_xrun_warns_without_ending_the_stream() {
         let (events, receiver) = mpsc::channel();
         let warned = AtomicBool::new(false);
-        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::Xrun), &warned);
+        let broken = AtomicBool::new(false);
+        let emit = |what, kind| emit_stream_error(&events, what, cpal::Error::new(kind), &warned, &broken);
+        emit("Microphone", cpal::ErrorKind::Xrun);
         match receiver.try_recv().unwrap() {
             AudioEvent::Warning(message) => {
                 assert!(message.contains("A buffer underrun or overrun occurred."));
@@ -1405,23 +1650,120 @@ mod tests {
             }
             event => panic!("{event:?}"),
         }
-        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::Xrun), &warned);
+        emit("Microphone", cpal::ErrorKind::Xrun);
         assert!(receiver.try_recv().is_err());
         warned.store(false, Ordering::Relaxed);
-        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::DeviceChanged), &warned);
+        emit("Output", cpal::ErrorKind::DeviceChanged);
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Warning(_))));
+        assert!(!broken.load(Ordering::Acquire));
     }
 
     #[test]
-    fn disconnected_microphone_warns_while_fatal_stream_errors_still_report_errors() {
+    fn interrupted_streams_ask_for_a_rebuild_while_fatal_errors_end_audio() {
+        for kind in [cpal::ErrorKind::StreamInvalidated, cpal::ErrorKind::DeviceNotAvailable] {
+            for what in ["Microphone", "Output"] {
+                let (events, receiver) = mpsc::channel();
+                let broken = AtomicBool::new(false);
+                emit_stream_error(&events, what, cpal::Error::new(kind), &AtomicBool::new(false), &broken);
+                assert!(broken.load(Ordering::Acquire));
+                assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Warning(_))));
+            }
+        }
         let (events, receiver) = mpsc::channel();
-        let warned = AtomicBool::new(false);
-        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), &warned);
-        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Warning(_))));
-        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), &warned);
-        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::PermissionDenied), &warned);
+        let broken = AtomicBool::new(false);
+        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::PermissionDenied), &AtomicBool::new(false), &broken);
+        assert!(!broken.load(Ordering::Acquire));
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
-        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_silent_or_broken_stream_is_closed_and_reopened_after_a_pause() {
+        let start = Instant::now();
+        let mut supervisor = Supervisor::new(start);
+        let check = |supervisor: &mut Supervisor, at: u32, beats, broken| {
+            supervisor.check(start + MS * at, Some("mic"), beats, broken, None)
+        };
+        assert_eq!(check(&mut supervisor, 0, 0, false), Action::Open);
+        supervisor.opened(start, "mic".into());
+        assert_eq!(check(&mut supervisor, 3_900, 0, false), Action::Keep);
+        assert_eq!(check(&mut supervisor, 4_000, 0, false), Action::Close);
+        assert_eq!(check(&mut supervisor, 4_100, 0, false), Action::Keep);
+        assert_eq!(check(&mut supervisor, 4_300, 0, false), Action::Open);
+        supervisor.opened(start + MS * 4_300, "mic".into());
+        assert_eq!(check(&mut supervisor, 5_000, 5, false), Action::Keep);
+        assert_eq!(check(&mut supervisor, 6_900, 5, false), Action::Keep);
+        assert_eq!(check(&mut supervisor, 7_000, 5, false), Action::Close);
+        supervisor.opened(start + MS * 8_000, "mic".into());
+        assert_eq!(check(&mut supervisor, 8_100, 1, true), Action::Close);
+    }
+
+    #[test]
+    fn a_healthy_stream_forgets_earlier_failures_and_follows_the_device() {
+        let start = Instant::now();
+        let mut supervisor = Supervisor::new(start);
+        supervisor.missed(start, None, None, "busy".into());
+        supervisor.opened(start, "mic".into());
+        assert_eq!(supervisor.check(start + HEALTHY, Some("mic"), 1, false, None), Action::Keep);
+        assert_eq!(supervisor.attempts, 0);
+        assert!(supervisor.failing.is_none());
+        assert_eq!(supervisor.check(start + HEALTHY + MS, Some("earbuds"), 2, false, None), Action::Open);
+        assert_eq!(supervisor.check(start + HEALTHY + MS * 2, None, 3, false, None), Action::Open);
+    }
+
+    #[test]
+    fn repeated_rebuilds_slow_down_and_eventually_give_up() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut supervisor = Supervisor::new(start);
+        let mut opens = 0;
+        while !supervisor.expired(now, GIVE_UP) {
+            match supervisor.check(now, Some("mic"), 1, supervisor.current.is_some(), None) {
+                Action::Open => {
+                    opens += 1;
+                    supervisor.opened(now, "mic".into());
+                }
+                Action::Close | Action::Keep => {}
+            }
+            now += MS * 100;
+            assert!(now - start < Duration::from_secs(60));
+        }
+        assert!((5..=15).contains(&opens), "{opens}");
+    }
+
+    #[test]
+    fn a_failing_selected_microphone_falls_back_then_is_tried_again() {
+        let start = Instant::now();
+        let mut supervisor = Supervisor::new(start);
+        for _ in 0..FALLBACK_AFTER - 1 {
+            supervisor.missed(start, Some("earbuds"), Some("earbuds"), "busy".into());
+            assert_eq!(supervisor.pick(start, Some("earbuds"), true), Some("earbuds"));
+        }
+        supervisor.missed(start, Some("earbuds"), Some("earbuds"), "busy".into());
+        assert_eq!(supervisor.pick(start + MS, Some("earbuds"), true), None);
+        assert_eq!(supervisor.pick(start + AVOID, Some("earbuds"), true), Some("earbuds"));
+
+        for _ in 0..FALLBACK_AFTER {
+            supervisor.missed(start, Some("earbuds"), Some("earbuds"), "busy".into());
+        }
+        assert_eq!(supervisor.pick(start + MS, Some("earbuds"), false), None);
+        assert_eq!(supervisor.pick(start + MS * 2, Some("earbuds"), true), Some("earbuds"));
+
+        for _ in 0..FALLBACK_AFTER {
+            supervisor.missed(start, Some("earbuds"), Some("earbuds"), "busy".into());
+        }
+        assert_eq!(supervisor.pick(start + MS, Some("desk"), true), Some("desk"));
+    }
+
+    #[test]
+    fn changing_the_output_rate_keeps_queued_speech_and_its_accounting() {
+        let mut playback = Playback::new(48_000);
+        playback.push(&loud(2400));
+        playback.set_rate(16_000);
+        assert!(playback.played() <= 2);
+        playback.pull(&mut [0.0; 1600]);
+        assert!(playback.played() >= 2397);
     }
 
     fn loud(samples: usize) -> Vec<u8> {

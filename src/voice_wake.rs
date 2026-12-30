@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,16 +13,23 @@ use crate::voice_audio::{AudioEvent, MicCapture, Resampler, SAMPLE_RATE};
 
 pub const WAKE_WORD: &str = "rutabaga";
 pub const SLEEP_WORD: &str = "anvil";
-const WAKE_FORMS: &[&str] = &[WAKE_WORD];
-const SLEEP_FORMS: &[&str] = &[SLEEP_WORD];
+const SLEEP_FORMS: &[&str] = &[SLEEP_WORD, "anvill", "andvil", "andvill", "anzil", "andil", "anwill"];
+const SLEEP_ALONE: &[&[&str]] = &[&["andel"], &["and", "will"], &["and", "bill"], &["and", "all"], &["and", "view"]];
+const LEAD_INS: &[&[&str]] = &[&["okay"], &["ok"], &["alright"], &["all", "right"], &["hey"], &["thanks"], &["thank", "you"], &["bye"], &["goodbye"]];
+
+const FRAME: usize = STREAM_RATE as usize / 50;
+const SPEECH_FRAMES: u32 = 5;
+const PAUSE_FRAMES: u32 = 25;
+const PAD: usize = STREAM_RATE as usize * 5 / 2;
+const ROOM: usize = STREAM_RATE as usize;
 
 const PUSH_EVERY: Duration = Duration::from_millis(100);
 const HEARTBEAT: Duration = Duration::from_secs(3);
-const MIC_TIMEOUT: Duration = Duration::from_secs(5);
+const MIC_TIMEOUT: Duration = Duration::from_secs(45);
 const RENEW_AFTER: Duration = Duration::from_secs(600);
 const SETTLED_AFTER: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_millis(200);
-const RETRY_MAX: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 const BUSY_RETRIES: u32 = 5;
 const STOPPED: &str = "Hex stopped listening";
 
@@ -29,13 +37,94 @@ const STOPPED: &str = "Hex stopped listening";
 pub enum Mode { Passive, Call }
 
 impl Mode {
-    pub fn hears(self, text: &str) -> bool {
-        let (word, forms) = match self {
-            Self::Passive => (WAKE_WORD, WAKE_FORMS),
-            Self::Call => (SLEEP_WORD, SLEEP_FORMS),
-        };
+    pub fn hears(self, text: &str, complete: bool) -> bool {
         let tokens: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
-        tokens.iter().any(|token| forms.contains(&token.as_str())) || tokens.windows(2).any(|pair| pair.concat() == word)
+        let spans = |longest: usize| (1..=longest).flat_map(|length| tokens.windows(length));
+        match self {
+            Self::Passive => spans(3).any(sounds_like_wake_word),
+            Self::Call => spans(2).any(|span| SLEEP_FORMS.contains(&span.concat().as_str())) || complete && sleeps_alone(&tokens),
+        }
+    }
+}
+
+fn sleeps_alone(mut tokens: &[String]) -> bool {
+    let starts = |tokens: &[String], words: &[&str]| tokens.len() >= words.len() && tokens.iter().zip(words).all(|(token, word)| token == word);
+    while let Some(lead) = LEAD_INS.iter().find(|lead| starts(tokens, lead)) {
+        tokens = &tokens[lead.len()..];
+    }
+    SLEEP_ALONE.iter().any(|form| tokens.len() == form.len() && starts(tokens, form))
+}
+
+fn sounds_like_wake_word(span: &[String]) -> bool {
+    let joined = span.concat();
+    let word = ["hei", "hey", "ha", "he"].iter().find_map(|prefix| joined.strip_prefix(prefix).filter(|rest| rest.starts_with('r'))).unwrap_or(&joined);
+    let mut sounds: Vec<char> = word.replace("th", "t").replace("ch", "t").replace("sh", "t").chars().map(|c| match c {
+        'j' => 't',
+        'v' | 'f' | 'p' | 'm' => 'b',
+        c => c,
+    }).collect();
+    sounds.dedup();
+    let vowel = |c: char| "aeiouy".contains(c);
+    let groups: Vec<String> = sounds.chunk_by(|a, b| vowel(*a) == vowel(*b)).map(|group| group.iter().collect()).collect();
+    let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
+    let [onset, first, t, _, b, _, g, end @ ..] = groups.as_slice() else { return false };
+    let onset_fits = match word.chars().next() {
+        Some('r') => first.starts_with(['u', 'o']),
+        Some('m') => *onset == "b" && first.starts_with(['u', 'o']) && *g == "g",
+        _ => false,
+    };
+    let end_fits = match end {
+        ["a"] | ["a", "h"] => true,
+        ["e", "r"] => word.starts_with("root"),
+        _ => false,
+    };
+    onset_fits && end_fits && matches!(*t, "t" | "d") && *b == "b" && (*g == "g" || *g == "d" && span.len() == 1)
+}
+
+#[derive(Default)]
+struct Pauses {
+    floor: Option<f32>,
+    frame: Vec<f32>,
+    speech: u32,
+    silence: u32,
+    room: VecDeque<f32>,
+}
+
+impl Pauses {
+    fn push(&mut self, samples: &[f32]) -> bool {
+        let mut paused = false;
+        for &sample in samples {
+            self.frame.push(sample);
+            if self.frame.len() < FRAME { continue; }
+            let mean = self.frame.iter().sum::<f32>() / FRAME as f32;
+            let energy = self.frame.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / FRAME as f32;
+            let level = 10.0 * energy.max(1e-18).log10();
+            let floor = match self.floor {
+                Some(floor) if level >= floor => floor + 0.06,
+                _ => level.max(-90.0),
+            };
+            self.floor = Some(floor);
+            if level <= floor + 4.0 {
+                self.room.extend(&self.frame);
+                self.room.drain(..self.room.len().saturating_sub(ROOM));
+            }
+            self.frame.clear();
+            if level > (floor + 12.0).max(-55.0) {
+                self.speech += 1;
+                self.silence = 0;
+                continue;
+            }
+            self.silence += 1;
+            if self.silence >= PAUSE_FRAMES {
+                paused |= self.speech >= SPEECH_FRAMES;
+                self.speech = 0;
+            }
+        }
+        paused
+    }
+
+    fn padding(&self) -> Vec<f32> {
+        self.room.iter().copied().cycle().take(PAD).collect()
     }
 }
 
@@ -168,7 +257,7 @@ impl State {
     }
 
     pub fn summary(&self) -> String {
-        if !self.enabled { return format!("Off. Cubby isn't listening for “{WAKE_WORD}” or “{SLEEP_WORD}”."); }
+        if !self.enabled { return format!("Off. Cubby isn't listening for “{WAKE_WORD}”. Saying “{SLEEP_WORD}” still ends a call."); }
         match (self.mode(), &self.status) {
             (None, _) => "Paused.".into(),
             (Some(Mode::Call), _) => format!("Say “{SLEEP_WORD}” to end the call."),
@@ -284,6 +373,7 @@ impl Worker {
         let mut pushed = opened;
         let mut quiet = true;
         let mut rate = Resampler::new(SAMPLE_RATE, STREAM_RATE);
+        let mut pauses = Pauses::default();
         loop {
             if !self.running() { return End::Stopped; }
             let mut samples = Vec::new();
@@ -304,6 +394,7 @@ impl Worker {
             let sent = if !samples.is_empty() {
                 captured = Instant::now();
                 pushed = captured;
+                if pauses.push(&samples) { samples.extend(pauses.padding()); }
                 hex.push(stream, &samples)
             } else if pushed.elapsed() >= HEARTBEAT {
                 pushed = Instant::now();
@@ -315,11 +406,11 @@ impl Worker {
                 match heard.try_recv() {
                     Ok(StreamEvent::Partial { stable, tentative, .. }) => {
                         quiet = stable.is_empty() && tentative.is_empty();
-                        if self.mode.hears(&stable) { return End::Heard; }
+                        if self.mode.hears(&stable, false) { return End::Heard; }
                     }
                     Ok(StreamEvent::Segment(segment)) => {
                         quiet = true;
-                        if self.mode.hears(&segment.text) { return End::Heard; }
+                        if self.mode.hears(&segment.text, true) { return End::Heard; }
                     }
                     Ok(StreamEvent::Error { .. } | StreamEvent::Final(_) | StreamEvent::Cancelled) | Err(TryRecvError::Disconnected) => {
                         return End::Failed(STOPPED.into());
@@ -345,21 +436,69 @@ mod tests {
     #[test]
     fn words_match_across_case_punctuation_and_spacing() {
         for text in ["rutabaga", "Rutabaga", "RUTABAGA!", "  hey, Rutabaga?  ", "Okay…rutabaga.", "“Rutabaga,” she said", "rutabaga's", "ruta baga", "Ruta-baga"] {
-            assert!(Mode::Passive.hears(text), "{text}");
-            assert!(!Mode::Call.hears(text), "{text}");
+            assert!(Mode::Passive.hears(text, false), "{text}");
+            assert!(!Mode::Call.hears(text, true), "{text}");
         }
-        for text in ["anvil", "Okay, thanks, Anvil.", "ANVIL", "anvil's", "Goodbye, Anvil"] {
-            assert!(Mode::Call.hears(text), "{text}");
-            assert!(!Mode::Passive.hears(text), "{text}");
+        for text in ["anvil", "Okay, thanks, Anvil.", "ANVIL", "anvil's", "Goodbye, Anvil", "I'm at the anvil shop"] {
+            assert!(Mode::Call.hears(text, false), "{text}");
+            assert!(!Mode::Passive.hears(text, true), "{text}");
         }
     }
 
     #[test]
-    fn similar_words_and_substrings_do_not_match() {
-        for text in ["", "...", "ruta", "baga", "rutabagas", "rutabago", "root a baga", "rootabaga", "unveil", "anvils", "anvilry", "an vel", "amvil", "anvils are heavy"] {
-            assert!(!Mode::Passive.hears(text), "{text}");
-            assert!(!Mode::Call.hears(text), "{text}");
+    fn misheard_wake_words_match() {
+        for text in [
+            "Rudabaga", "Rochabaga", "Ruta Bega", "Rutabega", "Rudabega", "Ruta Vega", "Rutha Bega", "Rutavaga", "Rutabeda", "Rutabiga", "Rutavada",
+            "Ruda Vega", "Rude Vega", "Rucha Vega", "Rojabega", "Root of Vega", "Root of Mega", "Root Abaga", "Root Abiger", "Routabida",
+            "Mudabega", "Muchabega", "Mocha Vega", "Harudabega", "Hey Rutha Vega", "Heiruta Bega", "rootabaga", "root a baga", "So, Ruta Vega.",
+        ] {
+            assert!(Mode::Passive.hears(text, false), "{text}");
         }
+    }
+
+    #[test]
+    fn misheard_sleep_words_match() {
+        for text in ["And Vil.", "Anzil", "Andil", "Anwill", "so anzil then"] {
+            assert!(Mode::Call.hears(text, false), "{text}");
+        }
+        for text in ["And will.", "And Bill", "and all", "Andel.", "And view", "Okay, and bill.", "Thank you. And will.", "Bye, and will", "All right, thanks, and all."] {
+            assert!(Mode::Call.hears(text, true), "{text}");
+            assert!(!Mode::Call.hears(text, false), "{text}");
+        }
+    }
+
+    #[test]
+    fn similar_words_and_ordinary_sentences_do_not_match() {
+        for text in [
+            "", "...", "ruta", "baga", "rutabagas", "root bag", "route big", "Las Vegas", "Las Vegas and Bill", "unveil", "anvils", "anvilry", "an vel", "amvil",
+            "anvils are heavy", "handle", "until", "angel", "Angel.", "and do", "and I will", "and will you check the tests", "I will and will",
+            "tests pass and will ship today", "Ask Ann and Bill", "and all the others", "you and all", "open the and view", "Run a bigger batch",
+            "run a mega build", "ride a bike", "I made a video", "that was a rude video", "the route of media", "he rode a bigger one",
+            "remove a big one", "rotate the logs", "a root cause", "rub a dub", "root of the bug", "route the request to the worker",
+            "rather be good", "the data backup", "move the database", "Ruby gems", "we need a better bigger budget",
+        ] {
+            assert!(!Mode::Passive.hears(text, true), "{text}");
+            assert!(!Mode::Call.hears(text, true), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pause_after_speech_is_padded_once_with_the_room_noise() {
+        let tone = |level: f32, frames: usize| {
+            let amplitude = 10f32.powf(level / 20.0);
+            (0..frames * FRAME).map(|i| if i % 2 == 0 { amplitude } else { -amplitude }).collect::<Vec<_>>()
+        };
+        let (room, speech) = (tone(-60.0, 50), tone(-20.0, 25));
+        let mut pauses = Pauses::default();
+        assert!(!pauses.push(&room));
+        assert!(!pauses.push(&speech));
+        assert!(!pauses.push(&room[..(PAUSE_FRAMES as usize - 1) * FRAME]));
+        assert!(pauses.push(&room[..FRAME]));
+        assert!(!pauses.push(&room));
+        let padding = pauses.padding();
+        assert_eq!(padding.len(), PAD);
+        assert_eq!(padding, room.iter().copied().cycle().take(PAD).collect::<Vec<_>>());
+        assert!(!pauses.push(&padding));
     }
 
     #[test]

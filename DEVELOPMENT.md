@@ -190,7 +190,9 @@ patch when bumping the pinned revision.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a m`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
 - **Voice call**: the phone button or `C-a M` (`voice-call` under `[keys.leader]`) starts a realtime
-  voice conversation and delegates requests to the current coding session. The first call prompts
+  voice conversation. The voice model talks with you and only delegates to the current coding session
+  when you ask for research or an action, or to tell or ask the session something; after a
+  delegation it can't send another until you speak again. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
   button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
@@ -211,17 +213,26 @@ patch when bumping the pinned revision.
   keeps the microphone open and suits headphones, and `off` silences it while the assistant
   speaks. `auto` behaves like `off` if echo cancellation is unavailable. The wake word listener
   hears the microphone in every mode, and mute always wins.
+- **Audio device recovery**: Bluetooth headsets change profile and sample rate when their
+  microphone opens, so `src/voice_audio.rs` reopens a stream with a freshly read format when it is
+  interrupted or stops delivering audio, for both calls and wake-word listening. Retries back off.
+  A chosen microphone that keeps failing gives way to the system default for 30 seconds or until it
+  reconnects. A call or listener only reports an error after the audio stays unavailable.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the system default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
-  voice call for the active session and "anvil" ends any call. Both wake-word listening and call
-  audio follow the system default input device, switching streams when it changes, such as when
-  Bluetooth earbuds connect. The Microphone setting in Voice settings can pick a specific input
-  device instead; it is saved as `microphone` (and `microphone_name` for display) in `voice.toml`,
-  applies to both wake-word listening and call audio, and falls back to the system default while
-  the chosen device is unavailable. During a call Hex hears the call's echo-cancelled audio, so
-  muting also mutes "anvil". Turning it off releases the microphone and Hex. Hex runs one such
-  stream at a time, so only one cubby can listen.
+  voice call for the active session and "anvil" ends any call. Both words also match common
+  mishearings; forms that are ordinary English, such as "and will", end a call only when they are
+  the whole utterance (a lead-in such as "okay" or "thanks" is allowed). Cubby follows each pause in
+  the audio it sends Hex with a replay of recent room noise, so Hex transcribes a lone word
+  promptly. The voice service's own transcript is also checked, so "anvil" ends a call even while
+  the button is off. Both wake-word listening and call audio follow the system default input device,
+  switching streams when it changes, such as when Bluetooth earbuds connect. The Microphone setting
+  in Voice settings can pick a specific input device instead; it is saved as `microphone` (and
+  `microphone_name` for display) in `voice.toml`, applies to both wake-word listening and call
+  audio, and falls back to the system default while the chosen device is unavailable. During a call
+  Hex hears the call's echo-cancelled audio, so muting also mutes "anvil". Turning it off releases
+  the microphone and Hex. Hex runs one such stream at a time, so only one cubby can listen.
 
 ## Configuration
 
