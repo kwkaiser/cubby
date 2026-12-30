@@ -131,6 +131,12 @@ fn tags_scene(s: &mut App) {
     s.open_tag_picker("p", &mut Tx::default());
 }
 
+fn remove_scene(s: &mut App) {
+    status(s);
+    s.nav = Some("ses_a".into());
+    s.press_confirm("ses_a", crate::keymap::Scope::Nav, "remove");
+}
+
 fn tasks_scene(s: &mut App) {
     status(s);
     s.open_task_picker(&mut Tx::default());
@@ -160,6 +166,7 @@ pub const SCENES: &[Scene] = &[
     ("permission-menu", permission_menu),
     ("tags", tags_scene),
     ("tasks", tasks_scene),
+    ("remove", remove_scene),
     ("filter", filter_scene),
     ("search", |s| crate::search::open(s, &mut Tx::default())),
     ("directory", |s| s.open_directory_prompt(&mut Tx::default())),

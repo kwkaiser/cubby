@@ -471,7 +471,7 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     s.help = false;
     s.perm_menu = None;
     s.filter_ui = None;
-    s.confirm_delete = None;
+    s.confirm = None;
     s.fetch_archived();
     tx.focus("session-search-query", tx.focus_visible());
     tx.animated();

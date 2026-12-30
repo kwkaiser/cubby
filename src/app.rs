@@ -73,8 +73,7 @@ pub struct App {
     pub slash: slash::Slash,
     pub mentions: crate::suggest::Mentions,
     pub pickers: Pickers,
-    pub confirm_delete: Option<String>,
-    pub confirm_remove: Option<String>,
+    pub confirm: Option<crate::archive::Confirm>,
     pub pending_open: Option<String>,
     pub sessions_loaded: bool,
     pub dock: session_view::dock::Dock,
@@ -195,8 +194,7 @@ impl App {
             slash: Default::default(),
             mentions: Default::default(),
             pickers: Pickers::default(),
-            confirm_delete: None,
-            confirm_remove: None,
+            confirm: None,
             pending_open: arg("--session"),
             sessions_loaded: false,
             dock: Default::default(),
@@ -350,7 +348,7 @@ impl App {
         self.edit = self.drafts.remove(id).unwrap_or_default();
         suggestions::suggest_drop(self);
         self.unseen_since = None;
-        self.confirm_delete = None;
+        self.confirm = None;
         self.prefetched.retain(|s| s != id);
         self.view.expanded.clear();
         if let Some(t) = self.transcripts.get(id) {
@@ -445,7 +443,7 @@ impl App {
         self.drafts.remove(DRAFT_KEY);
         self.active = None;
         self.unseen_since = None;
-        self.confirm_delete = None;
+        self.confirm = None;
         self.edit = TextEdit::new("");
         self.edit.focused = true;
         suggestions::suggest_drop(self);
@@ -467,7 +465,7 @@ impl App {
         self.drafts.remove(id);
         self.busy.remove(id);
         self.view.ends.forget(id);
-        self.confirm_delete = None;
+        self.confirm = None;
         if self.active.as_deref() == Some(id) {
             self.active = None;
             self.edit = TextEdit::new("");

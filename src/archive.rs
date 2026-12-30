@@ -2,6 +2,7 @@ use std::sync::mpsc::Receiver;
 
 use opencode_kit::client::Write;
 use opencode_kit::model::{OptTimestamp, SessionCold, SessionInfo};
+use opencode_ui::style::CODE;
 use opencode_ui::widgets::LABEL;
 use rune::{Cursor, El, Tx, icon, row, text};
 use rune_theme_opencode::icons::{ARCHIVE, EYE, OUTLINE_EYE_SLASH};
@@ -9,6 +10,7 @@ use session_view::palette::Pal;
 
 use crate::app::App;
 use crate::config::Remove;
+use crate::keymap::Scope;
 use crate::ui;
 
 const LIMIT: usize = 200;
@@ -21,7 +23,37 @@ pub struct Archive {
     rx: Option<Receiver<Result<Vec<SessionInfo>, String>>>,
 }
 
+#[derive(PartialEq, Eq, Debug)]
+pub struct Confirm {
+    pub id: String,
+    pub scope: Scope,
+    pub action: &'static str,
+}
+
 impl App {
+    pub fn press_confirm(&mut self, id: &str, scope: Scope, action: &'static str) -> bool {
+        let ask = Confirm { id: id.to_owned(), scope, action };
+        let again = self.confirm.as_ref() == Some(&ask);
+        self.confirm = (!again).then_some(ask);
+        again
+    }
+
+    fn confirm_outcome(&self, confirm: &Confirm) -> Remove {
+        if confirm.action == "remove" { self.cfg.remove } else { Remove::Delete }
+    }
+
+    fn drop_stale_confirm(&mut self) -> bool {
+        let stale = self.confirm.as_ref().is_some_and(|c| {
+            let target = if c.scope == Scope::Nav { self.nav.clone() } else { self.tag_target() };
+            let done = self.confirm_outcome(c) == Remove::Archive && self.is_archived(&c.id);
+            done || target.as_ref() != Some(&c.id)
+        });
+        if stale {
+            self.confirm = None;
+        }
+        stale
+    }
+
     pub fn archived_session(&self, id: &str) -> Option<&SessionInfo> {
         self.archive.sessions.iter().find(|s| &*s.id == id)
     }
@@ -36,7 +68,7 @@ impl App {
 
     pub fn toggle_archived(&mut self, tx: &mut Tx) {
         self.archive.shown = !self.archive.shown;
-        self.confirm_delete = None;
+        self.confirm = None;
         if self.archive.shown {
             self.sidebar_open = true;
             self.fetch_archived();
@@ -49,8 +81,8 @@ impl App {
         tx.animated();
     }
 
-    pub fn remove_session(&mut self, id: &str, tx: &mut Tx) {
-        match self.cfg.remove {
+    pub fn remove_session(&mut self, id: &str, how: Remove, tx: &mut Tx) {
+        match how {
             Remove::Archive => self.archive_session(id, tx),
             Remove::Delete => self.delete_session(id, tx),
         }
@@ -134,7 +166,7 @@ impl App {
         for d in &below {
             self.archive_one(d);
         }
-        self.confirm_delete = None;
+        self.confirm = None;
         if active_hidden {
             self.edit = rune::TextEdit::new("");
             self.edit.focused = true;
@@ -151,7 +183,7 @@ impl App {
         for a in &above {
             self.restore_one(a);
         }
-        self.confirm_delete = None;
+        self.confirm = None;
         tx.animated();
     }
 
@@ -161,7 +193,8 @@ impl App {
 }
 
 pub fn poll(s: &mut App) -> bool {
-    match ui::take(&mut s.archive.rx) {
+    let stale = s.drop_stale_confirm();
+    let loaded = match ui::take(&mut s.archive.rx) {
         Some(Ok(list)) => {
             s.archive.sessions = list.into_iter().filter(|i| i.parent.is_none()).collect();
             s.archive.loaded = true;
@@ -169,23 +202,41 @@ pub fn poll(s: &mut App) -> bool {
             true
         }
         Some(Err(_)) | None => false,
-    }
+    };
+    stale || loaded
 }
 
-pub fn confirm_chip(p: &Pal, id: &str) -> El {
+pub fn confirm_chip(s: &App, p: &Pal, id: &str) -> Option<El> {
+    let confirm = s.confirm.as_ref().filter(|c| c.id == id)?;
+    let how = s.confirm_outcome(confirm);
+    let (label, what) = match how {
+        Remove::Archive => ("Confirm archive", "Archive"),
+        Remove::Delete => ("Confirm delete", "Delete"),
+    };
+    let key = match confirm.scope {
+        Scope::Leader => s.keys.leader(confirm.action),
+        scope => s.keys.label(scope, confirm.action),
+    };
     let id = id.to_owned();
-    row()
+    let chip = row()
         .key(format!("confirm-{id}"))
         .role("button")
-        .label("Confirm delete")
+        .label(label)
         .px(8.0)
         .h(22.0)
+        .gap(6.0)
         .center_y()
         .radius(5.0)
         .fill(p.danger)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App, tx: &mut Tx| s.delete_session(&id, tx))
-        .child(text("Delete").font(LABEL).color(p.bg_base))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            let next = s.neighbor(&id);
+            s.remove_session(&id, how, tx);
+            s.keep_nav(next);
+        })
+        .child(text(what).font(LABEL).color(p.bg_base).max_lines(1))
+        .child(text(key).font(CODE).color(p.bg_base).max_lines(1));
+    Some(chip)
 }
 
 pub fn toggle(s: &App, p: &Pal) -> El {
@@ -207,15 +258,6 @@ pub fn toggle(s: &App, p: &Pal) -> El {
         .child(icon(&ARCHIVE, 13.0).color(if on { p.icon } else { p.icon_faint }))
         .child(text("Archived").font(LABEL).color(if on { p.text } else { p.faint }))
         .child(icon(if on { &EYE } else { &OUTLINE_EYE_SLASH }, 13.0).color(if on { p.icon } else { p.icon_faint }))
-}
-
-pub fn delete_key(s: &mut App, id: &str, next: Option<String>, tx: &mut Tx) {
-    if s.confirm_delete.as_deref() == Some(id) {
-        s.nav = next;
-        s.delete_session(id, tx);
-    } else {
-        s.confirm_delete = Some(id.to_owned());
-    }
 }
 
 #[cfg(test)]
@@ -291,5 +333,111 @@ mod tests {
         assert!(!s.drafts.contains_key(crate::app::DRAFT_KEY));
         s.open_session("ses_a", &mut tx);
         assert_eq!(s.edit.text, "draft for a");
+    }
+
+    fn nav_app(ids: &[&str]) -> App {
+        let mut s = app(ids, ids[0]);
+        s.nav = Some(ids[0].to_owned());
+        s
+    }
+
+    fn press(s: &mut App, key: &str) {
+        let shift = key.chars().any(char::is_uppercase);
+        let ev = rune::KeyEvent { key: rune::Key::Text(key.into()), mods: rune::Mods { shift, ..rune::Mods::NONE } };
+        assert!(crate::workspace::capture(s, &ev, &mut Tx::default()), "{key}");
+    }
+
+    fn chip(s: &App, id: &str) -> Option<(String, Vec<String>)> {
+        let el = confirm_chip(s, &session_view::palette::pal(true), id)?;
+        let words = el.children.iter().filter_map(|c| c.text.as_ref()).map(|t| t.content.to_string()).collect();
+        Some((el.key_ref().unwrap_or_default().to_owned(), words))
+    }
+
+    fn words(s: &App, id: &str) -> Vec<String> {
+        chip(s, id).map(|(_, words)| words).unwrap_or_default()
+    }
+
+    #[test]
+    fn remove_shows_its_chip_then_archives() {
+        let mut s = nav_app(&["ses_a", "ses_b"]);
+        assert!(chip(&s, "ses_a").is_none());
+        press(&mut s, "d");
+        assert_eq!(chip(&s, "ses_a"), Some(("confirm-ses_a".to_owned(), vec!["Archive".to_owned(), "d".to_owned()])));
+        assert!(chip(&s, "ses_b").is_none());
+        assert!(!s.is_archived("ses_a"));
+        press(&mut s, "d");
+        assert!(s.is_archived("ses_a"));
+        assert_eq!(s.confirm, None);
+        assert_eq!(s.nav.as_deref(), Some("ses_b"));
+    }
+
+    #[test]
+    fn remove_chip_follows_config_and_keymap() {
+        let mut s = nav_app(&["ses_a", "ses_b"]);
+        s.cfg = toml::from_str("remove = \"delete\"\n[keys.nav]\nremove = \"z\"\n").unwrap();
+        s.keys = crate::keymap::Keymap::new(&s.cfg.keys).0;
+        press(&mut s, "z");
+        assert_eq!(words(&s, "ses_a"), ["Delete", "z"]);
+        press(&mut s, "z");
+        assert!(s.session("ses_a").is_none());
+        assert_eq!(s.confirm, None);
+    }
+
+    #[test]
+    fn leader_delete_chip_shows_the_whole_sequence() {
+        let mut s = app(&["ses_a"], "ses_a");
+        assert!(!s.press_confirm("ses_a", Scope::Leader, "delete"));
+        assert_eq!(words(&s, "ses_a"), ["Delete".to_owned(), s.keys.leader("delete")]);
+        assert!(!s.drop_stale_confirm());
+    }
+
+    #[test]
+    fn remove_and_delete_do_not_confirm_each_other() {
+        let mut s = nav_app(&["ses_a", "ses_b"]);
+        press(&mut s, "d");
+        press(&mut s, "D");
+        assert_eq!(words(&s, "ses_a"), ["Delete", "D"]);
+        press(&mut s, "d");
+        assert_eq!(words(&s, "ses_a"), ["Archive", "d"]);
+        assert!(s.session("ses_a").is_some() && !s.is_archived("ses_a"));
+    }
+
+    #[test]
+    fn other_nav_actions_disarm_remove() {
+        for key in ["j", "k", "J", "G", "u", "t", "n", "o", "q"] {
+            let mut s = nav_app(&["ses_a", "ses_b"]);
+            press(&mut s, "d");
+            assert!(s.confirm.is_some());
+            press(&mut s, key);
+            assert_eq!(s.confirm, None, "{key}");
+        }
+    }
+
+    #[test]
+    fn confirm_drops_when_its_row_is_no_longer_the_target() {
+        let mut s = nav_app(&["ses_a", "ses_b"]);
+        press(&mut s, "d");
+        assert!(!poll(&mut s));
+        assert!(s.confirm.is_some());
+        s.nav = None;
+        assert!(poll(&mut s));
+        assert_eq!(s.confirm, None);
+        s.nav = Some("ses_a".into());
+        press(&mut s, "d");
+        s.nav = Some("ses_b".into());
+        assert!(poll(&mut s));
+        assert_eq!(s.confirm, None);
+    }
+
+    #[test]
+    fn remove_does_not_arm_on_an_archived_session() {
+        let mut s = nav_app(&["ses_a", "ses_b"]);
+        s.archive.shown = true;
+        s.archive_session("ses_b", &mut Tx::default());
+        s.nav = Some("ses_b".into());
+        press(&mut s, "d");
+        assert_eq!(s.confirm, None);
+        press(&mut s, "D");
+        assert_eq!(words(&s, "ses_b"), ["Delete", "D"]);
     }
 }
