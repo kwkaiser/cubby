@@ -1,8 +1,9 @@
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opencode_kit::client::{Prompt, Write};
-use opencode_kit::model::{Message, Part, Transcript};
+use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
 use rune::{Align, Cursor, El, Key, KeyEvent, SecretInput, Side, TextEdit, Tx, col, el, row, secret_input, text};
@@ -99,8 +100,10 @@ struct Call {
     user: String,
     speaking: bool,
     assistant: String,
+    assistant_framing: Option<String>,
     new_assistant: bool,
     transcript_delta: Vec<String>,
+    handoffs: crate::voice::Handoffs,
     pending: Vec<Pending>,
     instructions: String,
 }
@@ -188,7 +191,8 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
             let (_, events) = channel();
             s.voice_call.call = Some(Call {
                 status: Status::Error, error: Some(e), audio: None, audio_rx, client: None, events,
-                muted: false, user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(),
+                muted: false, user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None,
+                new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(),
                 pending: Vec::new(), instructions: String::new(),
             });
             tx.instant();
@@ -200,7 +204,8 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
     let client = RealtimeClient::connect(settings.api_key, settings.model, instructions.clone(), tools(), event_tx);
     s.voice_call.call = Some(Call {
         status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
-        muted: false, user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(),
+        muted: false, user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None,
+        new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(),
         pending: Vec::new(), instructions,
     });
     tx.request_poll();
@@ -271,6 +276,23 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn session_title(s: &App, id: &str) -> String {
     s.session(id).map(|info| info.title.to_string()).unwrap_or_else(|| "New session".into())
+}
+
+fn context_summary(s: &App, session: Option<&str>) -> String {
+    let project = Path::new(&s.directory).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or(&s.directory);
+    let Some(id) = session else { return format!("New session draft in project \"{project}\"."); };
+    let mut summary = format!("Session \"{}\" in project \"{project}\".", session_title(s, id));
+    if s.pending.iter().any(|p| p.session() == id) {
+        summary.push_str(" Waiting on user input in the app.");
+    }
+    summary
+}
+
+fn compaction_mark(t: Option<&Transcript>) -> Option<String> {
+    t?.messages.iter().rev().find_map(|message| match message {
+        Message::Compaction(compaction) if compaction.status == CompactionStatus::Completed => Some(compaction.id.clone()),
+        _ => None,
+    })
 }
 
 fn instructions(s: &App) -> String {
@@ -350,7 +372,19 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
     let mid = opencode_kit::client::message_id();
     let sel = s.selection();
     let variant = s.pickers.resolve_variant_ref(&sel.agent, &sel.model.provider, &sel.model.id, &sel.model.variant, sel.effort, || false).to_owned();
-    let framed = crate::voice::format_delegation(instruction, &call.transcript_delta, None);
+    let active = s.active.clone();
+    let target = active.clone().unwrap_or_else(opencode_kit::client::session_id);
+    let compaction = compaction_mark(s.transcripts.get(&target));
+    let header = call.handoffs.header(&target, compaction.as_deref(), Instant::now());
+    let context = context_summary(s, active.as_deref());
+    let framed = crate::voice::format_handoff(&crate::voice::Handoff {
+        instruction,
+        transcript_delta: &call.transcript_delta,
+        voice: call.assistant_framing.as_deref(),
+        context: Some(&context),
+        header,
+        call_log_attached: false,
+    });
     let mut prompt = Prompt { id: Some(mid.clone()), text: framed, ..Prompt::default() };
     if !sel.agent.is_empty() { prompt.agent = Some(sel.agent.clone()); }
     if !sel.model.id.is_empty() {
@@ -358,20 +392,19 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
         model.variant = variant;
         prompt.model = Some(model);
     }
-    let session = match s.active.clone() {
+    let session = match active {
         Some(session) => {
             if s.is_archived(&session) { s.restore_session(&session, tx); }
             s.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
             session
         }
         None => {
-            let session = opencode_kit::client::session_id();
-            s.write(Write::StartAs { session: session.clone(), directory: s.directory.clone(), prompt: prompt.clone() });
-            s.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
-            s.note_transcript_changed(&session);
-            s.active = Some(session.clone());
+            s.write(Write::StartAs { session: target.clone(), directory: s.directory.clone(), prompt: prompt.clone() });
+            s.transcripts.insert(target.clone(), Transcript::new(target.clone(), Vec::new()));
+            s.note_transcript_changed(&target);
+            s.active = Some(target.clone());
             s.drafts.remove(crate::app::DRAFT_KEY);
-            session
+            target
         }
     };
     let baseline = assistant_count(s.transcripts.get(&session));
@@ -382,6 +415,7 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
     s.set_busy(&session, true);
     call.pending.push(Pending { session: session.clone(), call_id: call_id.into(), baseline, waiting_notified: false });
     call.transcript_delta.clear();
+    call.assistant_framing = None;
     tx.instant();
     json!({"status":"sent", "session":session_title(s, &session)})
 }
@@ -463,18 +497,32 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             Event::Connected => call.status = Status::Live,
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
-            Event::SpeechStarted => { if let Some(audio) = &call.audio { audio.clear(); } call.user.clear(); call.speaking = true; }
+            Event::SpeechStarted => {
+                if let Some(audio) = &call.audio { audio.clear(); }
+                call.user.clear();
+                call.speaking = true;
+                call.assistant_framing = None;
+            }
             Event::SpeechStopped => call.speaking = false,
             Event::InputTranscriptDelta(delta) => call.user.push_str(&delta),
             Event::InputTranscriptDone(text) => { call.user = text.clone(); if !text.trim().is_empty() { call.transcript_delta.push(format!("user: {text}")); } }
             Event::OutputTranscriptDelta(delta) => {
-                if call.new_assistant { call.assistant.clear(); call.new_assistant = false; }
+                if call.new_assistant { call.assistant.clear(); call.new_assistant = false; call.assistant_framing = None; }
                 call.assistant.push_str(&delta);
             }
-            Event::OutputTranscriptDone(text) => { call.assistant = text.clone(); call.new_assistant = true; if !text.trim().is_empty() { call.transcript_delta.push(format!("assistant: {text}")); } }
+            Event::OutputTranscriptDone(text) => {
+                call.assistant = text.clone();
+                call.new_assistant = true;
+                if text.trim().is_empty() {
+                    call.assistant_framing = None;
+                } else {
+                    call.transcript_delta.push(format!("assistant: {text}"));
+                    call.assistant_framing = Some(text);
+                }
+            }
             Event::OutputAudio(pcm) => if let Some(audio) = &call.audio { audio.play(&pcm); },
             Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, tx),
-            Event::ResponseDone => {}
+            Event::ResponseDone => call.assistant_framing = None,
         }
     }
     if let Some((status, error)) = failure {
@@ -569,7 +617,8 @@ mod tests {
         Call {
             status: if client.is_some() { Status::Live } else { Status::Ended },
             error: None, audio: None, audio_rx, client, events, muted: false, user: String::new(), speaking: false,
-            assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new(),
+            assistant: String::new(), assistant_framing: None, new_assistant: true, transcript_delta: Vec::new(),
+            handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
         }
     }
 
@@ -685,7 +734,8 @@ mod tests {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
         let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
-            user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new() };
+            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
+            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() };
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
         assert_eq!(s.edit.text, "keep my draft");
@@ -704,7 +754,8 @@ mod tests {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
         let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
-            user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new() };
+            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
+            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() };
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let id = s.active.as_deref().unwrap();
         assert!(s.busy.contains(id));
@@ -761,5 +812,108 @@ mod tests {
         s.help = true;
         assert!(!key_capture(&mut s, &escape(), &mut tx));
         assert!(s.voice_call.call.is_some());
+    }
+
+    fn live_call() -> Call {
+        let (_, audio_rx) = channel();
+        let (_, events) = channel();
+        Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
+            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
+            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
+    }
+
+    fn last_user_prompt(s: &App, session: &str) -> String {
+        s.transcripts[session].messages.iter().rev().find_map(|m| match m {
+            Message::User { text, .. } => Some(text.with_str(str::to_owned)),
+            _ => None,
+        }).unwrap()
+    }
+
+    fn handoff_body(text: &str) -> Value {
+        serde_json::from_str(text.split_once('\n').unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn delegations_use_full_then_continued_headers_and_reset_after_compaction() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let mut call = live_call();
+        call.assistant_framing = Some("Checking the upload test.".into());
+        call.transcript_delta.push("user: check the upload test".into());
+        let context = context_summary(&s, Some("ses_a"));
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
+        let first = last_user_prompt(&s, "ses_a");
+        assert!(first.starts_with(&format!("{}\n{{", crate::voice::HEADER)));
+        let body = handoff_body(&first);
+        assert_eq!(body["instruction"], "Fix the test");
+        assert_eq!(body["voice"], "Checking the upload test.");
+        assert_eq!(body["transcript_delta"], json!(["user: check the upload test"]));
+        assert_eq!(body["context"], context);
+        assert!(call.transcript_delta.is_empty());
+        assert!(call.assistant_framing.is_none());
+        assert_eq!(delegate(&mut s, &mut call, "call_2", "and open a PR", &mut Tx::default())["status"], "sent");
+        let second = last_user_prompt(&s, "ses_a");
+        assert!(second.starts_with(&format!("{}\n{{", crate::voice::CONTINUED_HEADER)));
+        let body = handoff_body(&second);
+        assert_eq!(body["instruction"], "and open a PR");
+        assert_eq!(body["transcript_delta"], json!([]));
+        assert!(body.get("voice").is_none());
+        s.transcripts.get_mut("ses_a").unwrap().messages.push(Message::Compaction(opencode_kit::model::Compaction {
+            id: "cmp_1".into(), status: CompactionStatus::Completed, ..Default::default()
+        }));
+        assert_eq!(delegate(&mut s, &mut call, "call_3", "Run the suite", &mut Tx::default())["status"], "sent");
+        assert!(last_user_prompt(&s, "ses_a").starts_with(&format!("{}\n{{", crate::voice::HEADER)));
+        assert_eq!(delegate(&mut s, &mut call, "call_4", "Retry the suite", &mut Tx::default())["status"], "sent");
+        assert!(last_user_prompt(&s, "ses_a").starts_with(&format!("{}\n{{", crate::voice::CONTINUED_HEADER)));
+    }
+
+    #[test]
+    fn new_session_delegation_uses_full_then_continued_header() {
+        let mut s = crate::testing::app_with(&[]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        let mut call = live_call();
+        let draft_context = context_summary(&s, None);
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
+        let session = s.active.clone().unwrap();
+        let first = last_user_prompt(&s, &session);
+        assert!(first.starts_with(&format!("{}\n{{", crate::voice::HEADER)));
+        assert_eq!(handoff_body(&first)["context"], draft_context);
+        assert_eq!(delegate(&mut s, &mut call, "call_2", "Retry the test", &mut Tx::default())["status"], "sent");
+        let second = last_user_prompt(&s, &session);
+        assert!(second.starts_with(&format!("{}\n{{", crate::voice::CONTINUED_HEADER)));
+        assert_eq!(handoff_body(&second)["transcript_delta"], json!([]));
+    }
+
+    #[test]
+    fn generic_assistant_framing_is_omitted() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let mut call = live_call();
+        call.assistant_framing = Some("On it.".into());
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
+        let body = handoff_body(&last_user_prompt(&s, "ses_a"));
+        assert!(body.get("voice").is_none());
+        assert_eq!(body["transcript_delta"], json!([]));
+    }
+
+    #[test]
+    fn compaction_mark_uses_newest_completed_compaction() {
+        let compaction = |id: &str, status| Message::Compaction(opencode_kit::model::Compaction {
+            id: id.into(), status, ..Default::default()
+        });
+        let mut transcript = Transcript::new("ses_a".into(), vec![
+            compaction("cmp_old", CompactionStatus::Completed),
+            compaction("cmp_failed", CompactionStatus::Failed),
+            compaction("cmp_new", CompactionStatus::Completed),
+            compaction("cmp_running", CompactionStatus::Running),
+        ]);
+        assert_eq!(compaction_mark(Some(&transcript)).as_deref(), Some("cmp_new"));
+        transcript.messages.clear();
+        assert_eq!(compaction_mark(Some(&transcript)), None);
+        assert_eq!(compaction_mark(None), None);
     }
 }
