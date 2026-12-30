@@ -200,7 +200,9 @@ dependencies = [
 name = "cubby"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "browser-policy",
+ "net-trust",
  "opencode-feature-composer-input",
  "opencode-feature-connect",
  "opencode-feature-dictation",
@@ -224,6 +226,7 @@ dependencies = [
  "serde_json",
  "session-view",
  "toml",
+ "tungstenite",
 ]
 
 [[package]]
@@ -2897,6 +2900,7 @@ dependencies = [
  "log",
  "rand",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "sha1",
  "thiserror",
