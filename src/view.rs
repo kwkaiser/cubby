@@ -646,6 +646,7 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
         .fill(p.bg_deep);
     let inner = if s.sidebar_dragging { inner.live_width(&s.sidebar_live) } else { inner.w(width) };
     let inner = inner
+        .child(crate::voice_call::sidebar_button(p))
         .child(
             row()
                 .key("sidebar-heading")
@@ -818,6 +819,19 @@ mod tests {
         let empty = sidebar(&s, &pal, false);
         let inner = find_key(&empty, "sidebar").expect("sidebar");
         assert!(!has_key(inner, "sidebar-tags"));
+    }
+
+    #[test]
+    fn sidebar_settings_button_sits_above_sessions_heading() {
+        let s = app_with(&["ses_a"]);
+        let pal = session_view::palette::pal(true);
+        let tree = sidebar(&s, &pal, false);
+        let inner = find_key(&tree, "sidebar").expect("sidebar");
+        let keys: Vec<&str> = inner.children.iter().filter_map(|child| child.key_ref()).collect();
+        let settings = keys.iter().position(|key| *key == "voice-settings-button").expect("settings button");
+        let heading = keys.iter().position(|key| *key == "sidebar-heading").expect("sessions heading");
+        assert!(settings < heading);
+        assert!(find_key(inner, "voice-settings-button").is_some());
     }
 
     #[test]
