@@ -47,9 +47,12 @@ mod voice_audio;
 mod voice_bedrock;
 mod voice_call;
 mod voice_cues;
+mod voice_log;
 mod voice_options;
 mod voice_realtime;
+mod voice_sessions;
 mod voice_wake;
+mod voice_watch;
 mod workspace;
 
 use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};

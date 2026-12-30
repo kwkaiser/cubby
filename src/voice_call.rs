@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use opencode_feature_dictation::DictationHost as _;
 use opencode_kit::client::{Prompt, VoiceSessionRequest, VoiceTransport, VoiceTransportInput, Write};
-use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
+use opencode_kit::model::{CompactionStatus, Message, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
 use rune::{Cursor, El, Key, KeyEvent, SecretInput, Tx, col, el, icon, row, secret_input, text};
@@ -21,14 +21,19 @@ use crate::voice_audio::{AudioEngine, AudioEvent, CHUNK_MS, InputDevice, SAMPLE_
 use crate::voice_bedrock;
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL, ProviderModel};
+use crate::voice_log;
 use crate::voice_realtime::{AudioItem, RealtimeClient, RealtimeCommand as Command, RealtimeEndpoint, RealtimeEvent as Event, ToolDef};
+use crate::voice_sessions::{self, Target};
 use crate::voice_wake::{self, Listener, Mode as WakeMode};
+use crate::voice_watch;
 
 const TICK: Duration = Duration::from_millis(25);
 const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
 const VOICE_HOLD: Duration = Duration::from_millis(800);
 const DELEGATE_WAIT: Duration = Duration::from_millis(1000);
+const LOAD_WAIT: Duration = Duration::from_secs(8);
+const UPDATE_QUIET: Duration = Duration::from_secs(1);
 const PREROLL_CHUNKS: usize = (300 / CHUNK_MS) as usize;
 pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
 pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
@@ -321,11 +326,11 @@ enum Status { Connecting, Live, Ended, Error }
 
 fn active_status(status: Status) -> bool { matches!(status, Status::Connecting | Status::Live) }
 
-struct Pending {
-    session: String,
+struct DeferredRead {
     call_id: String,
-    baseline: usize,
-    waiting_notified: bool,
+    session: String,
+    part: usize,
+    due: Instant,
 }
 
 struct DeferredDelegate {
@@ -359,14 +364,16 @@ impl Role {
 struct Entry {
     role: Role,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<i64>,
 }
 
 impl Entry {
     fn from_line(line: &str) -> Option<Self> {
         if let Some(text) = line.strip_prefix("user: ") {
-            return Some(Self { role: Role::You, text: text.to_owned() });
+            return Some(Self { role: Role::You, text: text.to_owned(), at: None });
         }
-        line.strip_prefix("assistant: ").map(|text| Self { role: Role::Assistant, text: text.to_owned() })
+        line.strip_prefix("assistant: ").map(|text| Self { role: Role::Assistant, text: text.to_owned(), at: None })
     }
 }
 
@@ -582,8 +589,9 @@ struct Call {
     transcript_delta: Vec<String>,
     screen: Screen,
     handoffs: crate::voice::Handoffs,
-    pending: Vec<Pending>,
+    sent: BTreeMap<String, String>,
     deferred: Vec<DeferredDelegate>,
+    reads: Vec<DeferredRead>,
     delegated: bool,
     spoke: bool,
     user_activity: Option<Instant>,
@@ -613,6 +621,7 @@ pub struct State {
     setup: Option<Setup>,
     call: Option<Call>,
     transcripts: Transcripts,
+    pub(crate) watch: voice_watch::Watch,
     wake: voice_wake::State,
     pub(crate) models: Vec<ProviderModel>,
     models_rx: Option<Receiver<Result<Vec<ProviderModel>, String>>>,
@@ -939,7 +948,7 @@ fn start_with_endpoint(
                 cues: None, cue_next: None, last_connecting: None,
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-                screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(), delegated: false, spoke: false,
+                screen: Default::default(), handoffs: Default::default(), sent: Default::default(), deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false,
                 user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
             }, tx);
             tx.instant();
@@ -956,7 +965,7 @@ fn start_with_endpoint(
         cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-        screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(), delegated: false, spoke: false,
+        screen: Default::default(), handoffs: Default::default(), sent: Default::default(), deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false,
         user_activity: None, instructions, gate: MicGate::new(barge_in), deliveries: Deliveries::default(),
     };
     begin_connecting_cues(&mut call, Instant::now());
@@ -969,7 +978,9 @@ fn begin(s: &mut App, mut call: Call, tx: &mut Tx) {
     if call.session.is_none() {
         call.session = s.active.clone();
     }
+    voice_log::write(s, call.session.as_deref(), "call", json!({"status": format!("{:?}", call.status), "error": call.error}));
     s.voice_call.call = Some(call);
+    s.fetch_archived();
     s.open_panel(Panel::Voice, tx);
 }
 
@@ -1044,6 +1055,8 @@ fn end_call(s: &mut App, tx: &mut Tx) {
         if active_status(call.status) {
             call.status = Status::Ended;
         }
+        let session = call.session.clone();
+        voice_log::write(s, session.as_deref(), "call", json!({"status": "Ended"}));
         tx.instant();
     }
 }
@@ -1069,6 +1082,8 @@ pub fn close_on_session_switch(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn forget_session(s: &mut App, id: &str) {
+    s.voice_call.watch.forget(id);
+    voice_log::forget(s, id);
     if s.voice_call.transcripts.forget(id) {
         save_transcripts(s);
     }
@@ -1139,17 +1154,18 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn session_title(s: &App, id: &str) -> String {
-    s.session(id).map(|info| info.title.to_string()).unwrap_or_else(|| "New session".into())
-}
-
 fn context_summary(s: &App, session: Option<&str>) -> String {
     let project = Path::new(&s.directory).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or(&s.directory);
-    let Some(id) = session else { return format!("New session draft in project \"{project}\"."); };
-    let mut summary = format!("Session \"{}\" in project \"{project}\".", session_title(s, id));
-    if s.pending.iter().any(|p| p.session() == id) {
-        summary.push_str(" Waiting on user input in the app.");
-    }
+    let Some(id) = session else { return format!("New session draft in project \"{project}\". You are the session attached to the voice call."); };
+    let title = voice_sessions::name(s, id);
+    let mut summary = match s.active.as_deref() {
+        Some(active) if active != id => {
+            let attached = voice_sessions::name(s, active);
+            format!("You are session \"{title}\". The voice call is attached to a different session, \"{attached}\"; the user asked for this to go to you.")
+        }
+        _ => format!("You are session \"{title}\" in project \"{project}\", the session attached to the voice call."),
+    };
+    if voice_sessions::waiting(s, id) { summary.push_str(" Waiting on user input in the app."); }
     summary
 }
 
@@ -1161,72 +1177,121 @@ fn compaction_mark(t: Option<&Transcript>) -> Option<String> {
 }
 
 fn instructions(s: &App) -> String {
-    let context = s.active.as_deref().map(|id| format!("Active session: {} ({}), {}.", session_title(s, id), id,
-        if s.pending.iter().any(|p| p.session() == id) { "waiting for input" } else if s.busy.contains(id) { "working" } else { "idle" }))
-        .unwrap_or_else(|| "No active session; a new session will be created when work is delegated.".into());
+    let attached = s.active.as_deref().map(|id| format!("The session attached to this call is \"{}\".", voice_sessions::name(s, id)))
+        .unwrap_or_else(|| "No session is attached to this call yet. Delegating without naming a session starts a new one and attaches it.".into());
     let sleep = format!("If the user says \"{}\", they are ending the call: do not reply and do not delegate. ", voice_wake::SLEEP_WORD);
-    format!("You are the user's voice assistant and interpreter. The coding session is your own assistant: it does research and work, and you do the talking. Your default is to just talk with the user. Speak naturally in one to three short sentences. Do not speak markdown, code, paths, or IDs.\n\
-Call delegate only when the user asks for something to be researched or investigated, asks for an action, or says to tell or ask the session something, including asking you to try an earlier request again. Then do it straight away, without asking for confirmation.\n\
-Never call delegate for greetings, mic checks, thanks, small talk, thinking aloud, a problem they only describe, unfinished or unclear speech, or anything you can answer yourself. If you did not understand, ask a short question. If you are not sure they want work done, ask them.\n\
-Examples: \"Testing, one two three\" means say you can hear them. \"The export button does nothing\" means talk about it and ask if they want it looked into. A following \"yes, look into it\" means delegate. \"Ask the session which version we use\" means delegate.\n\
+    format!("You are the user's voice agent in Cubby, an app that runs many coding sessions. Your default is to just talk with the user. Speak naturally in one to three short sentences. Do not speak markdown, code, paths, or IDs.\n\
+\n\
+WHO IS WHO\n\
+You, the voice agent, are not a coding session. You talk with the user, look things up across sessions and pass messages to them.\n\
+Coding sessions are separate agents that do research and work. There are usually several, open and archived, each with its own name, conversation and status.\n\
+{attached} That is only where requests go when the user names no other session. It is not you, it is not the only session, and what it says tells you nothing about which other sessions exist or how they are doing.\n\
+\"This session\", \"the current session\" and \"the session\" mean the attached one. A name, a topic, \"that other session\" or \"the one we started\" means a different one. After you discuss a session, \"it\" and \"that session\" mean the one you just discussed.\n\
+\n\
+LOOKING THINGS UP\n\
+You can see every session yourself. Use list_sessions to find out which sessions exist or to find one by topic, and read_session for the status, progress or result of any session. Do this straight away, without delegating and without asking first, even if the user says to have a session list or check on sessions.\n\
+Never say that you can only see one session, or that a session does not exist, unless list_sessions has just shown it. Speech recognition garbles names, so look for the closest fit. Status changes, so look again each time the user asks. These tools only know about sessions. Questions about anything else you would have to check, such as code, tests, files or pull requests, are work to delegate. Say which session you are talking about, and give the actual result, not just that it is finished.\n\
+\n\
+DELEGATING\n\
+Call delegate only when the user asks for something to be researched or investigated, asks for an action, or says to tell or ask a session something, including asking you to try an earlier request again. Then do it straight away, without asking for confirmation. Set session when they mean one other than the attached session. To start a new session, delegate that request to the attached session.\n\
+Never call delegate for greetings, mic checks, thanks, small talk, thinking aloud, a problem they only describe, unfinished or unclear speech, or anything you can answer yourself or look up. If you did not understand, ask a short question. If you are not sure they want work done, ask them.\n\
+Examples: \"Testing, one two three\" means say you can hear them. \"The export button does nothing\" means talk about it and ask if they want it looked into. A following \"yes, look into it\" means delegate. \"Ask the session which version we use\" means delegate. \"What sessions do we have\" means list_sessions. \"Tell the current session to list all sessions\" also means list_sessions, because you can do that yourself. \"How is the billing one doing\" means read_session for billing. \"Tell the billing session to add tests\" means delegate with session set to billing. \"Check whether we have any open pull requests\" means delegate, because it asks about pull requests and not sessions.\n\
 Write the instruction so it stands alone, with the relevant details said earlier in the call, and add no work the user did not ask for. Call delegate once per request, after they have clearly finished speaking. If delegate reports that the user is still speaking, wait, then call it again with the complete request.\n\
-After delegating, say briefly that it was sent; never claim work is done until a [Session update] reports it. [Session update] messages come from the app, not the user: pass the news on and never delegate because of one. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {sleep}{context}")
+After delegating, say briefly which session it was sent to. Sent does not mean answered: never claim an answer or finished work until a [Session update] or read_session shows it.\n\
+\n\
+SESSION UPDATES\n\
+[Session update] messages come from the app, not the user. They arrive when a session you messaged, or one started for the user, finishes, fails or needs input. Tell the user the news and the result without being asked, and never delegate because of one.\n\
+\n\
+Ignore side chatter not addressed to you. Do not speak until the user speaks or a [Session update] arrives. {sleep}")
 }
 
 fn tools() -> Vec<ToolDef> {
     vec![
-        ToolDef { name: "delegate".into(), description: "Hand work to the coding session. Only use when the user asked for research, investigation or an action, or said to tell or ask the session something. Never for greetings, mic checks, small talk, thinking aloud, descriptions without a request, unclear speech, or [Session update] messages.".into(), parameters: json!({
-            "type":"object", "properties":{"instruction":{"type":"string","description":"What the user asked for, as a self-contained request with relevant details from the call. Nothing they did not ask for."}},
+        ToolDef { name: "delegate".into(), description: "Send a message to a coding session, which does the work. Only use when the user asked for research, investigation or an action, or said to tell or ask a session something. Never for listing or checking on sessions, greetings, mic checks, small talk, thinking aloud, descriptions without a request, unclear speech, or [Session update] messages.".into(), parameters: json!({
+            "type":"object", "properties":{
+                "instruction":{"type":"string","description":"What the user asked for, as a self-contained request with relevant details from the call. Nothing they did not ask for."},
+                "session":{"type":"string","description":"Name of the session to send it to, when the user means one other than the attached session. Leave out for the attached session."}
+            },
             "required":["instruction"], "additionalProperties":false
         }) },
-        ToolDef { name: "read_session".into(), description: "Read the current coding session's status and latest reply, to answer the user's questions. It starts no work.".into(), parameters: json!({
-            "type":"object", "properties":{"session_id":{"type":"string"}}, "additionalProperties":false
+        ToolDef { name: "list_sessions".into(), description: "List all coding sessions, open and archived, with their names and status, or find sessions by name or topic. You run this yourself; it starts no work.".into(), parameters: json!({
+            "type":"object", "properties":{"query":{"type":"string","description":"Name or topic to look for. Leave out to list every session."}}, "additionalProperties":false
+        }) },
+        ToolDef { name: "read_session".into(), description: "Read any coding session's status and latest reply, to answer questions about its progress or result. You run this yourself; it starts no work.".into(), parameters: json!({
+            "type":"object", "properties":{
+                "session":{"type":"string","description":"Name or topic of the session. Leave out for the attached session."},
+                "part":{"type":"integer","description":"Which part of a long reply to read. Defaults to 1."}
+            }, "additionalProperties":false
         }) },
     ]
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DelegateArgs { instruction: String }
+struct DelegateArgs {
+    instruction: String,
+    session: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadArgs { session_id: Option<String> }
+struct ListArgs { query: Option<String> }
 
-fn assistant_count(t: Option<&Transcript>) -> usize {
-    t.map_or(0, |t| t.messages.iter().filter(|m| matches!(m, Message::Assistant(_))).count())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    #[serde(alias = "session_id")]
+    session: Option<String>,
+    part: Option<Value>,
 }
 
-fn last_assistant_since(t: Option<&Transcript>, baseline: usize) -> Option<String> {
-    let t = t?;
-    t.messages.iter().filter_map(|message| match message { Message::Assistant(a) => Some(a), _ => None })
-        .skip(baseline).filter_map(|a| {
-        let parts: Vec<_> = a.parts.iter().filter_map(|p| match p {
-            Part::Text { text } => Some(text.as_cow().into_owned()),
-            _ => None,
-        }).collect();
-        let joined = parts.join("\n");
-        (!joined.trim().is_empty()).then_some(joined)
-    }).last()
-}
-
-fn last_assistant(t: Option<&Transcript>) -> Option<String> { last_assistant_since(t, 0) }
-
-fn truncated(text: &str) -> String { text.chars().take(1000).collect() }
-
-fn read_session(s: &mut App, id: Option<&str>) -> Value {
-    let Some(id) = id.map(str::to_owned).or_else(|| s.active.clone()) else { return json!({"status":"no active session"}) };
-    if s.session(&id).is_none() && s.active.as_deref() != Some(id.as_str()) {
-        return json!({"error":"session not found"});
+impl ReadArgs {
+    fn part(&self) -> usize {
+        let part = self.part.as_ref().and_then(|part| part.as_f64().or_else(|| part.as_str()?.trim().parse().ok()));
+        part.map_or(1, |part| part.max(1.0) as usize)
     }
+}
+
+fn find_session(s: &App, wanted: Option<&str>) -> Result<Option<String>, Value> {
+    match voice_sessions::resolve(s, wanted) {
+        Target::Attached => Ok(s.active.clone()),
+        Target::Session(id) => Ok(Some(id)),
+        Target::Unsure(ids) => Err(voice_sessions::unsure(s, wanted.unwrap_or_default(), &ids)),
+        Target::Missing => Err(voice_sessions::missing(s, wanted.unwrap_or_default())),
+    }
+}
+
+fn read_session(s: &mut App, call: &mut Call, call_id: &str, args: &ReadArgs, now: Instant) -> Option<Value> {
+    let id = match find_session(s, args.session.as_deref()) {
+        Ok(Some(id)) => id,
+        Ok(None) => return Some(json!({"status":"no session is attached yet", "note":"Other sessions may exist; use list_sessions."})),
+        Err(unclear) => return Some(unclear),
+    };
     if !s.transcripts.contains_key(&id) {
-        if s.link().is_none() { return json!({"error":"OpenCode is not connected"}); }
+        if s.link().is_none() { return Some(json!({"error":"OpenCode is not connected"})); }
         s.request_session(&id);
-        return json!({"error":"session is loading; try again shortly"});
+        call.reads.push(DeferredRead { call_id: call_id.into(), session: id, part: args.part(), due: now + LOAD_WAIT });
+        return None;
     }
-    let pending = s.pending.iter().filter(|p| p.session() == id.as_str()).count();
-    json!({"id":id, "title":session_title(s, &id), "busy":s.busy.contains(&id), "waiting":pending > 0,
-        "pending_requests":pending, "last_assistant":last_assistant(s.transcripts.get(&id)).map(|v| truncated(&v))})
+    s.voice_call.watch.told(&id);
+    Some(voice_sessions::read(s, &id, args.part()))
+}
+
+fn flush_reads(s: &mut App, call: &mut Call, now: Instant) {
+    for read in std::mem::take(&mut call.reads) {
+        let loaded = s.transcripts.contains_key(&read.session);
+        if !loaded && now < read.due && s.pending_sessions.contains(&read.session) {
+            call.reads.push(read);
+            continue;
+        }
+        let mut result = voice_sessions::read(s, &read.session, read.part);
+        if loaded {
+            s.voice_call.watch.told(&read.session);
+        } else {
+            result["note"] = "Its conversation couldn't be loaded, so only the status is known. Tell the user that.".into();
+        }
+        finish_tool(s, call, read.call_id, result);
+    }
 }
 
 fn append_text(existing: &mut String, addition: &str) {
@@ -1267,25 +1332,27 @@ fn finalize_assistant(call: &mut Call) {
     call.new_assistant = true;
 }
 
-fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: &mut Tx) -> Value {
-    let instruction = instruction.trim();
+fn delegate(s: &mut App, call: &mut Call, call_id: &str, args: &DelegateArgs, tx: &mut Tx) -> Value {
+    let instruction = args.instruction.trim();
     if instruction.is_empty() { return json!({"error":"instruction is required"}); }
-    if let Some(pending) = call.pending.iter().find(|p| p.call_id == call_id) {
-        return json!({"status":"sent", "session":session_title(s, &pending.session)});
-    }
+    if let Some(session) = call.sent.get(call_id) { return sent(s, session); }
     if s.link().is_none() { return json!({"error":"OpenCode is not connected"}); }
-    if let Some(id) = s.active.clone() && !s.transcripts.contains_key(&id) {
-        s.request_session(&id);
-        return json!({"error":"session is loading; try again shortly"});
+    let named = match find_session(s, args.session.as_deref()) {
+        Ok(named) => named,
+        Err(unclear) => return unclear,
+    };
+    if let Some(id) = &named && !s.transcripts.contains_key(id) {
+        s.request_session(id);
+        return json!({"error":"That session's conversation didn't load, so nothing was sent. Tell the user, and try again when they ask."});
     }
     let mid = opencode_kit::client::message_id();
     let sel = s.selection();
     let variant = s.pickers.resolve_variant_ref(&sel.agent, &sel.model.provider, &sel.model.id, &sel.model.variant, sel.effort, || false).to_owned();
-    let active = s.active.clone();
-    let target = active.clone().unwrap_or_else(opencode_kit::client::session_id);
+    let attached = named == s.active;
+    let target = named.clone().unwrap_or_else(opencode_kit::client::session_id);
     let compaction = compaction_mark(s.transcripts.get(&target));
     let header = call.handoffs.header(&target, compaction.as_deref(), Instant::now());
-    let context = context_summary(s, active.as_deref());
+    let context = context_summary(s, named.as_deref());
     let framed = crate::voice::format_handoff(&crate::voice::Handoff {
         instruction,
         transcript_delta: &call.transcript_delta,
@@ -1295,13 +1362,13 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
         call_log_attached: false,
     });
     let mut prompt = Prompt { id: Some(mid.clone()), text: framed, ..Prompt::default() };
-    if !sel.agent.is_empty() { prompt.agent = Some(sel.agent.clone()); }
-    if !sel.model.id.is_empty() {
+    if attached && !sel.agent.is_empty() { prompt.agent = Some(sel.agent.clone()); }
+    if attached && !sel.model.id.is_empty() {
         let mut model = sel.model.clone();
         model.variant = variant;
         prompt.model = Some(model);
     }
-    let session = match active {
+    let session = match named {
         Some(session) => {
             if s.is_archived(&session) { s.restore_session(&session, tx); }
             s.write(Write::Send { session: session.clone(), prompt: prompt.clone() });
@@ -1317,14 +1384,14 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
             target
         }
     };
-    let baseline = assistant_count(s.transcripts.get(&session));
     if let Some(t) = s.transcripts.get_mut(&session) {
         t.messages.push(Message::User { id: mid, text: prompt.text.into() });
         s.note_transcript_changed(&session);
     }
     s.set_busy(&session, true);
-    call.pending.push(Pending { session: session.clone(), call_id: call_id.into(), baseline, waiting_notified: false });
-    if call.session.as_deref() != Some(session.as_str()) {
+    s.voice_call.watch.sent(&session);
+    call.sent.insert(call_id.into(), session.clone());
+    if attached && call.session.as_deref() != Some(session.as_str()) {
         let mut migrated = false;
         for entry in call.transcript_delta.iter().filter_map(|line| Entry::from_line(line)) {
             s.voice_call.transcripts.append(&session, entry);
@@ -1339,13 +1406,23 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
     call.assistant_framing = None;
     call.delegated = true;
     tx.instant();
-    json!({"status":"sent", "session":session_title(s, &session)})
+    sent(s, &session)
+}
+
+fn sent(s: &App, session: &str) -> Value {
+    json!({
+        "status": "sent",
+        "sent_to": voice_sessions::name(s, session),
+        "attached_to_this_call": s.active.as_deref() == Some(session),
+        "note": "It was only sent. There is no answer yet; a [Session update] will bring it.",
+    })
 }
 
 fn tool_call(s: &mut App, call: &mut Call, call_id: String, name: &str, arguments: &str, now: Instant, tx: &mut Tx) {
+    voice_log::write(s, call.session.as_deref(), "tool", json!({"id": call_id, "name": name, "arguments": arguments}));
     if name == "delegate" {
         if serde_json::from_str::<DelegateArgs>(arguments).is_err() {
-            finish_tool(call, call_id, json!({"error":"invalid delegate arguments"}));
+            finish_tool(s, call, call_id, json!({"error":"invalid delegate arguments"}));
             return;
         }
         let due = call.user_activity.map_or(now + DELEGATE_WAIT, |at| (at + DELEGATE_WAIT).max(now));
@@ -1353,38 +1430,48 @@ fn tool_call(s: &mut App, call: &mut Call, call_id: String, name: &str, argument
         call.deferred.push(DeferredDelegate { call_id, arguments: arguments.to_owned(), due, spoke: call.spoke, repeat });
         return;
     }
-    let result = execute_tool(s, call, &call_id, name, arguments, tx);
-    finish_tool(call, call_id, result);
+    if let Some(result) = execute_tool(s, call, &call_id, name, arguments, now, tx) { finish_tool(s, call, call_id, result); }
 }
 
-fn execute_tool(s: &mut App, call: &mut Call, call_id: &str, name: &str, arguments: &str, tx: &mut Tx) -> Value {
-    match name {
+fn execute_tool(s: &mut App, call: &mut Call, call_id: &str, name: &str, arguments: &str, now: Instant, tx: &mut Tx) -> Option<Value> {
+    Some(match name {
         "delegate" => match serde_json::from_str::<DelegateArgs>(arguments) {
-            Ok(args) => delegate(s, call, call_id, &args.instruction, tx),
+            Ok(args) => delegate(s, call, call_id, &args, tx),
             Err(_) => json!({"error":"invalid delegate arguments"}),
         },
+        "list_sessions" => match serde_json::from_str::<ListArgs>(arguments) {
+            Ok(args) => voice_sessions::list(s, args.query.as_deref()),
+            Err(_) => json!({"error":"invalid list_sessions arguments"}),
+        },
         "read_session" => match serde_json::from_str::<ReadArgs>(arguments) {
-            Ok(args) => read_session(s, args.session_id.as_deref()),
+            Ok(args) => return read_session(s, call, call_id, &args, now),
             Err(_) => json!({"error":"invalid read_session arguments"}),
         },
         _ => json!({"error":"unknown tool"}),
-    }
+    })
 }
 
-fn finish_tool(call: &Call, call_id: String, result: Value) {
-    if let Some(client) = &call.client {
-        client.send(Command::FunctionOutput { call_id, output: result.to_string() });
-        client.send(Command::CreateResponse);
-    }
+fn tool_output(s: &App, call: &Call, call_id: String, result: &Value) {
+    voice_log::write(s, call.session.as_deref(), "tool_result", json!({"id": call_id, "result": result}));
+    if let Some(client) = &call.client { client.send(Command::FunctionOutput { call_id, output: result.to_string() }); }
 }
 
-fn cancel_deferred(call: &mut Call) {
-    let cancelled = std::mem::take(&mut call.deferred);
-    let Some(client) = &call.client else { return };
-    for deferred in cancelled {
+fn finish_tool(s: &App, call: &Call, call_id: String, result: Value) {
+    tool_output(s, call, call_id, &result);
+    if let Some(client) = &call.client { client.send(Command::CreateResponse); }
+}
+
+fn cancel_deferred(s: &App, call: &mut Call) {
+    for deferred in std::mem::take(&mut call.deferred) {
         let output = json!({"status":"deferred","reason":"The user is still speaking. Wait for them to finish, then call delegate again with their complete request."});
-        client.send(Command::FunctionOutput { call_id: deferred.call_id, output: output.to_string() });
+        tool_output(s, call, deferred.call_id, &output);
     }
+}
+
+fn loading_target(s: &App, arguments: &str) -> Option<String> {
+    let args: DelegateArgs = serde_json::from_str(arguments).ok()?;
+    s.link()?;
+    find_session(s, args.session.as_deref()).ok()?.filter(|id| !s.transcripts.contains_key(id))
 }
 
 fn flush_deferred(s: &mut App, call: &mut Call, now: Instant, tx: &mut Tx) {
@@ -1396,53 +1483,41 @@ fn flush_deferred(s: &mut App, call: &mut Call, now: Instant, tx: &mut Tx) {
     call.deferred = waiting;
     for deferred in due {
         let refused = call.delegated && deferred.repeat;
+        if !refused && now < deferred.due + LOAD_WAIT && let Some(id) = loading_target(s, &deferred.arguments) {
+            s.request_session(&id);
+            call.deferred.push(deferred);
+            continue;
+        }
         let result = if refused {
             json!({"status":"not_sent","reason":"The user has said nothing since the last request was sent. Do not call delegate again for it. If they also asked for something that was not in that request, tell them it was not sent and ask them to repeat it. Otherwise carry on talking with the user."})
         } else {
-            execute_tool(s, call, &deferred.call_id, "delegate", &deferred.arguments, tx)
+            match execute_tool(s, call, &deferred.call_id, "delegate", &deferred.arguments, now, tx) {
+                Some(result) => result,
+                None => continue,
+            }
         };
         if !refused || !deferred.spoke {
-            finish_tool(call, deferred.call_id, result);
-        } else if let Some(client) = &call.client {
-            client.send(Command::FunctionOutput { call_id: deferred.call_id, output: result.to_string() });
+            finish_tool(s, call, deferred.call_id, result);
+        } else {
+            tool_output(s, call, deferred.call_id, &result);
         }
     }
 }
 
-fn delegation_result(s: &App, pending: &Pending) -> Option<String> {
-    if s.busy.contains(&pending.session) || s.pending.iter().any(|p| p.session() == pending.session) {
-        return None;
-    }
-    last_assistant_since(s.transcripts.get(&pending.session), pending.baseline)
-}
-
-fn notify_pending(s: &App, call: &mut Call) {
+fn notify(s: &mut App, call: &Call, now: Instant) {
     let Some(client) = &call.client else { return };
-    let mut completed = Vec::new();
-    let mut notified: Vec<String> = call.pending.iter().filter(|p| p.waiting_notified).map(|p| p.session.clone()).collect();
-    for pending in &mut call.pending {
-        let session = &pending.session;
-        let waiting = s.pending.iter().any(|p| p.session() == session);
-        if waiting && !pending.waiting_notified {
-            if !notified.contains(session) {
-                client.send(Command::Context(format!("[Session update] {} is waiting for the user's input or permission. Tell the user briefly.", session_title(s, session))));
-                client.send(Command::CreateResponse);
-                notified.push(session.clone());
-            }
-            pending.waiting_notified = true;
-        }
-        if let Some(reply) = delegation_result(s, pending) && !completed.contains(session) {
-            client.send(Command::Context(format!("[Session update] {} replied: {}. Speak a brief summary without markdown, code, paths or IDs.", session_title(s, session), truncated(&reply))));
-            client.send(Command::CreateResponse);
-            completed.push(session.clone());
-        }
-    }
-    call.pending.retain(|p| !completed.contains(&p.session) && (s.transcripts.contains_key(&p.session) || s.session(&p.session).is_some()));
+    let talking = call.speaking || call.gate.responding || call.playing() || call.user_activity.is_some_and(|at| now < at + UPDATE_QUIET);
+    if call.status != Status::Live || talking || !call.deferred.is_empty() || !call.reads.is_empty() { return; }
+    let Some(update) = voice_watch::take_update(s) else { return };
+    voice_log::write(s, call.session.as_deref(), "update", json!({"text": update}));
+    client.send(Command::Context(update));
+    client.send(Command::CreateResponse);
 }
 
 fn record_entry(s: &mut App, call: &Call, role: Role, text: &str) {
     let Some(session) = call.session.as_deref() else { return };
-    s.voice_call.transcripts.append(session, Entry { role, text: text.to_owned() });
+    let at = s.now_ms();
+    s.voice_call.transcripts.append(session, Entry { role, text: text.to_owned(), at: Some(at) });
     save_transcripts(s);
 }
 
@@ -1457,6 +1532,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     changed |= poll_input_devices(s, tx);
     changed |= poll_pending_start(s, tx);
     changed |= poll_call(s, tx);
+    if !s.voice_call.active() && voice_watch::collect(s, Instant::now(), false) { tx.wake_after(Duration::from_millis(500)); }
     if !s.headless { changed |= sync_wake(s, launch_wake); }
     changed
 }
@@ -1508,7 +1584,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => {
                 call.user_activity = Some(now);
-                cancel_deferred(&mut call);
+                cancel_deferred(s, &mut call);
                 if !call.assistant_done && !call.assistant.trim().is_empty() {
                     record_entry(s, &call, Role::Assistant, &call.assistant);
                 }
@@ -1593,16 +1669,19 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
         stop(&mut call);
         call.status = status;
         call.error = (!error.is_empty()).then_some(error);
+        voice_log::write(s, call.session.as_deref(), "call", json!({"status": format!("{status:?}"), "error": call.error}));
         changed = true;
     } else {
         poll_cues(&mut call, Instant::now());
         flush_deferred(s, &mut call, Instant::now(), tx);
+        flush_reads(s, &mut call, Instant::now());
         let current = instructions(s);
         if current != call.instructions {
             if let Some(client) = &call.client { client.send(Command::UpdateInstructions(current.clone())); }
             call.instructions = current;
         }
-        notify_pending(s, &mut call);
+        voice_watch::collect(s, now, true);
+        notify(s, &call, now);
         tx.wake_after(TICK);
     }
     s.voice_call.call = Some(call);
@@ -1696,7 +1775,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
                 .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap())
                 .child(wake_control(s, p));
         }
-        let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
+        let title = s.active.as_deref().map(|id| voice_sessions::name(s, id)).unwrap_or_else(|| "New session".into());
         let head = col().key("voice-head").w_full().gap(8.0).px(16.0).pt(12.0).pb(12.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
             .child(row().key("voice-head-row").w_full().gap(8.0).center_y()
@@ -1716,7 +1795,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
         Status::Ended => ("Ended", p.muted),
         Status::Error => ("Error", p.danger),
     };
-    let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
+    let title = s.active.as_deref().map(|id| voice_sessions::name(s, id)).unwrap_or_else(|| "New session".into());
     let mut head = col().key("voice-head").w_full().gap(8.0).px(16.0).pt(12.0).pb(12.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(row().key("voice-head-row").w_full().gap(8.0).center_y()
@@ -1926,7 +2005,7 @@ mod tests {
             error: None, session: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(), delegated: false, spoke: false,
+            screen: Default::default(), handoffs: Default::default(), sent: Default::default(), deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false,
             user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
@@ -1968,8 +2047,8 @@ mod tests {
                     cues: Some(cues), cue_next: None, last_connecting: None, muted: false,
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
-                    transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), pending: Vec::new(),
-                    deferred: Vec::new(), delegated: false, spoke: false, user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
+                    transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), sent: Default::default(),
+                    deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false, user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
                 },
                 events: event_tx,
                 audio: audio_tx,
@@ -2587,49 +2666,132 @@ mod tests {
         assert!(serde_json::from_str::<ReadArgs>("{}").is_ok());
     }
 
-    #[test]
-    fn read_session_loads_missing_transcript_without_reporting_idle() {
-        let mut s = crate::testing::app_with(&["ses_a"]);
-        s.active = Some("ses_a".into());
-        assert_eq!(read_session(&mut s, None)["error"], "OpenCode is not connected");
+    fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: &mut Tx) -> Value {
+        super::delegate(s, call, call_id, &DelegateArgs { instruction: instruction.into(), session: None }, tx)
+    }
+
+    fn connected(ids: &[&str]) -> App {
+        let mut s = crate::testing::app_with(ids);
+        s.sessions_loaded = true;
         crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
-        assert_eq!(read_session(&mut s, None)["error"], "session is loading; try again shortly");
-        assert!(s.pending_sessions.contains("ses_a"));
+        s.active = Some(ids[0].into());
+        s.transcripts.insert(ids[0].into(), Transcript::new(ids[0].into(), Vec::new()));
+        s
+    }
+
+    fn answered(id: &str, text: &str) -> Transcript {
+        Transcript::new(id.into(), opencode_kit::model::parse_messages(&json!({"data": [
+            {"id":"u", "type":"user", "time":{"created":1}, "text":"Go"},
+            {"id":"a", "type":"assistant", "time":{"created":2, "completed":3}, "content":[{"type":"text","text":text}]}
+        ]})))
+    }
+
+    fn outputs(sent: &Receiver<Command>) -> Vec<Value> {
+        sent.try_iter().filter_map(|command| match command {
+            Command::FunctionOutput { output, .. } => serde_json::from_str(&output).ok(),
+            _ => None,
+        }).collect()
+    }
+
+    fn use_tool(events: &std::sync::mpsc::Sender<Event>, call_id: &str, name: &str, arguments: Value) {
+        events.send(Event::FunctionCall { call_id: call_id.into(), name: name.into(), arguments: arguments.to_string() }).unwrap();
     }
 
     #[test]
-    fn assistant_replies_respect_the_delegation_baseline() {
-        let messages = opencode_kit::model::parse_messages(&json!({"data": [
-            {"id":"a", "type":"assistant", "time":{"created":1}, "content":[{"type":"text","text":"Old reply"}]},
-            {"id":"b", "type":"assistant", "time":{"created":2}, "content":[]}
-        ]}));
-        let mut transcript = Transcript::new("ses_a".into(), messages);
-        assert_eq!(assistant_count(Some(&transcript)), 2);
-        assert_eq!(last_assistant_since(Some(&transcript), 1), None);
-        transcript.messages.extend(opencode_kit::model::parse_messages(&json!({"data": [
-            {"id":"c", "type":"assistant", "time":{"created":3}, "content":[{"type":"text","text":"New reply"}]}
-        ]})));
-        assert_eq!(last_assistant_since(Some(&transcript), 2).as_deref(), Some("New reply"));
+    fn voice_agent_lists_and_reads_sessions_that_are_not_attached() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let mut s = connected(&["ses_a", "ses_b"]);
+        s.sessions[1].title = "Wake word change".into();
+        let (events, _audio, _log) = Harness::new(Status::Live, Some(client)).install(&mut s);
+        let mut tx = Tx::default();
+        use_tool(&events, "call_1", "list_sessions", json!({}));
+        poll(&mut s, &mut tx);
+        let listed = &outputs(&sent)[0];
+        assert_eq!(listed["open_count"], 2);
+        assert_eq!(listed["sessions"][1]["name"], "Wake word change");
+        use_tool(&events, "call_2", "read_session", json!({"session": "the wake word session"}));
+        poll(&mut s, &mut tx);
+        assert!(outputs(&sent).is_empty());
+        assert!(s.pending_sessions.contains("ses_b"));
+        s.transcripts.insert("ses_b".into(), answered("ses_b", "It now says hammer"));
+        poll(&mut s, &mut tx);
+        let read = &outputs(&sent)[0];
+        assert_eq!((read["latest_reply"].as_str(), read["attached_to_this_call"].as_bool()), (Some("It now says hammer"), Some(false)));
+        assert_eq!(s.active.as_deref(), Some("ses_a"));
     }
 
     #[test]
-    fn completion_waits_for_session_to_finish_and_not_be_waiting() {
-        let mut s = crate::testing::app_with(&["ses_a"]);
-        let messages = opencode_kit::model::parse_messages(&json!({"data": [
-            {"id":"a", "type":"assistant", "time":{"created":1}, "content":[{"type":"text","text":"Done"}]}
-        ]}));
-        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), messages));
-        let pending = Pending { session: "ses_a".into(), call_id: "call_1".into(), baseline: 0, waiting_notified: false };
-        s.busy.insert("ses_a".into());
-        assert_eq!(delegation_result(&s, &pending), None);
-        s.busy.clear();
-        let permission = opencode_kit::model::parse_permission(&json!({"id":"per_1", "sessionID":"ses_a", "action":"bash", "resources":[], "message":"Allow?", "save":[]}));
-        s.pending.extend(permission);
-        assert_eq!(delegation_result(&s, &pending), None);
-        s.pending.clear();
-        assert_eq!(delegation_result(&s, &pending).as_deref(), Some("Done"));
-        s.transcripts.clear();
-        assert_eq!(delegation_result(&s, &pending), None);
+    fn a_read_that_never_loads_says_so() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let mut s = connected(&["ses_a", "ses_b"]);
+        let mut call = Harness::new(Status::Live, Some(client)).call;
+        let now = Instant::now();
+        assert!(read_session(&mut s, &mut call, "call_1", &ReadArgs { session: Some("ses_b".into()), part: None }, now).is_none());
+        flush_reads(&mut s, &mut call, now + LOAD_WAIT - Duration::from_millis(1));
+        assert_eq!(call.reads.len(), 1);
+        flush_reads(&mut s, &mut call, now + LOAD_WAIT);
+        assert!(outputs(&sent)[0]["note"].as_str().unwrap().contains("couldn't be loaded"));
+    }
+
+    #[test]
+    fn delegate_reaches_a_named_session_without_leaving_the_attached_one() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let mut s = connected(&["ses_a", "ses_b"]);
+        s.sessions[1].title = "Frontend tool manifest".into();
+        let mut h = Harness::new(Status::Live, Some(client));
+        h.call.session = Some("ses_a".into());
+        let (events, _audio, _log) = h.install(&mut s);
+        let mut tx = Tx::default();
+        use_tool(&events, "call_1", "delegate", json!({"instruction": "Add the risk section", "session": "front end session"}));
+        poll(&mut s, &mut tx);
+        let mut call = s.voice_call.call.take().unwrap();
+        let due = call.deferred[0].due;
+        flush_deferred(&mut s, &mut call, due, &mut tx);
+        assert_eq!(call.deferred.len(), 1);
+        s.transcripts.insert("ses_b".into(), Transcript::new("ses_b".into(), Vec::new()));
+        flush_deferred(&mut s, &mut call, due, &mut tx);
+        let output = &outputs(&sent)[0];
+        assert_eq!((output["status"].as_str(), output["sent_to"].as_str()), (Some("sent"), Some("Frontend tool manifest")));
+        assert_eq!(output["attached_to_this_call"], false);
+        assert!(s.transcripts["ses_a"].messages.is_empty());
+        assert_eq!((s.active.as_deref(), call.session.as_deref()), (Some("ses_a"), Some("ses_a")));
+        let context = handoff_body(&last_user_prompt(&s, "ses_b"))["context"].as_str().unwrap().to_owned();
+        assert!(context.starts_with("You are session \"Frontend tool manifest\"") && context.contains("attached to a different session, \"ses_a\""));
+        assert!(s.voice_call.watch.watches("ses_b"));
+    }
+
+    #[test]
+    fn delegate_sends_nothing_when_the_session_is_unclear() {
+        let mut s = connected(&["ses_a", "ses_b", "ses_c"]);
+        for info in &mut s.sessions[1..] { info.title = format!("Clean up {}", info.id).into(); }
+        let mut call = live_call();
+        for (wanted, status) in [("clean up", "unsure_which_session"), ("billing", "no_close_name")] {
+            let args = DelegateArgs { instruction: "Go on".into(), session: Some(wanted.into()) };
+            assert_eq!(super::delegate(&mut s, &mut call, "call_1", &args, &mut Tx::default())["status"], status);
+        }
+        assert!(call.sent.is_empty() && !call.delegated);
+    }
+
+    #[test]
+    fn updates_wait_for_a_pause_and_are_sent_together() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let mut s = connected(&["ses_a", "ses_b"]);
+        for id in ["ses_a", "ses_b"] {
+            s.voice_call.watch.sent(id);
+            s.transcripts.insert(id.into(), answered(id, &format!("Result of {id}")));
+        }
+        let mut h = Harness::new(Status::Live, Some(client));
+        h.call.speaking = true;
+        let _channels = h.install(&mut s);
+        let mut tx = Tx::default();
+        poll(&mut s, &mut tx);
+        assert!(!sent.try_iter().any(|command| matches!(command, Command::Context(_))));
+        s.voice_call.call.as_mut().unwrap().speaking = false;
+        poll(&mut s, &mut tx);
+        poll(&mut s, &mut tx);
+        let updates: Vec<_> = sent.try_iter().filter_map(|command| match command { Command::Context(text) => Some(text), _ => None }).collect();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].contains("Result of ses_a") && updates[0].contains("Result of ses_b"));
     }
 
     #[test]
@@ -2643,8 +2805,8 @@ mod tests {
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
         assert_eq!(s.edit.text, "keep my draft");
-        assert_eq!(read_session(&mut s, None)["busy"], true);
-        assert_eq!(call.pending.len(), 1);
+        assert_eq!(voice_sessions::read(&s, "ses_a", 1)["status"], "working");
+        assert_eq!(call.sent.len(), 1);
         assert!(matches!(&s.transcripts["ses_a"].messages[0], Message::User { text, .. } if text.with_str(crate::voice::is_delegation)));
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         assert_eq!(s.transcripts["ses_a"].messages.len(), 1);
@@ -2669,7 +2831,7 @@ mod tests {
         assert!(poll(&mut s, &mut tx));
         let call = s.voice_call.call.as_ref().unwrap();
         assert_eq!(call.deferred.len(), 1);
-        assert!(call.pending.is_empty());
+        assert!(call.sent.is_empty());
         assert!(s.transcripts["ses_a"].messages.is_empty());
         assert!(!sent.try_iter().any(|command| matches!(command, Command::FunctionOutput { .. })));
 
@@ -2677,7 +2839,7 @@ mod tests {
         assert!(poll(&mut s, &mut tx));
         let call = s.voice_call.call.as_ref().unwrap();
         assert!(call.deferred.is_empty());
-        assert!(call.pending.is_empty());
+        assert!(call.sent.is_empty());
         assert!(s.transcripts["ses_a"].messages.is_empty());
         let commands: Vec<_> = sent.try_iter().collect();
         assert!(commands.iter().any(|command| matches!(
@@ -2713,7 +2875,7 @@ mod tests {
         assert!(s.transcripts["ses_a"].messages.is_empty());
         flush_deferred(&mut s, &mut call, due, &mut tx);
         assert!(call.deferred.is_empty());
-        assert_eq!(call.pending.len(), 1);
+        assert_eq!(call.sent.len(), 1);
         assert_eq!(s.transcripts["ses_a"].messages.len(), 1);
         assert!(matches!(&s.transcripts["ses_a"].messages[0], Message::User { text, .. } if text.with_str(crate::voice::is_delegation)));
         let commands: Vec<_> = sent.try_iter().collect();
@@ -2788,7 +2950,7 @@ mod tests {
     fn instructions_keep_delegation_to_requests_for_work() {
         let s = crate::testing::app_with(&[]);
         let prompt = instructions(&s);
-        for rule in ["Your default is to just talk", "Call delegate only when", "tell or ask the session", "Never call delegate for greetings, mic checks", "never delegate because of one"] {
+        for rule in ["Your default is to just talk", "Call delegate only when", "tell or ask a session", "Never call delegate for greetings, mic checks", "never delegate because of one", "are not a coding session", "Never say that you can only see one session"] {
             assert!(prompt.contains(rule), "{rule}");
         }
         assert!(tools()[0].description.contains("Only use when the user asked"));
@@ -2804,7 +2966,7 @@ mod tests {
         let id = s.active.as_deref().unwrap();
         assert!(s.busy.contains(id));
         assert_eq!(s.edit.text, "keep my draft");
-        assert_eq!(call.pending[0].session, id);
+        assert_eq!(call.sent["call_1"], id);
     }
 
     #[test]
@@ -2864,7 +3026,7 @@ mod tests {
         Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(), delegated: false, spoke: false, user_activity: None,
+            screen: Default::default(), handoffs: Default::default(), sent: Default::default(), deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false, user_activity: None,
             instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default() }
     }
 
@@ -2980,7 +3142,7 @@ mod tests {
             status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript: entries, transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(),
-            pending: Vec::new(), deferred: Vec::new(), delegated: false, spoke: false, user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
+            sent: Default::default(), deferred: Vec::new(), reads: Vec::new(), delegated: false, spoke: false, user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
 
@@ -3210,13 +3372,13 @@ mod tests {
         let dir = crate::testing::temp_dir("voice-transcripts-file");
         let path = dir.join(TRANSCRIPTS_FILE);
         let mut transcripts = Transcripts::default();
-        transcripts.append("ses_a", Entry { role: Role::You, text: "hello".into() });
-        transcripts.append("ses_a", Entry { role: Role::Assistant, text: "hi".into() });
-        transcripts.append("ses_b", Entry { role: Role::You, text: "other".into() });
+        transcripts.append("ses_a", Entry { role: Role::You, text: "hello".into(), at: None });
+        transcripts.append("ses_a", Entry { role: Role::Assistant, text: "hi".into(), at: None });
+        transcripts.append("ses_b", Entry { role: Role::You, text: "other".into(), at: None });
         transcripts.save_to(&path).unwrap();
         let loaded = Transcripts::load_from(&path).unwrap();
         assert_eq!(loaded, transcripts);
-        assert_eq!(loaded.get("ses_a"), &[Entry { role: Role::You, text: "hello".into() }, Entry { role: Role::Assistant, text: "hi".into() }]);
+        assert_eq!(loaded.get("ses_a"), &[Entry { role: Role::You, text: "hello".into(), at: None }, Entry { role: Role::Assistant, text: "hi".into(), at: None }]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3317,8 +3479,8 @@ mod tests {
         assert!(call.transcript_delta.is_empty());
         let entries = s.voice_call.transcripts.get(&id);
         assert_eq!(entries, vec![
-            Entry { role: Role::You, text: "draft question".into() },
-            Entry { role: Role::Assistant, text: "draft answer".into() },
+            Entry { role: Role::You, text: "draft question".into(), at: None },
+            Entry { role: Role::Assistant, text: "draft answer".into(), at: None },
         ]);
         s.voice_call.call = Some(call);
         dismiss(&mut s, &mut tx);
@@ -3331,8 +3493,8 @@ mod tests {
     fn switching_sessions_ends_active_call_and_loads_new_transcript() {
         let mut s = crate::testing::app_with(&["ses_a", "ses_b"]);
         let mut tx = Tx::default();
-        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "only a".into() });
-        s.voice_call.transcripts.append("ses_b", Entry { role: Role::You, text: "only b".into() });
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "only a".into(), at: None });
+        s.voice_call.transcripts.append("ses_b", Entry { role: Role::You, text: "only b".into(), at: None });
         s.active = Some("ses_a".into());
         let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
         let _events = h.events.clone();
@@ -3364,7 +3526,7 @@ mod tests {
     fn panel_shows_saved_transcript_with_live_partial_entries() {
         let mut s = crate::testing::app_with(&["ses_a"]);
         s.active = Some("ses_a".into());
-        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into() });
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into(), at: None });
         let mut call = test_call(Status::Live, vec!["user: saved".into()]);
         call.session = Some("ses_a".into());
         call.assistant = "partial reply".into();
@@ -3636,7 +3798,7 @@ mod tests {
         let p = session_view::palette::pal(true);
         assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
         assert!(all_texts(&s).iter().any(|t| t == "Wake word: Off"));
-        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into() });
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into(), at: None });
         s.voice_call.wake.set_enabled(true);
         assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
         assert!(all_texts(&s).iter().any(|t| t == "Wake word: On"));

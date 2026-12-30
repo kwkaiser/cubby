@@ -43,6 +43,7 @@ const RECOVER_AFTER: Duration = Duration::from_secs(30);
 const RENEW_QUIET: Duration = Duration::from_secs(1);
 const CONTEXT_QUIET: Duration = Duration::from_millis(700);
 const CONTEXT_GAP: Duration = Duration::from_secs(3);
+const CONTEXT_PATIENCE: Duration = Duration::from_secs(12);
 const CHUNK: Duration = Duration::from_millis(CHUNK_MS as u64);
 const CHUNK_BYTES: usize = (SAMPLE_RATE * CHUNK_MS / 1000) as usize * 2;
 const LOUD: u16 = 1000;
@@ -181,6 +182,7 @@ struct Pace {
     audio: Instant,
     loud: Instant,
     context: Option<Instant>,
+    held: Option<Instant>,
 }
 
 struct Worker<'a> {
@@ -240,7 +242,7 @@ impl Worker<'_> {
 
     async fn pump(&mut self, mut session: Session, turns: &mut Turns) -> Result<bool, String> {
         let now = Instant::now();
-        let mut pace = Pace { audio: now, loud: now, context: None };
+        let mut pace = Pace { audio: now, loud: now, context: None, held: None };
         self.stale = false;
         let mut tick = interval(POLL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -291,7 +293,9 @@ impl Worker<'_> {
         }
         let quiet = now.saturating_duration_since(pace.loud);
         let settled = turns.settled();
-        if settled && quiet >= CONTEXT_QUIET && !self.contexts.is_empty() && pace.context.is_none_or(|sent| now >= sent + CONTEXT_GAP) {
+        pace.held = (settled && !self.contexts.is_empty()).then(|| pace.held.unwrap_or(now));
+        let calm = quiet >= CONTEXT_QUIET || pace.held.is_some_and(|since| now >= since + CONTEXT_PATIENCE);
+        if settled && calm && !self.contexts.is_empty() && pace.context.is_none_or(|sent| now >= sent + CONTEXT_GAP) {
             let text = std::mem::take(&mut self.contexts).join("\n");
             let events = session.prompt.text(Role::User, &text, true);
             session.send(events);
@@ -324,7 +328,10 @@ impl Worker<'_> {
                 self.notes.push(text);
                 self.stale = true;
             }
-            RealtimeCommand::UpdateInstructions(text) => self.instructions = text,
+            RealtimeCommand::UpdateInstructions(text) => {
+                self.stale |= text != self.instructions;
+                self.instructions = text;
+            }
             RealtimeCommand::UpdateVoice(voice) => {
                 self.stale |= voice != self.voice;
                 self.voice = voice;

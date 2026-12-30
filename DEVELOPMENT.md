@@ -236,8 +236,8 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a m`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
 - **Voice call**: the phone button or `C-a M` (`voice-call` under `[keys.leader]`) starts a realtime
-  voice conversation. The voice model talks with you and only delegates to the current coding session
-  when you ask for research or an action, or to tell or ask the session something; after a
+  voice conversation. The voice model talks with you and only delegates to a coding session
+  when you ask for research or an action, or to tell or ask a session something; after a
   delegation it can't send another until you speak again. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
@@ -248,6 +248,20 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   profile and region, saved under `[aws]` in `voice.toml`. Bedrock API keys don't work for voice.
   Bedrock ends a stream after eight minutes, so cubby moves the call to a new one with its history
   during a pause from six minutes on; a changed voice applies the same way.
+- **Voice agent and sessions**: the voice agent is not a session. A call is attached to the open
+  session, which is only the default recipient. `src/voice_sessions.rs` gives the agent
+  `list_sessions` and `read_session` over every open and archived top-level session, and `delegate`
+  takes an optional session name. Spoken names match loosely against titles, folders and tags; an
+  unclear name returns choices and sends nothing. Another session keeps its own agent and model.
+  Reads say when a reply is older than the latest request or the session is still working.
+- **Voice updates**: `src/voice_watch.rs` follows each session voice messaged and, through the
+  `sessionOrigin` metadata on prompts, each session those go on to start or message. The agent is
+  told when one finishes a turn, fails or needs input, during a pause and with simultaneous news
+  combined. News from between calls opens the next call; it is kept in memory, so restarting cubby
+  drops it. Typing in an idle session stops following it, and interrupted turns aren't reported.
+- **Voice log**: `~/.local/state/cubby/voice_log.jsonl` records calls, tool calls with their
+  results, and updates, each with a time. It rotates at 2 MB, keeping one older file; deleting a
+  session removes the lines that mention it. Entries in `voice_transcripts.toml` also carry a time.
 - **Interrupting a voice call**: `src/voice_audio.rs` cancels the assistant's echo using the exact
   mix it plays, then looks for a voice in what is left. About 60 ms of voice lowers the assistant's
   volume; about 90 ms opens the microphone to the voice service, which first gets the previous

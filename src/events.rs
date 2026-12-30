@@ -118,6 +118,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::SendFailed { session, error, .. } => {
             s.set_busy(&session, false);
+            s.voice_call.watch.ended(&session, crate::voice_watch::Outcome::Failed(Some("The message couldn't be delivered.".into())));
             s.send_failed(&error);
             true
         }
@@ -254,6 +255,7 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
     let mut changed = if crate::notices::hidden_event(ty) { false } else { with_transcript(s, &session, |t, now| t.apply(ty, data, now)) };
     if let Some(text) = prompt_text(ty, data) {
         changed |= voice_prompt(s, &session, text);
+        s.voice_call.watch.prompted(&session, crate::voice_watch::origin(data), crate::voice::is_delegation(text));
     }
     changed |= s.pending_event(ty, data);
     match ty {
@@ -288,7 +290,7 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
                 s.read(Request::Children(p));
             }
             s.refresh_sessions();
-            if s.archive.shown && matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") {
+            if (s.archive.shown || s.voice_call.active()) && matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") {
                 s.fetch_archived();
             }
             changed = true;
@@ -296,11 +298,13 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         "session.prompted" | "session.step.started" => {
             changed |= s.set_busy(&session, true);
             if ty == "session.step.started" {
+                s.voice_call.watch.started(&session);
                 s.refresh_stale(&session);
             }
         }
         "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
             changed |= s.set_busy(&session, false);
+            s.voice_call.watch.ended(&session, crate::voice_watch::outcome(ty, data));
             s.refresh_stale(&session);
             if s.pending.iter().any(|p| p.session() == session) {
                 s.load_pending(&session);
