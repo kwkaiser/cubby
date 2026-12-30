@@ -574,6 +574,50 @@ fn empty(s: &App, p: &Pal) -> El {
 
 const ROW_GAP: f32 = 1.0;
 
+fn sidebar_tags(s: &App) -> Vec<String> {
+    let Some(id) = s.active.as_deref() else {
+        return Vec::new();
+    };
+    let mut labels: Vec<String> = s.tags.of(id).iter().map(|tag| format!("#{tag}")).collect();
+    labels.sort();
+    labels
+}
+
+fn sidebar_tag_area(s: &App, p: &Pal) -> Option<El> {
+    let labels = sidebar_tags(s);
+    if labels.is_empty() {
+        return None;
+    }
+    let items: Vec<El> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| {
+            text(label)
+                .key(format!("sidebar-tag-{i}"))
+                .font(LABEL)
+                .color(p.muted)
+                .max_lines(1)
+                .shrink()
+                .min_w(0.0)
+        })
+        .collect();
+    Some(
+        row()
+            .key("sidebar-tags")
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .flex_wrap()
+            .items_start()
+            .gap(6.0)
+            .px(8.0)
+            .pt(8.0)
+            .pb(8.0)
+            .fill(p.bg_deep)
+            .hit()
+            .wheel_passes_below()
+            .children(items),
+    )
+}
+
 fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
     let sessions = s.sidebar_sessions();
     let mut rows: Vec<El> = sessions.iter().map(|info| session_row(s, p, info, rm)).collect();
@@ -612,7 +656,8 @@ fn sidebar(s: &App, p: &Pal, rm: bool) -> El {
                 .child(crate::archive::toggle(s, p)),
         )
         .children(crate::filter::panel(s, p))
-        .child(list);
+        .child(list)
+        .children(sidebar_tag_area(s, p));
     let slot = row().key("sidebar-slot").h_full();
     let slot = if s.sidebar_open && s.sidebar_dragging {
         slot.live_width(&s.sidebar_live)
@@ -699,7 +744,7 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::app;
+    use crate::testing::{app, app_with};
     use opencode_kit::model::parse_session;
 
     fn push(s: &mut App, value: serde_json::Value) -> SessionInfo {
@@ -739,6 +784,39 @@ mod tests {
 
     fn has_key(el: &El, key: &str) -> bool {
         el.key_ref() == Some(key) || el.children.iter().any(|child| has_key(child, key))
+    }
+
+    fn find_key<'a>(el: &'a El, key: &str) -> Option<&'a El> {
+        if el.key_ref() == Some(key) {
+            return Some(el);
+        }
+        el.children.iter().find_map(|child| find_key(child, key))
+    }
+
+    #[test]
+    fn sidebar_tags_show_sorted_active_session_tags_at_bottom() {
+        let mut s = app_with(&["ses_a", "ses_b"]);
+        s.tags.put("ses_a", "spike".into());
+        s.tags.put("ses_b", "zebra".into());
+        s.tags.put("ses_b", "prio=high".into());
+        s.tags.put("ses_b", "docs".into());
+        s.active = Some("ses_b".into());
+        assert_eq!(sidebar_tags(&s), vec!["#docs".to_owned(), "#prio=high".to_owned(), "#zebra".to_owned()]);
+        let pal = session_view::palette::pal(true);
+        let tree = sidebar(&s, &pal, false);
+        let inner = find_key(&tree, "sidebar").expect("sidebar");
+        let tags = inner.children.last().expect("tags footer");
+        assert_eq!(tags.key_ref(), Some("sidebar-tags"));
+        assert!(has_key(tags, "sidebar-tag-0"));
+        assert!(has_key(tags, "sidebar-tag-2"));
+        assert!(!has_key(tags, "sidebar-tag-3"));
+        s.active = Some("ses_a".into());
+        assert_eq!(sidebar_tags(&s), vec!["#spike".to_owned()]);
+        s.active = None;
+        assert!(sidebar_tags(&s).is_empty());
+        let empty = sidebar(&s, &pal, false);
+        let inner = find_key(&empty, "sidebar").expect("sidebar");
+        assert!(!has_key(inner, "sidebar-tags"));
     }
 
     #[test]
