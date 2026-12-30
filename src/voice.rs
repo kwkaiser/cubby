@@ -3,6 +3,14 @@ use serde_json::Value;
 const FULL: &str = "Voice delegation.";
 const CONTINUED: &str = "Voice delegation (continued).";
 
+pub fn format_delegation(instruction: &str, transcript_delta: &[String], voice: Option<&str>) -> String {
+    let mut body = serde_json::json!({ "instruction": instruction, "transcript_delta": transcript_delta });
+    if let Some(voice) = voice {
+        body["voice"] = voice.into();
+    }
+    format!("Voice delegation. The user is on a voice call with a voice agent, which hands their requests to you. Instruction is the user's own spoken words since the previous delegation.\n{body}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delegation {
     pub instruction: String,
@@ -117,6 +125,12 @@ mod tests {
             parse(CONTINUED_DELEGATION),
             Some(Delegation { instruction: "and open a PR".into(), framing: None })
         );
+    }
+
+    #[test]
+    fn formatted_delegation_round_trips() {
+        let formatted = format_delegation("Fix the upload test", &["user: Fix the upload test".into()], Some("On it."));
+        assert_eq!(parse(&formatted), Some(Delegation { instruction: "Fix the upload test".into(), framing: Some("On it.".into()) }));
     }
 
     #[test]

@@ -180,6 +180,9 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
+- **Voice call**: the phone button starts a realtime voice conversation and delegates requests to
+  the current coding session. The first call prompts for an OpenAI API key and model; settings are
+  stored privately in `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls.
 
 ## Configuration
 
