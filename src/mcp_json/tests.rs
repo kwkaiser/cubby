@@ -374,8 +374,9 @@ fn switching_profiles_diffs_out_old_profile_servers() {
     assert!(matches!(&ops[0], Op::Delete(name) if name == "notion"));
     let mut state = State { profiles: vec!["work".into(), "personal".into()], ..State::default() };
     state.next_scan = 99.0;
-    assert!(state.select_profile("personal"));
+    assert!(state.select_profile("personal", 10.0));
     assert_eq!(state.next_scan, 0.0);
+    assert_eq!(state.profile_due, Some(12.0));
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -388,8 +389,8 @@ fn active_profile_prefers_selected_then_declared_then_first() {
     assert_eq!(state.active_profile(Some("work")).as_deref(), Some("personal"));
     state.profile = Some("missing".into());
     assert_eq!(state.active_profile(Some("work")).as_deref(), Some("work"));
-    assert!(state.select_profile("personal"));
-    assert!(!state.select_profile("missing"));
+    assert!(state.select_profile("personal", 0.0));
+    assert!(!state.select_profile("missing", 0.0));
     assert_eq!(state.profile.as_deref(), Some("personal"));
     state.profiles.clear();
     assert_eq!(state.active_profile(Some("personal")), None);
@@ -549,4 +550,123 @@ fn toggle_replies_update_manual_overrides() {
     assert_eq!(override_from_reply(&reply(McpStatus::Disabled)), Some(("docs".into(), true)));
     assert_eq!(override_from_reply(&reply(McpStatus::Connected)), Some(("docs".into(), false)));
     assert_eq!(override_from_reply(&reply(McpStatus::Pending)), Some(("docs".into(), false)));
+}
+
+fn open_mcp_dialog(s: &mut crate::app::App, dir: &str) {
+    s.mcp.mcp.open = Some(opencode_feature_mcp::Dialog {
+        server: opencode_kit::servers::ServerKey::sidecar(),
+        dir: dir.to_owned(),
+        search: rune::TextEdit::new(""),
+        active: None,
+        detail: opencode_feature_mcp::Detail::Closed,
+    });
+}
+
+fn profile_app(name: &str) -> (crate::app::App, PathBuf, PathBuf, String) {
+    let root = temp_dir(&format!("{name}-root"));
+    let config = temp_dir(&format!("{name}-config"));
+    let global = config.join("mcp.json");
+    fs::write(
+        &global,
+        r#"{
+            "mcpServers": {},
+            "profiles": {
+                "work": {"mcpServers": {"notion": {"url": "https://notion.test"}}},
+                "personal": {"mcpServers": {}}
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_text = root.to_string_lossy().into_owned();
+    let work = load_focus_with_env(&root_text, &Env::new(), Some(&global), Some("work")).unwrap();
+    let mut s = crate::testing::app();
+    s.mcp_json = State::default();
+    s.mcp_json.global = Some(global.clone());
+    s.mcp_json.set_profiles(vec!["work".into(), "personal".into()]);
+    s.mcp_json.profile = Some("work".into());
+    s.mcp_json.live = true;
+    s.mcp_json.applied.insert(root_text.clone(), work);
+    s.directory = root_text.clone();
+    (s, root, config, root_text)
+}
+
+fn mock_mcp_server() -> (std::net::SocketAddr, Receiver<(String, String)>, std::thread::JoinHandle<()>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = channel();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (line, body) = read_request(&mut stream);
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = tx.send((line, body));
+    });
+    (addr, rx, handle)
+}
+
+fn connect_mcp_server(s: &mut crate::app::App, addr: std::net::SocketAddr) {
+    let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async {
+        std::ops::ControlFlow::Continue(())
+    });
+    let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async {
+        std::ops::ControlFlow::Continue(())
+    });
+    let (_inbox_tx, inbox) = channel();
+    s.conn = crate::app::link::Conn::Live(crate::app::link::Link {
+        server: opencode_kit::client::Server::anonymous(&format!("http://{addr}")),
+        reads,
+        writes,
+        inbox,
+    });
+}
+
+#[test]
+fn profile_switches_wait_for_a_pause_then_apply_the_last_one() {
+    let (mut s, root, config, root_text) = profile_app("profile-debounce");
+    open_mcp_dialog(&mut s, &root_text);
+    let (addr, rx, handle) = mock_mcp_server();
+    connect_mcp_server(&mut s, addr);
+    let mut tx = rune::Tx::default();
+    s.clock = 10.0;
+    assert!(s.set_mcp_profile("personal", &mut tx));
+    poll(&mut s);
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    s.clock = 11.0;
+    assert!(s.set_mcp_profile("work", &mut tx));
+    poll(&mut s);
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    s.clock = 11.5;
+    assert!(s.set_mcp_profile("personal", &mut tx));
+    poll(&mut s);
+    s.clock = 13.0;
+    poll(&mut s);
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    s.clock = 13.5;
+    poll(&mut s);
+    let (line, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.join().unwrap();
+    assert!(line.starts_with("DELETE /api/experimental/mcp/notion?"), "{line}");
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&config).unwrap();
+}
+
+#[test]
+fn closing_the_dialog_applies_a_pending_profile_switch() {
+    let (mut s, root, config, root_text) = profile_app("profile-close");
+    open_mcp_dialog(&mut s, &root_text);
+    let (addr, rx, handle) = mock_mcp_server();
+    connect_mcp_server(&mut s, addr);
+    let mut tx = rune::Tx::default();
+    s.clock = 10.0;
+    assert!(s.set_mcp_profile("personal", &mut tx));
+    poll(&mut s);
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    s.mcp.mcp.open = None;
+    s.clock = 10.1;
+    poll(&mut s);
+    let (line, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.join().unwrap();
+    assert!(line.starts_with("DELETE /api/experimental/mcp/notion?"), "{line}");
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&config).unwrap();
 }

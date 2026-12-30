@@ -18,6 +18,8 @@ use crate::toasts::{MCP_FILE, MCP_SERVER};
 use config::{Configs, load_focus, profile_names};
 use focus::focus_directory;
 
+const PROFILE_SETTLE: f64 = 2.0;
+
 struct Reply {
     dir: String,
     old: Configs,
@@ -46,6 +48,7 @@ pub struct State {
     next_scan: f64,
     disabled: BTreeSet<String>,
     profile: Option<String>,
+    profile_due: Option<f64>,
     profiles: Vec<String>,
     global: Option<PathBuf>,
     replies: (Sender<Reply>, Receiver<Reply>),
@@ -61,6 +64,7 @@ impl Default for State {
             next_scan: 0.0,
             disabled: BTreeSet::new(),
             profile: None,
+            profile_due: None,
             profiles: Vec::new(),
             global: None,
             replies: channel(),
@@ -140,7 +144,7 @@ impl State {
             .or_else(|| self.profiles.first().cloned())
     }
 
-    pub fn select_profile(&mut self, name: &str) -> bool {
+    pub fn select_profile(&mut self, name: &str, now: f64) -> bool {
         if !self.profiles.iter().any(|p| p == name) {
             return false;
         }
@@ -148,6 +152,7 @@ impl State {
             return true;
         }
         self.profile = Some(name.to_owned());
+        self.profile_due = Some(now + PROFILE_SETTLE);
         self.next_scan = 0.0;
         true
     }
@@ -251,6 +256,13 @@ pub fn poll(s: &mut App) -> bool {
     let dir = s.active_directory();
     if dir.is_empty() {
         return changed;
+    }
+    if let Some(due) = s.mcp_json.profile_due {
+        if s.mcp_modal_open() && s.clock < due {
+            return changed;
+        }
+        s.mcp_json.profile_due = None;
+        s.mcp_json.next_scan = 0.0;
     }
     let switched = s.mcp_json.active.as_deref() != Some(dir.as_str());
     if !switched && s.clock < s.mcp_json.next_scan {
