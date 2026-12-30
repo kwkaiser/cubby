@@ -139,6 +139,15 @@ impl TimelineHost for App {
     fn find_row_hits(&self, row_key: &str) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
         self.find.row_hits(row_key)
     }
+    fn has_markdown_code_blocks() -> bool {
+        true
+    }
+    fn may_match_markdown_code_block(language: &str) -> bool {
+        language.eq_ignore_ascii_case("mermaid")
+    }
+    fn markdown_code_block(p: &Pal, language: &str, key: &str, code: &str, streaming: bool) -> Option<rune::El> {
+        crate::diagrams::code_block(p, language, key, code, streaming)
+    }
     session_view::delegate_view_state!(view);
 }
 

@@ -4,6 +4,7 @@ mod autotag;
 mod bridge;
 mod config;
 mod connect;
+mod diagrams;
 mod dictation;
 mod dock;
 mod events;

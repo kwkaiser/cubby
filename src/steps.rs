@@ -674,7 +674,9 @@ fn step_row(s: &App, p: &Pal, st: &Step, t: &Transcript, last: bool, rm: bool) -
                 more = more.child(match st.kind {
                     Kind::Command => block(p, &fenced(&d, "bash", usize::MAX), width),
                     Kind::Tool | Kind::Agent => block(p, &fenced(&d, "json", 40), width),
-                    _ => col().w_full().min_w(0.0).child(session_view::style::markdown_tinted::<App>(p, &d, 1.0, false, p.muted, width)),
+                    _ => col().w_full().min_w(0.0).child(crate::diagrams::width_scope(width, || {
+                        session_view::style::markdown_tinted::<App>(p, &d, 1.0, false, p.muted, width)
+                    })),
                 });
             }
             if let Some(o) = st.output(t) {
@@ -728,7 +730,9 @@ fn fenced(body: &str, lang: &str, max: usize) -> String {
 }
 
 fn block(p: &Pal, md: &str, width: f32) -> El {
-    col().w_full().min_w(0.0).child(session_view::style::markdown_tinted::<App>(p, md, 1.0, false, p.muted, width))
+    col().w_full().min_w(0.0).child(crate::diagrams::width_scope(width, || {
+        session_view::style::markdown_tinted::<App>(p, md, 1.0, false, p.muted, width)
+    }))
 }
 
 #[cfg(test)]
