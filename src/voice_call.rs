@@ -6,7 +6,7 @@ use opencode_kit::client::{Prompt, Write};
 use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
-use rune::{Align, Cursor, El, Key, KeyEvent, SecretInput, Side, TextEdit, Tx, col, el, icon, row, secret_input, text};
+use rune::{Cursor, El, Key, KeyEvent, SecretInput, TextEdit, Tx, col, el, icon, row, secret_input, text};
 use rune_theme_opencode::icons::SETTINGS_GEAR;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1007,8 +1007,6 @@ mod tests {
         s.active = Some("ses_a".into());
         s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
         s.edit = TextEdit::new("keep my draft");
-        let (_, audio_rx) = channel();
-        let (_, events) = channel();
         let mut call = live_call();
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
@@ -1025,8 +1023,6 @@ mod tests {
         let mut s = crate::testing::app_with(&[]);
         crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
         s.edit = TextEdit::new("keep my draft");
-        let (_, audio_rx) = channel();
-        let (_, events) = channel();
         let mut call = live_call();
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let id = s.active.as_deref().unwrap();

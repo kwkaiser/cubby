@@ -91,10 +91,6 @@ impl App {
         }
     }
 
-    pub fn toggle_voice(&mut self, tx: &mut Tx) {
-        self.toggle_panel(Panel::Voice, tx);
-    }
-
     pub fn open_panel(&mut self, panel: Panel, tx: &mut Tx) {
         if self.panel != Some(panel) {
             self.toggle_panel(panel, tx);

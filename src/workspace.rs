@@ -7,7 +7,7 @@ use opencode_kit::client::Request;
 use opencode_kit::model::SessionInfo;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::app::App;
+use crate::app::{App, Panel};
 use crate::config::Remove;
 use crate::keymap::{Scope, Walk};
 
@@ -512,7 +512,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "review" => s.toggle_review(tx),
         "steps" => crate::steps::toggle_latest(s, tx),
         "context" => s.toggle_context(tx),
-        "voice" => s.toggle_voice(tx),
+        "voice" => s.open_panel(Panel::Voice, tx),
         "pair" => s.open_pair(tx),
         "servers" => s.open_servers(tx),
         "cycle-detail" => {

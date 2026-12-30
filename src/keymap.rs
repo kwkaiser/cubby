@@ -93,7 +93,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "review", &["d r"], "toggle review"),
     act(Leader, "steps", &["d s", "s"], "toggle steps"),
     act(Leader, "context", &["d c"], "toggle context"),
-    act(Leader, "voice", &["d v"], "toggle voice"),
+    act(Leader, "voice", &["d v"], "open voice"),
     act(Leader, "find", &["f s"], "find in session"),
     act(Leader, "session-search", &["f f"], "search sessions"),
     act(Leader, "cycle-detail", &["d d"], "cycle timeline detail"),
@@ -430,6 +430,7 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("r", false)]), Walk::Done("review")));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("s", false)]), Walk::Done("steps")));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("c", false)]), Walk::Done("context")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("v", false)]), Walk::Done("voice")));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("d", false)]), Walk::Done("cycle-detail")));
         assert!(matches!(k.walk(Scope::Leader, &[text("f", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("f", false), text("f", false)]), Walk::Done("session-search")));
