@@ -105,6 +105,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::search::overlays(s, p, cx));
     layers.extend(crate::keys::overlays(s, p));
     layers.extend(opencode_ui::popup::view(s, p));
+    layers.extend(crate::toasts::view(s, p));
     el().key("root")
         .w_full()
         .h_full()

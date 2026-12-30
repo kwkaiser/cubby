@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::app::App;
+use crate::toasts::{MCP_FILE, MCP_SERVER};
 use config::{Configs, load_focus, profile_names};
 use focus::focus_directory;
 
@@ -217,14 +218,16 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok(reply) = s.mcp_json.replies.1.try_recv() {
         let Reply { dir, old, target, error } = reply;
         s.mcp_json.in_flight.remove(&dir);
-        if error.is_some() {
+        if let Some(error) = error {
             if s.mcp_json.applied.get(&dir) == Some(&target) {
                 s.mcp_json.applied.insert(dir.clone(), old);
             }
             s.mcp_json.next_scan = s.mcp_json.next_scan.max(s.clock + 2.0);
+            s.hold(MCP_SERVER, "Couldn't set up an MCP server", error);
             changed = true;
         } else {
             s.mcp_json.next_scan = 0.0;
+            changed |= s.release(MCP_SERVER);
             crate::mcp::resync(s, &dir);
         }
     }
@@ -232,6 +235,7 @@ pub fn poll(s: &mut App) -> bool {
     let Some(server) = s.server().filter(Server::is_local) else {
         if s.mcp_json.live {
             reset(&mut s.mcp_json);
+            changed |= s.release(MCP_SERVER) | s.release(MCP_FILE);
         }
         return changed;
     };
@@ -262,12 +266,13 @@ pub fn poll(s: &mut App) -> bool {
     let focus = focus_directory(s, &dir);
     let mut target = match load_focus(&focus, s.mcp_json.global.as_deref(), profile.as_deref()) {
         Ok(target) => target,
-        Err(_) => return changed,
+        Err(e) => return s.hold(MCP_FILE, "Couldn't read the MCP config", e) || changed,
     };
+    changed |= s.release(MCP_FILE);
     apply_overrides(&mut target, &s.mcp_json.disabled);
     let old = s.mcp_json.applied.get(&dir).cloned().unwrap_or_default();
     if old == target {
-        return changed;
+        return s.release(MCP_SERVER) || changed;
     }
     let ops = diff(&old, &target);
     s.mcp_json.applied.insert(dir.clone(), target.clone());

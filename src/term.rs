@@ -145,6 +145,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
         return show(s, &sid, &t.id, tx);
     }
     let Some(srv) = s.server() else {
+        s.warn("Terminals need a live opencode server", "");
         return;
     };
     let wk = ts::terminal_workspace_key_for_session(s, &sid);
@@ -156,6 +157,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
     let session_dir = s.session_dir(&sid).unwrap_or_else(|| s.directory.clone());
     let directory = if worktree {
         let Some(dir) = crate::tmt::recent_worktree(s) else {
+            s.warn("No TMT task worktree found", "");
             tx.instant();
             return;
         };
@@ -177,6 +179,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
 
 fn create_session_for(s: &mut App, go: Goto, tx: &mut Tx) {
     let Some(srv) = s.server() else {
+        s.warn("Terminals need a live opencode server", "");
         return;
     };
     let dir = s.directory.clone();
@@ -229,11 +232,14 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     {
         let go = *go;
         s.terms.creating = None;
-        if let Ok(info) = result {
-            let id = info.id.to_string();
-            s.sessions.insert(0, info);
-            s.open_session(&id, tx);
-            goto_tab_in(s, go.n, go.worktree, tx);
+        match result {
+            Ok(info) => {
+                let id = info.id.to_string();
+                s.sessions.insert(0, info);
+                s.open_session(&id, tx);
+                goto_tab_in(s, go.n, go.worktree, tx);
+            }
+            Err(e) => s.warn("Couldn't start a session", opencode_ui::toast::plain(&e)),
         }
         changed = true;
     }
@@ -289,8 +295,6 @@ pub fn surface(s: &App, p: &Pal, cx: &Cx<App>, sid: &str, id: &str) -> El {
         .min_h(0.0)
         .child(ts::surface(s, p, sid, id, s.terms.area, scale, true))
 }
-
-impl opencode_kernel::AppFeedback for App {}
 
 impl opencode_kernel::AppOverlays for App {}
 

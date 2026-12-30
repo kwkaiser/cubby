@@ -13,7 +13,7 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 | Removing sessions | Archive by default, delete only when configured | `src/archive.rs`, `src/config.rs` |
 | Steps | Per-turn summary line and timeline panel, through `message_footer` | `src/steps.rs` |
 | Agent picker | Hidden: `picker_agent_enabled` is `false` | `src/app/hosts.rs` |
-| Notifications | None: toasts and other `AppFeedback` calls are dropped | `src/term.rs` |
+| Notifications | `opencode-ui`'s toast stack for failures, plugin toasts and `AppFeedback` calls; no routine confirmations of cubby's own actions, no Alt+T hotkey, no system notifications | `src/toasts.rs` |
 | Timeline notices | Hide agent/model switch and session move notices; the server transcript keeps them, but the timeline relies on the step view | `src/notices.rs`, `src/events.rs` |
 | Config and state | Plaintext TOML, never sqlite; Home Manager module | `src/config.rs`, `nix/hm-module.nix` |
 | Theme | Follows stylix / opencode theme files, including dark or light | `src/theme.rs` |

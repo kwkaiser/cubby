@@ -171,7 +171,11 @@ impl ComposerHost for App {
         if !self.suggest.state.is_open() && crate::dictation::escape(self, ev, tx) {
             return true;
         }
-        if self.plugin_key(ev, tx) {
+        let resting = self.composer_mode.as_deref() == Some("NORMAL");
+        if resting && crate::toasts::composer_escape(self, ev, tx) {
+            return true;
+        }
+        if self.plugin_key(ev, tx) || crate::toasts::composer_escape(self, ev, tx) {
             return true;
         }
         if self.composer_busy() && session_view::composer::is_stop_shortcut_tx(ev, tx) {

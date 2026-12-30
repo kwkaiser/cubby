@@ -78,12 +78,16 @@ impl App {
         if let Some(panel) = self.review_panel() {
             self.nav = None;
             self.toggle_panel(panel, tx);
+        } else {
+            self.warn("The task review plugin is disabled", "");
         }
     }
 
     pub fn toggle_context(&mut self, tx: &mut Tx) {
         if let Some(panel) = self.plugin_panel_id("context", "main") {
             self.toggle_panel(panel, tx);
+        } else {
+            self.warn("The context plugin is disabled", "");
         }
     }
 

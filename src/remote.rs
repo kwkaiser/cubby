@@ -124,6 +124,7 @@ fn redeem(link: String, waker: Option<rune::Waker>) -> Receiver<Result<Paired, S
 impl App {
     pub fn open_pair(&mut self, tx: &mut Tx) {
         let Some(server) = self.server() else {
+            self.warn("Pairing needs a live opencode server", "");
             return;
         };
         self.nav = None;

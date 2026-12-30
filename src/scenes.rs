@@ -147,6 +147,20 @@ fn permission_menu(s: &mut App) {
     s.perm_menu = Some("per_1".into());
 }
 
+fn notices_scene(s: &mut App) {
+    status(s);
+    s.startup_errors(
+        Some("~/.config/cubby/config.toml, line 12: invalid type: string \"wide\", expected f32".into()),
+        &["keys.leader.sidebarr: unknown action".into(), "keys.nav: down and up are both bound to j".into()],
+    );
+}
+
+fn send_failed_scene(s: &mut App) {
+    use opencode_kit::wire_error::{WireError, WireKind};
+    fixture(s);
+    s.send_failed(&WireError::new("POST", "/api/session/ses_fixture/prompt", WireKind::TimedOut));
+}
+
 type Scene = (&'static str, fn(&mut App));
 
 pub const SCENES: &[Scene] = &[
@@ -164,5 +178,7 @@ pub const SCENES: &[Scene] = &[
     ("search", |s| crate::search::open(s, &mut Tx::default())),
     ("directory", |s| s.open_directory_prompt(&mut Tx::default())),
     ("servers", |s| s.open_servers(&mut Tx::default())),
+    ("notices", notices_scene),
+    ("send-failed", send_failed_scene),
     ("help", |s| s.toggle_help(&mut Tx::default())),
 ];

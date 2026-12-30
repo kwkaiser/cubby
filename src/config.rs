@@ -115,12 +115,21 @@ pub fn path() -> Option<PathBuf> {
     Some(crate::paths::config_dir()?.join("config.toml"))
 }
 
+fn parse_error(path: &std::path::Path, text: &str, error: &toml::de::Error) -> String {
+    let path = crate::app::short_dir(&path.display().to_string());
+    let line = error.span().and_then(|span| text.get(..span.start)).map(|before| before.matches('\n').count() + 1);
+    match line {
+        Some(line) => format!("{path}, line {line}: {}", error.message()),
+        None => format!("{path}: {}", error.message()),
+    }
+}
+
 pub fn load() -> (Config, Option<String>) {
     let Some(path) = path() else { return (Config::default(), None) };
     match std::fs::read_to_string(&path) {
         Ok(text) => match toml::from_str(&text) {
             Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+            Err(e) => (Config::default(), Some(parse_error(&path, &text, &e))),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
         Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),

@@ -67,6 +67,7 @@ impl App {
             return;
         }
         if self.link().is_none() {
+            self.warn("MCPs need a live opencode server", "");
             return;
         }
         if !matches!(self.providers.connect.modal, opencode_feature_connect::Modal::Closed) {
@@ -369,6 +370,7 @@ mod tests {
         let mut tx = Tx::default();
         s.toggle_mcp_dialog(&mut tx);
         assert!(!s.mcp_modal_open());
+        assert_eq!(s.toasts.shown(), ["MCPs need a live opencode server"]);
     }
 
     #[test]

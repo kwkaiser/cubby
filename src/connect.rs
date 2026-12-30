@@ -34,6 +34,7 @@ impl State {
 impl App {
     pub fn open_connect(&mut self, provider: Option<&str>, tx: &mut Tx) {
         if self.link().is_none() {
+            self.warn("Providers need a live opencode server", "");
             return;
         }
         self.nav = None;

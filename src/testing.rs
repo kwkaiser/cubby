@@ -19,6 +19,7 @@ pub fn app() -> App {
     s.headless = true;
     s.tags = Tags::default();
     s.keys = Keymap::new(&Default::default()).0;
+    s.toasts = Default::default();
     s
 }
 

@@ -154,6 +154,7 @@ mod tests {
         poll(&mut s, REFRESH_EVERY, &mut tx);
         settle(&mut s, REFRESH_EVERY, &mut tx);
         assert_eq!(s.nav_items(), ["ses_desktop"]);
+        assert!(s.toasts.shown().is_empty());
         poll(&mut s, REFRESH_EVERY * 2.0, &mut tx);
         assert!(s.session_poll.rx.is_some());
     }
