@@ -51,7 +51,7 @@ impl opencode_ui::popup::PopupHost for App {
         self.edit.focused = false;
     }
     fn over_modal(&self) -> bool {
-        self.mcp_modal_open() || self.voice_call.setup_open()
+        self.mcp_modal_open() || self.voice_call.setup_open() || self.settings.page_open()
     }
 }
 
