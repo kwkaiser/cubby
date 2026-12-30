@@ -54,12 +54,12 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn start(mode: Mode, endpoint: Option<PathBuf>, waker: Option<Waker>) -> Self {
+    pub fn start(mode: Mode, endpoint: Option<PathBuf>, waker: Option<Waker>, input_device: Option<String>) -> Self {
         let (audio, audio_rx) = channel();
         let (notices, notices_rx) = channel();
         let running = Arc::new(AtomicBool::new(true));
         let worker = Worker {
-            mode, endpoint, waker, audio: audio.clone(), audio_rx, notices: notices.clone(), running: running.clone(),
+            mode, endpoint, waker, audio: audio.clone(), audio_rx, notices: notices.clone(), running: running.clone(), input_device,
         };
         if let Err(e) = thread::Builder::new().name("voice-wake".into()).spawn(move || worker.run()) {
             let _ = notices.send(Notice::Unavailable(format!("Cannot start the listener: {e}")));
@@ -105,16 +105,29 @@ enum Status {
 #[derive(Default)]
 pub struct State {
     enabled: bool,
+    input_device: Option<String>,
     listener: Option<Listener>,
     status: Status,
 }
 
 impl State {
-    pub fn new(enabled: bool) -> Self { Self { enabled, ..Default::default() } }
+    pub fn new(enabled: bool, input_device: Option<String>) -> Self {
+        Self { enabled, input_device, ..Default::default() }
+    }
 
     pub fn enabled(&self) -> bool { self.enabled }
 
     pub fn mode(&self) -> Option<Mode> { self.listener.as_ref().map(|listener| listener.mode) }
+
+    pub fn input_device(&self) -> Option<&str> { self.input_device.as_deref() }
+
+    pub fn set_input_device(&mut self, input_device: Option<String>) {
+        let input_device = input_device.filter(|id| !id.trim().is_empty());
+        if self.input_device != input_device {
+            self.input_device = input_device;
+            self.listener = None;
+        }
+    }
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -181,6 +194,7 @@ struct Worker {
     audio_rx: Receiver<AudioEvent>,
     notices: Sender<Notice>,
     running: Arc<AtomicBool>,
+    input_device: Option<String>,
 }
 
 fn retry_delay(failures: u32) -> Duration {
@@ -259,7 +273,7 @@ impl Worker {
         if !self.running() { return End::Stopped; }
         if self.mode == Mode::Passive && mic.is_none() {
             while self.audio_rx.try_recv().is_ok() {}
-            match MicCapture::start(self.running.clone(), self.audio.clone()) {
+            match MicCapture::start(self.running.clone(), self.audio.clone(), self.input_device.clone()) {
                 Ok(capture) => *mic = Some(capture),
                 Err(e) => return End::Failed(e),
             }
@@ -350,7 +364,7 @@ mod tests {
 
     #[test]
     fn listener_follows_the_wanted_mode_and_stops_the_previous_one() {
-        let mut state = State::new(true);
+        let mut state = State::new(true, None);
         let (passive, passive_stub) = Listener::stub(Mode::Passive);
         assert!(state.sync(Some(Mode::Passive), |_| passive));
         assert!(!state.sync(Some(Mode::Passive), |_| panic!("already listening")));
@@ -371,8 +385,26 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_input_device_restarts_the_listener() {
+        let mut state = State::new(true, Some("builtin".into()));
+        let (passive, stub) = Listener::stub(Mode::Passive);
+        assert!(state.sync(Some(Mode::Passive), |_| passive));
+        state.set_input_device(Some("builtin".into()));
+        assert!(stub.running());
+        assert_eq!(state.mode(), Some(Mode::Passive));
+        state.set_input_device(Some("airpods".into()));
+        assert!(!stub.running());
+        assert_eq!(state.mode(), None);
+        assert_eq!(state.input_device(), Some("airpods"));
+        let (passive, stub) = Listener::stub(Mode::Passive);
+        assert!(state.sync(Some(Mode::Passive), |_| passive));
+        assert!(stub.running());
+        assert_eq!(state.mode(), Some(Mode::Passive));
+    }
+
+    #[test]
     fn disabling_stops_the_listener_and_keeps_it_stopped() {
-        let mut state = State::new(true);
+        let mut state = State::new(true, None);
         let (listener, stub) = Listener::stub(Mode::Passive);
         state.sync(Some(Mode::Passive), |_| listener);
         stub.notices.send(Notice::Heard).unwrap();
@@ -386,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_listener_fires_once() {
-        let mut state = State::new(true);
+        let mut state = State::new(true, None);
         let (listener, stub) = Listener::stub(Mode::Passive);
         state.sync(Some(Mode::Passive), |_| listener);
         stub.notices.send(Notice::Listening).unwrap();
@@ -480,7 +512,7 @@ mod tests {
             r#"{"type":"partial","segment":1,"stable":"thanks anvil","tentative":""}"#,
             r#"{"type":"segment","segment":1,"startMs":1,"endMs":2,"text":"Thanks, Anvil."}"#,
         ]);
-        let listener = Listener::start(Mode::Call, hex.endpoint(), None);
+        let listener = Listener::start(Mode::Call, hex.endpoint(), None, None);
         assert_eq!(next(&listener), Notice::Listening);
         assert_eq!(next(&listener), Notice::Heard);
         hex.wait_for("/streams/1/cancel");
@@ -490,7 +522,7 @@ mod tests {
     #[test]
     fn dropping_the_listener_cancels_its_stream() {
         let hex = FakeHex::start("wake-drop", &[]);
-        let listener = Listener::start(Mode::Call, hex.endpoint(), None);
+        let listener = Listener::start(Mode::Call, hex.endpoint(), None, None);
         assert_eq!(next(&listener), Notice::Listening);
         listener.audio.send(AudioEvent::Mic { pcm: vec![0; 4800], voice: false }).unwrap();
         hex.wait_for("/streams/1/audio");
@@ -500,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_missing_hex_is_reported_and_retried() {
-        let listener = Listener::start(Mode::Passive, Some(Path::new("/nonexistent/local-api.json").into()), None);
+        let listener = Listener::start(Mode::Passive, Some(Path::new("/nonexistent/local-api.json").into()), None, None);
         for _ in 0..2 { assert_eq!(next(&listener), Notice::Unavailable(NOT_RUNNING.into())); }
     }
 }

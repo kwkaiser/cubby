@@ -149,7 +149,11 @@ impl State {
 
 pub fn open(s: &mut App, tx: &mut Tx) {
     let voice = match voice_call::Settings::load() {
-        Ok(settings) => VoiceForm { aws_profiles: crate::voice_bedrock::profiles(), ..VoiceForm::new(settings, Mode::Settings) },
+        Ok(settings) => {
+            let mut form = VoiceForm { aws_profiles: crate::voice_bedrock::profiles(), ..VoiceForm::new(settings, Mode::Settings) };
+            form.refresh_input_devices();
+            form
+        }
         Err(error) => {
             s.fail("Settings unavailable", error);
             tx.instant();
@@ -413,6 +417,38 @@ fn voice_section(s: &App, p: &Pal, page: &Page, layers: &mut Vec<El>) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0);
+    let microphone = voice_options::microphone_select(
+        voice_call::MICROPHONE_PICKER_KEY,
+        &form.input_devices,
+        form.input_default.as_deref(),
+        form.microphone.as_deref(),
+        form.microphone_name.as_deref(),
+    )
+    .open_state(&form.microphone_picker, |s: &mut App| &mut s.settings.page.as_mut().expect("settings").voice.microphone_picker)
+    .on_toggle_tx(|s: &mut App, tx: &mut Tx| {
+        if let Some(page) = &mut s.settings.page
+            && page.voice.refresh_input_devices()
+        {
+            tx.instant();
+        }
+    })
+    .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+        if let Some(page) = &mut s.settings.page {
+            page.voice.choose_microphone(id);
+        }
+        tx.instant();
+    })
+    .focus_highlight(true)
+    .build(&k, layers)
+    .grow(1.0)
+    .shrink()
+    .min_w(0.0);
+    let microphone_status = voice_options::microphone_status(
+        &form.input_devices,
+        form.input_default.as_deref(),
+        form.microphone.as_deref(),
+        form.microphone_name.as_deref(),
+    );
     let barge_in = voice_options::barge_in_select(voice_call::BARGE_IN_PICKER_KEY, form.barge_in)
         .open_state(&form.barge_in_picker, |s: &mut App| &mut s.settings.page.as_mut().expect("settings").voice.barge_in_picker)
         .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
@@ -441,6 +477,15 @@ fn voice_section(s: &App, p: &Pal, page: &Page, layers: &mut Vec<El>) -> El {
         .child(field(p, model))
         .child(field_label(p, "Voice"))
         .child(field(p, voice))
+        .child(field_label(p, "Microphone"))
+        .child(field(p, microphone))
+        .child(
+            text(microphone_status)
+                .key("voice-microphone-status")
+                .font(LABEL)
+                .color(p.faint)
+                .wrap(),
+        )
         .child(field_label(p, "Interruptions"))
         .child(field(p, barge_in));
     if form.nova().is_some() {
@@ -502,7 +547,7 @@ fn voice_section(s: &App, p: &Pal, page: &Page, layers: &mut Vec<El>) -> El {
             .child(field(p, key));
     }
     let note = if s.voice_call.active() {
-        "Voice and interruption changes apply to the active call. Model and credentials changes apply to the next call."
+        "Voice, microphone and interruption changes apply to the active call. Model and credentials changes apply to the next call."
     } else {
         "Voice call settings are saved for new calls."
     };
@@ -780,7 +825,14 @@ mod tests {
         assert!(has_key(root, "settings-page"));
         assert!(has_key(root, SECTION_VOICE_KEY));
         assert!(has_key(root, SECTION_TAGGING_KEY));
-        for key in [voice_call::MODEL_TRIGGER, voice_call::VOICE_TRIGGER, voice_call::BARGE_IN_TRIGGER, voice_call::KEY_FIELD, "voice-save"] {
+        for key in [
+            voice_call::MODEL_TRIGGER,
+            voice_call::VOICE_TRIGGER,
+            voice_call::MICROPHONE_TRIGGER,
+            voice_call::BARGE_IN_TRIGGER,
+            voice_call::KEY_FIELD,
+            "voice-save",
+        ] {
             assert!(has_key(root, key), "missing {key}");
         }
         assert!(!has_key(root, "tagging-save"));
@@ -816,7 +868,7 @@ mod tests {
         s.settings.page.as_mut().unwrap().voice = VoiceForm::new(settings, Mode::Settings);
         let expected = [
             SECTION_VOICE_KEY, SECTION_TAGGING_KEY, voice_call::MODEL_TRIGGER, voice_call::VOICE_TRIGGER,
-            voice_call::BARGE_IN_TRIGGER, voice_call::PROFILE_TRIGGER, voice_call::REGION_TRIGGER,
+            voice_call::MICROPHONE_TRIGGER, voice_call::BARGE_IN_TRIGGER, voice_call::PROFILE_TRIGGER, voice_call::REGION_TRIGGER,
         ];
         assert_eq!(focus_order(s.settings.page.as_ref().unwrap()), expected);
         let layers = overlays(&s, &session_view::palette::pal(true), 0.0);
@@ -836,12 +888,27 @@ mod tests {
         let page = s.settings.page.as_ref().expect("page");
         assert_eq!(
             focus_order(page),
-            vec![SECTION_VOICE_KEY, SECTION_TAGGING_KEY, voice_call::MODEL_TRIGGER, voice_call::VOICE_TRIGGER, voice_call::BARGE_IN_TRIGGER, voice_call::KEY_FIELD]
+            vec![
+                SECTION_VOICE_KEY,
+                SECTION_TAGGING_KEY,
+                voice_call::MODEL_TRIGGER,
+                voice_call::VOICE_TRIGGER,
+                voice_call::MICROPHONE_TRIGGER,
+                voice_call::BARGE_IN_TRIGGER,
+                voice_call::KEY_FIELD,
+            ]
         );
         s.settings.page.as_mut().unwrap().voice.provider = Some("xai".into());
         assert_eq!(
             focus_order(s.settings.page.as_ref().unwrap()),
-            vec![SECTION_VOICE_KEY, SECTION_TAGGING_KEY, voice_call::MODEL_TRIGGER, voice_call::VOICE_TRIGGER, voice_call::BARGE_IN_TRIGGER]
+            vec![
+                SECTION_VOICE_KEY,
+                SECTION_TAGGING_KEY,
+                voice_call::MODEL_TRIGGER,
+                voice_call::VOICE_TRIGGER,
+                voice_call::MICROPHONE_TRIGGER,
+                voice_call::BARGE_IN_TRIGGER,
+            ]
         );
         switch_section(&mut s, Section::Tagging, &mut tx);
         assert_eq!(s.settings.page.as_ref().unwrap().section, Section::Tagging);

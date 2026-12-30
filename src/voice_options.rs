@@ -4,6 +4,7 @@ use opencode_kit::client::{VoiceModels, VoiceTransportType};
 use rune_kit::{Select, SelectOption};
 use serde_json::Value;
 
+use crate::voice_audio::InputDevice;
 use crate::voice_bedrock;
 use crate::voice_call::BargeIn;
 
@@ -321,6 +322,111 @@ pub fn aws_region_select(key: &str, current: Option<&str>) -> Select {
         .current(Some(current.unwrap_or(AUTOMATIC)))
 }
 
+fn microphone_id(selected: Option<&str>) -> Option<&str> {
+    selected.filter(|id| !id.trim().is_empty())
+}
+
+fn active_microphone<'a>(devices: &[InputDevice], default_id: Option<&'a str>, selected: Option<&'a str>) -> Option<&'a str> {
+    selected
+        .filter(|id| devices.iter().any(|device| device.id == *id))
+        .or(default_id)
+}
+
+pub fn microphone_choice(id: &str) -> Option<String> {
+    (id != AUTOMATIC).then(|| id.to_owned())
+}
+
+pub fn microphone_options(
+    devices: &[InputDevice],
+    default_id: Option<&str>,
+    selected: Option<&str>,
+    saved_name: Option<&str>,
+) -> Vec<SelectOption> {
+    let selected = microphone_id(selected);
+    let default_name = default_id
+        .and_then(|id| devices.iter().find(|device| device.id == id))
+        .map(|device| device.name.as_str());
+    let automatic_detail = if selected.is_none() {
+        match default_name {
+            Some(name) => format!("In use · {name}"),
+            None => "In use · No microphone found".to_owned(),
+        }
+    } else {
+        match default_name {
+            Some(name) => format!("Follows the system default · {name}"),
+            None => "Follows the system default".to_owned(),
+        }
+    };
+    let active = active_microphone(devices, default_id, selected);
+    let mut options = vec![SelectOption::new(AUTOMATIC, "System Default").detail(automatic_detail)];
+    for device in devices {
+        let mut detail = Vec::new();
+        if active == Some(device.id.as_str()) {
+            detail.push("In use");
+        }
+        if default_id == Some(device.id.as_str()) {
+            detail.push("System default");
+        }
+        let mut option = SelectOption::new(device.id.clone(), device.name.clone());
+        if !detail.is_empty() {
+            option = option.detail(detail.join(" · "));
+        }
+        options.push(option);
+    }
+    if let Some(selected) = selected.filter(|id| !devices.iter().any(|device| device.id == *id)) {
+        let name = saved_name.map(str::trim).filter(|name| !name.is_empty()).unwrap_or(selected);
+        let detail = if default_id.is_some() {
+            "Unavailable · Using system default"
+        } else {
+            "Unavailable · No microphone found"
+        };
+        options.push(SelectOption::new(selected, format!("{name} (unavailable)")).detail(detail));
+    }
+    options
+}
+
+pub fn microphone_status(
+    devices: &[InputDevice],
+    default_id: Option<&str>,
+    selected: Option<&str>,
+    saved_name: Option<&str>,
+) -> String {
+    let selected = microphone_id(selected);
+    let name_of = |id: &str| devices.iter().find(|device| device.id == id).map(|device| device.name.as_str());
+    let default_name = default_id.and_then(name_of);
+    match selected {
+        Some(selected) => match name_of(selected) {
+            Some(name) => format!("Microphone in use: {name} (selected)"),
+            None => {
+                let saved = saved_name.map(str::trim).filter(|name| !name.is_empty()).unwrap_or(selected);
+                match default_name {
+                    Some(default) => format!("Microphone in use: {default} (system default) · {saved} is unavailable"),
+                    None => format!("No microphone found · {saved} is unavailable"),
+                }
+            }
+        },
+        None => match default_name {
+            Some(default) => format!("Microphone in use: {default} (system default)"),
+            None => "No microphone found".to_owned(),
+        },
+    }
+}
+
+pub fn microphone_select(
+    key: &str,
+    devices: &[InputDevice],
+    default_id: Option<&str>,
+    selected: Option<&str>,
+    saved_name: Option<&str>,
+) -> Select {
+    let selected = microphone_id(selected);
+    let current = selected.unwrap_or(AUTOMATIC);
+    Select::options(key, microphone_options(devices, default_id, selected, saved_name))
+        .label("Microphone")
+        .placeholder("Microphone")
+        .current(Some(current))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +617,51 @@ mod tests {
         assert!(options.iter().any(|option| option.id() == "olivia" && option.detail_text() == Some("English (Australia)")));
         assert!(!options.iter().any(|option| option.id() == "alloy"));
         assert_eq!(options.last().unwrap().label(), "future-voice (custom)");
+    }
+
+    #[test]
+    fn microphone_options_mark_active_and_fall_back_when_unavailable() {
+        let devices = vec![
+            InputDevice { id: "builtin".into(), name: "MacBook Pro Microphone".into() },
+            InputDevice { id: "airpods".into(), name: "AirPods Pro".into() },
+        ];
+        let options = microphone_options(&devices, Some("builtin"), None, None);
+        assert_eq!(options[0].id(), AUTOMATIC);
+        assert_eq!(options[0].detail_text(), Some("In use · MacBook Pro Microphone"));
+        let builtin = options.iter().find(|option| option.id() == "builtin").unwrap();
+        assert_eq!(builtin.detail_text(), Some("In use · System default"));
+        let airpods = options.iter().find(|option| option.id() == "airpods").unwrap();
+        assert_eq!(airpods.detail_text(), None);
+        assert_eq!(microphone_choice(AUTOMATIC), None);
+        assert_eq!(microphone_choice("airpods").as_deref(), Some("airpods"));
+
+        let options = microphone_options(&devices, Some("builtin"), Some("airpods"), Some("AirPods Pro"));
+        let automatic = &options[0];
+        assert_eq!(automatic.detail_text(), Some("Follows the system default · MacBook Pro Microphone"));
+        let airpods = options.iter().find(|option| option.id() == "airpods").unwrap();
+        assert_eq!(airpods.detail_text(), Some("In use"));
+        let builtin = options.iter().find(|option| option.id() == "builtin").unwrap();
+        assert_eq!(builtin.detail_text(), Some("System default"));
+
+        let gone = microphone_options(&devices, Some("builtin"), Some("bluetooth"), Some("Buds"));
+        let missing = gone.last().unwrap();
+        assert_eq!(missing.id(), "bluetooth");
+        assert_eq!(missing.label(), "Buds (unavailable)");
+        assert_eq!(missing.detail_text(), Some("Unavailable · Using system default"));
+        assert_eq!(
+            microphone_status(&devices, Some("builtin"), Some("airpods"), Some("AirPods Pro")),
+            "Microphone in use: AirPods Pro (selected)"
+        );
+        assert_eq!(
+            microphone_status(&devices, Some("builtin"), Some("bluetooth"), Some("Buds")),
+            "Microphone in use: MacBook Pro Microphone (system default) · Buds is unavailable"
+        );
+        assert_eq!(
+            microphone_status(&devices, Some("builtin"), None, None),
+            "Microphone in use: MacBook Pro Microphone (system default)"
+        );
+        assert_eq!(microphone_status(&[], None, None, None), "No microphone found");
+        let _ = microphone_select("voice-microphone", &devices, Some("builtin"), Some("airpods"), Some("AirPods Pro"));
     }
 
     #[test]
