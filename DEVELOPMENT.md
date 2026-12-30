@@ -161,7 +161,9 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   are loaded. The profile bar under the MCP dialog switches profiles by click or the
   `mcp-profile` action under `[keys.dialog]` (default `ctrl+tab`, which cycles); the choice is saved in
   `~/.local/state/cubby/mcp.toml`, falling back to `mcp_profile` in `config.toml`, then the first
-  profile. Repo files override global and profile servers with the same name. `${VAR}` and
+  profile. Switching profiles reloads the server's MCP list once the selection settles, after a
+  two-second pause or when the dialog closes, so cycling through profiles does not churn servers.
+  Repo files override global and profile servers with the same name. `${VAR}` and
   `${VAR:-default}` references expand from the process environment and `.env`/`.env.mcp` files
   along the repo path. Navigating to another repo swaps the resulting servers in the session's
   location and refreshes the MCP list. Changes reload while the session is active; runtime servers

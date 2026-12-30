@@ -33,7 +33,7 @@ impl App {
     }
 
     pub fn set_mcp_profile(&mut self, name: &str, tx: &mut Tx) -> bool {
-        if !self.mcp_json.select_profile(name) {
+        if !self.mcp_json.select_profile(name, self.clock) {
             tx.instant();
             return false;
         }
@@ -336,6 +336,7 @@ mod tests {
         let mut s = app();
         let mut tx = Tx::default();
         s.cfg.mcp_profile = Some("work".into());
+        s.mcp_json = crate::mcp_json::State::default();
         s.mcp_json.set_profiles(vec!["work".into(), "personal".into()]);
         let dir = s.directory.clone();
         opencode_feature_mcp::open_dialog(&mut s, dir, None, &mut tx);
