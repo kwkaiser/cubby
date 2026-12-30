@@ -35,6 +35,7 @@ let
     lib.optionalAttrs (keys != { }) { inherit keys; }
     // explicit
     // lib.optionalAttrs (cfg.mcpProfile != null) { mcp_profile = cfg.mcpProfile; }
+    // lib.optionalAttrs (cfg.defaultModel != null) { default_model = cfg.defaultModel; }
   );
   mcpConfig = {
     mcpServers = cfg.mcpServers;
@@ -155,6 +156,17 @@ in
       description = ''
         Default MCP profile when Cubby has no saved profile choice from the UI.
         Written as `mcp_profile` to {file}`$XDG_CONFIG_HOME/cubby/config.toml`.
+      '';
+    };
+
+    defaultModel = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "amazon-bedrock/us.anthropic.claude-sonnet-5-5#high";
+      description = ''
+        Model new sessions start on, as `providerID/modelID`, optionally with
+        `#variant`, when no default is chosen on Cubby's Settings page. Written
+        as `default_model` to {file}`$XDG_CONFIG_HOME/cubby/config.toml`.
       '';
     };
 

@@ -1,0 +1,135 @@
+diff --git a/packages/core/src/config.ts b/packages/core/src/config.ts
+index 1a8cfa1f..3bdb2653 100644
+--- a/packages/core/src/config.ts
++++ b/packages/core/src/config.ts
+@@ -669,8 +669,10 @@ function applyPatch(text: string, patch: Patch) {
+         withShell,
+       )
+     : withShell
+-  if (patch.experimental?.mcp_apps === undefined) return withAgents
+-  return editConfigJson(withAgents, ["experimental", "mcp_apps"], patch.experimental.mcp_apps ?? undefined)
++  return (["mcp_apps", "cubby_default_model"] as const).reduce((current, key) => {
++    const value = patch.experimental?.[key]
++    return value === undefined ? current : editConfigJson(current, ["experimental", key], value ?? undefined)
++  }, withAgents)
+ }
+ 
+ function applyAgentModelPatch(text: string, id: string, model: string | null) {
+diff --git a/packages/core/src/tool/plugin/cross-session.ts b/packages/core/src/tool/plugin/cross-session.ts
+index 5ace4479..201c6a26 100644
+--- a/packages/core/src/tool/plugin/cross-session.ts
++++ b/packages/core/src/tool/plugin/cross-session.ts
+@@ -30,7 +30,8 @@ const CreateInput = Schema.Struct({
+   }),
+   agent: Schema.optionalKey(NonEmpty),
+   model: Schema.optionalKey(NonEmpty).annotate({
+-    description: 'Model reference: "providerID/modelID" or "providerID/modelID#variant". Defaults to this session\'s.',
++    description:
++      'Model reference: "providerID/modelID" or "providerID/modelID#variant". Omit unless the user named a model; the user\'s default is used.',
+   }),
+   prompt: Schema.optionalKey(NonEmpty),
+ })
+@@ -105,9 +106,15 @@ export const Plugin = {
+               const agent = yield* agents.resolve(input.agent)
+               if (agent === undefined || agent.hidden || agent.mode === "subagent")
+                 return yield* new ToolFailure({ message: `Agent ${input.agent ?? "default"} can't run a session.` })
++              const preferred = (yield* config.entries())
++                .flatMap((entry) => (entry.type === "document" ? (entry.info.experimental?.cubby_default_model ?? []) : []))
++                .at(-1)
+               const model =
+                 input.model === undefined
+-                  ? from.model
++                  ? preferred === undefined
++                    ? from.model
++                    : (agent.model ??
++                      (yield* Model.resolveRef(models, preferred).pipe(Effect.orElseSucceed(() => from.model))))
+                   : yield* Model.resolveRef(models, input.model).pipe(
+                       Effect.mapError((error) => new ToolFailure({ message: error.reason })),
+                     )
+diff --git a/packages/core/test/tool-cross-session.test.ts b/packages/core/test/tool-cross-session.test.ts
+index aa1d67fb..42bc349d 100644
+--- a/packages/core/test/tool-cross-session.test.ts
++++ b/packages/core/test/tool-cross-session.test.ts
+@@ -4,6 +4,7 @@ import { Agent } from "@opencode/core/agent"
+ import { Config } from "@opencode/core/config"
+ import { Database } from "@opencode/core/database/database"
+ import { Location } from "@opencode/core/location"
++import { Model as ModelService } from "@opencode/core/model"
+ import { Plugin } from "@opencode/core/plugin"
+ import { PluginHooks } from "@opencode/core/plugin/hooks"
+ import { PluginHost } from "@opencode/core/plugin/host"
+@@ -88,6 +89,47 @@ describe("cross-session tools", () => {
+     }),
+   )
+ 
++  it.effect("create picks the named model, then the agent's, then the configured default, then the caller's", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const agents = yield* Agent.Service
++      const config = yield* Config.Test
++      const sessions = yield* Session.Service
++      const providers = yield* Provider.Service
++      const models = yield* ModelService.Service
++      const providerID = Provider.ID.make("test")
++      const ref = (id: string) => Model.Ref.make({ providerID, id: Model.ID.make(id) })
++      yield* providers.transform((editor) =>
++        editor.update(providerID, (provider) => void (provider.activation = "enabled")),
++      )
++      yield* models.transform((editor) => {
++        for (const id of ["caller", "named", "preferred", "own"]) editor.update(providerID, Model.ID.make(id), () => {})
++      })
++      const caller = yield* sessions.create({ location: (yield* root()).location, model: ref("caller") })
++      const create = (input: string) =>
++        run(caller.id, `tools.opencode.session.create(${input})`).pipe(
++          Effect.flatMap((output) => sessions.get(JSON.parse(output).sessionID)),
++          Effect.map((session) => session.model?.id),
++        )
++      const prefer = (model: string) =>
++        config.setEntries([
++          new Document({
++            type: "document",
++            info: new Info({ experimental: new ConfigExperimental.Info({ cubby_default_model: model }) }),
++          }),
++        ])
++      expect(yield* create(`{}`)).toBe(Model.ID.make("caller"))
++      yield* prefer("test/preferred")
++      expect(yield* create(`{}`)).toBe(Model.ID.make("preferred"))
++      expect(yield* create(`{ model: "test/named" }`)).toBe(Model.ID.make("named"))
++      yield* prefer("test/missing")
++      expect(yield* create(`{}`)).toBe(Model.ID.make("caller"))
++      yield* prefer("test/preferred")
++      yield* agents.transform((editor) => editor.update(Agent.defaultID, (agent) => void (agent.model = ref("own"))))
++      expect(yield* create(`{}`)).toBe(Model.ID.make("own"))
++    }),
++  )
++
+   it.effect("prompt delivers to the caller itself and to a subagent", () =>
+     Effect.gen(function* () {
+       const { root, child, run } = yield* setup
+diff --git a/packages/schema/src/config.ts b/packages/schema/src/config.ts
+index a2408300..998b3399 100644
+--- a/packages/schema/src/config.ts
++++ b/packages/schema/src/config.ts
+@@ -134,6 +134,7 @@ export const Patch = Schema.Struct({
+   agents: Schema.Record(Schema.NonEmptyString, AgentPatch).pipe(optional),
+   experimental: Schema.Struct({
+     mcp_apps: Schema.NullOr(Schema.Boolean).pipe(optional),
++    cubby_default_model: Schema.NullOr(ConfigModel.Short).pipe(optional),
+   }).pipe(optional),
+ }).annotate({ identifier: "Config.Patch" })
+ export interface Patch extends Schema.Schema.Type<typeof Patch> {}
+diff --git a/packages/schema/src/config/experimental.ts b/packages/schema/src/config/experimental.ts
+index c26444b2..20fbb386 100644
+--- a/packages/schema/src/config/experimental.ts
++++ b/packages/schema/src/config/experimental.ts
+@@ -65,6 +65,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
+       description:
+         "Settings for the generate_image tool, which is offered while a connected provider has an image model.",
+     }),
++  cubby_default_model: Schema.String.pipe(optional).annotate({
++    description:
++      "Default model Cubby users chose for sessions the session.create tool starts without one, as providerID/modelID or providerID/modelID#variant.",
++  }),
+   subagent_depth: NonNegativeInt.pipe(optional).annotate({
+     description: "Maximum subagent nesting depth. Defaults to 2.",
+   }),

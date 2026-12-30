@@ -94,8 +94,34 @@ The opencode server built by cubby's flake also patches the server's system prom
 Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Refresh the
 patch when bumping the pinned revision.
 
+`nix/cubby-default-model.patch`, applied after it, adds `experimental.cubby_default_model` to
+OpenCode's config and to `PATCH /api/experimental/config`, and makes the `session.create` tool use
+it (see Default model). It carries its own test in `packages/core/test/tool-cross-session.test.ts`.
+Refresh it with the other patch.
+
+A second patch, `nix/cubby-session-lookup.patch`, gives every local session
+`opencode.session.list`, `search` and `read`, so an agent can find an earlier session the user
+refers to and prompt it instead of starting over. They cover all projects, read tags from
+`metadata["cubby.tags"]`, and include a test
+(`packages/core/test/tool-session-lookup.test.ts`, run with `bun test` there). `search` always
+matches titles, tags and directories, but scans only the newest 50,000 messages for text and says
+so with `partial`. They replace upstream's `search` and `read` when its `sqlite_fts` flag is on.
+`busy` covers only work run by the server answering the call.
+
 ## What cubby adds
 
+- **Default model**: `default_model` in `config.toml`, or the Default model section in Settings,
+  sets the model new top-level sessions start on: composer drafts, voice requests that start a
+  session, and `session.create` calls that name no model. The Settings choice wins over
+  `config.toml` and is saved in `~/.local/state/cubby/default_model.toml`; "From cubby's config"
+  drops it, and "Automatic" means no default, even if `config.toml` has one. A model named
+  explicitly or picked in the composer wins, then the agent's own model, then this default, then
+  what would have happened without it. Existing sessions keep their model. A default the server
+  doesn't offer raises a notice and is skipped. So that `session.create` can use it, cubby writes
+  the value to `experimental.cubby_default_model` in the server's global OpenCode config
+  (`~/.config/opencode/opencode.jsonc`) on connect and on change. It never touches `model`, which
+  other OpenCode clients read, and does not write to paired remote servers. A server built without
+  the patch is left alone and cubby says so; restart it with cubby's build.
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
   forks as their own entries; subagents are not nested under a parent row. Server lineage
   (`parent` for subagents and `fork_source` for forks) appears above the transcript as clickable
@@ -104,11 +130,11 @@ patch when bumping the pinned revision.
   to resize it between 136 and 640 pt; the width is remembered in state while the default comes
   from `sidebar_width`. A navigation mode moves through and reorders the flat list with vim keys,
   opens sessions, edits tags, and archives or restores them.
-- **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
-  `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
-  dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
+- **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept on the server in each
+  session's metadata as `cubby.tags`, the full list (see Tag sync below); `archived` is the server's
+  own archive and `voice` marks sessions that voice started or spoke to. The tag picker (`C-a t`) edits tags, and the sidebar can be
   filtered to sessions carrying every selected tag (`C-a b t`). The task picker (`C-a G`) stores
-  a per-session TMT task association in the same state file. New sessions are
+  a per-session TMT task association in `~/.local/state/cubby/tags.toml`. New sessions are
   tagged from their first message, or their first two if the first gives no tags, using the
   predefined tags and a model configured under `[auto_tags]` or the Settings page. Decision
   models answer predicate questions; chat models are asked for a JSON list of matching tags, so
@@ -117,8 +143,28 @@ patch when bumping the pinned revision.
   elsewhere since cubby last ran are queued a few at a time; progress and the model chosen in
   Settings are kept in `~/.local/state/cubby/auto_tags.toml`. Editing a session's tags by hand stops auto-tagging it. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
-  session in another directory. The same TOML stores the dragged sidebar width and navigation
+  session in another directory. `tags.toml` also stores the defined tags and the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
+- **Tag sync** (`src/tag_sync.rs`): `tags.toml` holds a copy of every session's tags plus `synced`,
+  the list last agreed with the server. A session whose two lists differ has an unsent edit, so
+  edits made offline are sent later, even after a restart. Session lists and
+  `session.metadata.updated` events only flag sessions that differ; cubby then reads that session,
+  merges both sides' additions and removals, and writes back only if needed, keeping other metadata.
+  If both sides set the same `key=`, cubby's value wins. Tags saved before syncing are copied to
+  sessions without the key, while an empty list on the server means no tags. OpenCode has no
+  conditional metadata write, so two writers within the same few milliseconds can still lose one.
+  Tags from elsewhere join the defined tags and stop auto-tagging that session, except `voice`.
+  Forks start with a copy of their source's tags. Subagents inherit the metadata too, but cubby
+  ignores it until a subagent gets a tag its parent lacks. Archived sessions are compared when the
+  archived list loads.
+- **Tag tool** (`nix/cubby-session-tags.patch`): sessions can call
+  `tools.opencode.session.tag({ sessionID?, add?, remove? })` to read or change tags on themselves
+  or any other session. `archived` is refused; `voice` is allowed, but cubby puts it back on a
+  session whose messages include a voice request. `tools.opencode.session.create` tags the new
+  session `voice` when the caller's latest user message is a voice delegation, or came from another
+  session while the caller is tagged `voice`; a subagent whose own message is neither follows its
+  parent. A typed prompt in a voice session doesn't pass the tag on. Refresh the patch when bumping
+  the pinned revision.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
   renaming. `C-a G` picks the TMT task associated with a session; `C-a S-<number>` opens that
   terminal in the associated task's worktree, falling back to the active session's task worktree,
@@ -195,7 +241,7 @@ patch when bumping the pinned revision.
   delegation it can't send another until you speak again. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
-  button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
+  button opens a full-page settings view with Voice, Tagging and Default model sections; Tagging chooses the
   tagging provider and model from the models the current OpenCode server offers. Amazon Bedrock's
   Nova Sonic models skip OpenCode: `src/voice_bedrock.rs` opens Bedrock's bidirectional stream with
   the AWS SDK and the usual AWS credentials (environment, `~/.aws` profile, SSO). Settings can pin a
@@ -278,6 +324,8 @@ its defaults. `nav` actions work on the flat session list; `picker` binds tag ed
 binds the sidebar tag filter, and `find` binds the in-session find bar.
 
 ```toml
+default_model = "amazon-bedrock/us.anthropic.claude-sonnet-5-5#high" # "#variant" is optional
+
 [keys.global]
 leader = "ctrl+b"
 
@@ -313,6 +361,7 @@ programs.cubby = {
     url = "https://mcp.notion.com/mcp";
   };
   mcpProfile = "work";
+  defaultModel = "amazon-bedrock/us.anthropic.claude-sonnet-5-5";
   dictation = {
     enable = true;
     model = "parakeet_unified_en";

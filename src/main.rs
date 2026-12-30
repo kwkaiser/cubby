@@ -4,6 +4,7 @@ mod autotag;
 mod bridge;
 mod config;
 mod connect;
+mod default_model;
 mod diagrams;
 mod dictation;
 mod dock;
@@ -29,6 +30,7 @@ mod session_poll;
 mod steps;
 mod suggest;
 mod sync;
+mod tag_sync;
 mod tags;
 mod task_review;
 mod tasks;
@@ -78,6 +80,9 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= events::poll(s, tx);
     changed |= session_poll::poll(s, now, tx);
     changed |= s.poll_unseen(tx);
+    if !s.headless {
+        changed |= tag_sync::poll(s, tx);
+    }
     changed |= autotag::poll(s, tx);
     changed |= suggest::poll(s, tx);
     changed |= s.sync_plugins(tx);
@@ -97,6 +102,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= dictation::poll(s, now, tx);
     changed |= voice_call::poll(s, tx);
     changed |= settings::poll(s);
+    changed |= default_model::poll(s);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= s.view.media.poll();

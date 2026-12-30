@@ -121,6 +121,8 @@ pub struct App {
     pub servers_dialog: Option<crate::remote::ServersDialog>,
     pub tags: crate::tags::Tags,
     pub auto_tags: crate::autotag::State,
+    pub default_model: crate::default_model::State,
+    pub tag_sync: crate::tag_sync::State,
     pub children: HashMap<String, Vec<SessionInfo>>,
     pub children_asked: HashSet<String>,
     pub nav: Option<String>,
@@ -245,6 +247,8 @@ impl App {
             servers_dialog: None,
             tags,
             auto_tags: Default::default(),
+            default_model: Default::default(),
+            tag_sync: Default::default(),
             children: HashMap::new(),
             children_asked: HashSet::new(),
             nav: None,
@@ -297,6 +301,10 @@ impl App {
             self.auto_tags = crate::autotag::State::load();
             self.auto_tags.apply_saved_model(&mut self.cfg.auto_tags);
         }
+        self.default_model = crate::default_model::State::load();
+        if self.headless {
+            self.default_model = std::mem::take(&mut self.default_model).read_only();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let cfg = self.cfg.clone();
         let paired = self.remote.selected().cloned();
@@ -334,6 +342,7 @@ impl App {
 
     pub fn refresh_sessions(&mut self) {
         self.sessions_epoch += 1;
+        self.session_poll.hurry();
         self.read(Request::Sessions { epoch: self.sessions_epoch });
     }
 
@@ -477,6 +486,7 @@ impl App {
         }
         self.tags.forget(id);
         self.auto_tags.forget(id);
+        self.tag_sync.forget(id);
         self.save_tags();
         crate::voice_call::forget_session(self, id);
         self.transcripts.remove(id);

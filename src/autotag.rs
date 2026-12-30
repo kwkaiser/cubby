@@ -122,6 +122,11 @@ impl State {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn settled(&self, session: &str) -> bool {
+        self.ledger.sessions.get(session).is_some_and(|entry| entry.done)
+    }
+
     pub fn apply_saved_model(&self, cfg: &mut AutoTags) {
         if let Some(saved) = &self.ledger.model {
             let saved = saved.trim();
@@ -267,7 +272,7 @@ fn advance(s: &mut App, tx: &mut Tx) {
     let mut settled = Vec::new();
     for info in s.sessions.iter().filter(|info| info.parent.is_none() && !info.is_archived()) {
         let Some(entry) = s.auto_tags.ledger.sessions.get(&*info.id) else { continue };
-        if entry.done || s.auto_tags.pending.contains_key(&*info.id) {
+        if entry.done || s.auto_tags.pending.contains_key(&*info.id) || s.tag_sync.checking(&info.id) {
             continue;
         }
         if tagged(s, &info.id) {
