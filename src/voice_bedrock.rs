@@ -329,7 +329,7 @@ impl Worker<'_> {
                 self.stale |= voice != self.voice;
                 self.voice = voice;
             }
-            RealtimeCommand::CreateResponse | RealtimeCommand::Close => {}
+            RealtimeCommand::Truncate { .. } | RealtimeCommand::CreateResponse | RealtimeCommand::Close => {}
         }
     }
 

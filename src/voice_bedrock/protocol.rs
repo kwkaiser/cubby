@@ -277,7 +277,7 @@ impl Turns {
                     && let Some(pcm) = body["content"].as_str().and_then(|content| STANDARD.decode(content).ok())
                 {
                     self.begin_reply(&mut out);
-                    out.push(RealtimeEvent::OutputAudio(pcm));
+                    out.push(RealtimeEvent::OutputAudio(pcm, None));
                 }
             }
             "toolUse" => self.tool_use(body, &mut out),
@@ -580,11 +580,11 @@ mod tests {
             RealtimeEvent::InputTranscriptDone("check the build".into()),
             RealtimeEvent::OutputTranscriptDelta("Sure.".into()),
         ]);
-        assert_eq!(feed.audio("s1", "PARTIAL_TURN"), [RealtimeEvent::OutputAudio(vec![0, 255, 42, 128])]);
+        assert_eq!(feed.audio("s1", "PARTIAL_TURN"), [RealtimeEvent::OutputAudio(vec![0, 255, 42, 128], None)]);
         assert_eq!(feed.text("a2", "ASSISTANT", "SPECULATIVE", "On it.", "PARTIAL_TURN"), [RealtimeEvent::OutputTranscriptDelta(" On it.".into())]);
         assert!(!feed.turns.settled());
         assert_eq!(feed.audio("s2", "END_TURN"), [
-            RealtimeEvent::OutputAudio(vec![0, 255, 42, 128]),
+            RealtimeEvent::OutputAudio(vec![0, 255, 42, 128], None),
             RealtimeEvent::OutputTranscriptDone("Sure. On it.".into()),
             RealtimeEvent::ResponseDone,
         ]);

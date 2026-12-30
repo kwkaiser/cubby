@@ -150,7 +150,7 @@ impl State {
 
     pub fn feed(&self, pcm: &[u8]) {
         if let Some(listener) = self.listener.as_ref().filter(|listener| listener.mode == Mode::Call) {
-            let _ = listener.audio.send(AudioEvent::Mic(pcm.to_vec()));
+            let _ = listener.audio.send(AudioEvent::Mic { pcm: pcm.to_vec(), voice: false });
         }
     }
 
@@ -276,7 +276,7 @@ impl Worker {
             match self.audio_rx.recv_timeout(PUSH_EVERY) {
                 Ok(first) => for event in std::iter::once(first).chain(self.audio_rx.try_iter()) {
                     match event {
-                        AudioEvent::Mic(pcm) => {
+                        AudioEvent::Mic { pcm, .. } => {
                             let input: Vec<f32> = pcm.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
                             rate.push(&input, &mut samples);
                         }
@@ -362,7 +362,7 @@ mod tests {
         assert!(!passive_stub.running());
         assert!(call_stub.running());
         state.feed(&[1, 2]);
-        assert!(matches!(call_stub.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [1, 2]));
+        assert!(matches!(call_stub.audio.try_recv(), Ok(AudioEvent::Mic { pcm, .. }) if pcm == [1, 2]));
 
         assert!(state.sync(None, |_| panic!("paused")));
         assert!(!call_stub.running());
@@ -492,7 +492,7 @@ mod tests {
         let hex = FakeHex::start("wake-drop", &[]);
         let listener = Listener::start(Mode::Call, hex.endpoint(), None);
         assert_eq!(next(&listener), Notice::Listening);
-        listener.audio.send(AudioEvent::Mic(vec![0; 4800])).unwrap();
+        listener.audio.send(AudioEvent::Mic { pcm: vec![0; 4800], voice: false }).unwrap();
         hex.wait_for("/streams/1/audio");
         drop(listener);
         hex.wait_for("/streams/1/cancel");

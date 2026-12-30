@@ -5,6 +5,7 @@ use rune_kit::{Select, SelectOption};
 use serde_json::Value;
 
 use crate::voice_bedrock;
+use crate::voice_call::BargeIn;
 
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 pub const DEFAULT_VOICE: &str = "alloy";
@@ -250,6 +251,34 @@ pub fn voice_select(key: &str, current: &str, nova: Option<&voice_bedrock::Model
         .label("Voice")
         .placeholder("Voice")
         .current(Some(current.as_str()))
+}
+
+const ALWAYS: &str = "always";
+const OFF: &str = "off";
+
+pub fn barge_in_choice(id: &str) -> BargeIn {
+    match id {
+        ALWAYS => BargeIn::Always,
+        OFF => BargeIn::Off,
+        _ => BargeIn::Auto,
+    }
+}
+
+pub fn barge_in_select(key: &str, current: BargeIn) -> Select {
+    let id = match current {
+        BargeIn::Auto => AUTOMATIC,
+        BargeIn::Always => ALWAYS,
+        BargeIn::Off => OFF,
+    };
+    let options = vec![
+        SelectOption::new(AUTOMATIC, "Automatic").detail("Interrupt by speaking; the assistant's echo is ignored"),
+        SelectOption::new(ALWAYS, "Always").detail("Microphone stays open; use with headphones"),
+        SelectOption::new(OFF, "Off").detail("Microphone is silenced while the assistant speaks"),
+    ];
+    Select::options(key, options)
+        .label("Interruptions")
+        .placeholder("Interruptions")
+        .current(Some(id))
 }
 
 const PROFILE_PREFIX: &str = "profile:";

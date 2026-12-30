@@ -200,6 +200,17 @@ patch when bumping the pinned revision.
   profile and region, saved under `[aws]` in `voice.toml`. Bedrock API keys don't work for voice.
   Bedrock ends a stream after eight minutes, so cubby moves the call to a new one with its history
   during a pause from six minutes on; a changed voice applies the same way.
+- **Interrupting a voice call**: `src/voice_audio.rs` cancels the assistant's echo using the exact
+  mix it plays, then looks for a voice in what is left. About 60 ms of voice lowers the assistant's
+  volume; about 90 ms opens the microphone to the voice service, which first gets the previous
+  300 ms so opening words aren't lost. The service confirms the interruption and playback stops;
+  otherwise the volume returns and the microphone closes after 800 ms of quiet. Detection is
+  stricter for the first two seconds of playback and after an audio device change. OpenAI is also
+  told how much of the reply was heard; other services aren't until that is verified with them.
+  The Interruptions setting is saved as `barge_in` in `voice.toml`: `auto` (the default), `always`
+  keeps the microphone open and suits headphones, and `off` silences it while the assistant
+  speaks. `auto` behaves like `off` if echo cancellation is unavailable. The wake word listener
+  hears the microphone in every mode, and mute always wins.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a

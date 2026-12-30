@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -21,9 +22,25 @@ const FRAME: usize = SAMPLE_RATE as usize / 100;
 const CHUNK: usize = SAMPLE_RATE as usize * CHUNK_MS as usize / 1000;
 const QUEUE_SIZE: usize = 512;
 
+const DUCK_GAIN: f32 = 0.3;
+const DUCK_ATTACK: f32 = 0.02;
+const DUCK_RELEASE: f32 = 0.2;
+const VOICE_FRAMES: u32 = 9;
+const STRICT_VOICE_FRAMES: u32 = 16;
+const QUIET_FRAMES: u32 = 80;
+const WARMUP_FRAMES: u32 = 200;
+const VOICE_LEVEL: f32 = -45.0;
+const STRICT_VOICE_LEVEL: f32 = -40.0;
+const MAX_VOICE_LEVEL: f32 = -30.0;
+const RENDER_LEVEL: f32 = -50.0;
+const SILENCE_LEVEL: f32 = -90.0;
+const NOISE_MARGIN: f32 = 12.0;
+const NOISE_RISE: f32 = 0.05;
+const NOISE_FLOOR: f32 = -60.0;
+
 #[derive(Debug)]
 pub enum AudioEvent {
-    Mic(Vec<u8>),
+    Mic { pcm: Vec<u8>, voice: bool },
     Warning(String),
     Error(String),
 }
@@ -87,7 +104,7 @@ impl Channel {
         }
     }
 
-    fn push(&mut self, pcm: &[u8]) {
+    fn push(&mut self, pcm: &[u8]) -> usize {
         let mut input = Vec::with_capacity(pcm.len().div_ceil(2));
         let mut bytes = pcm.iter().copied();
         if let Some(first) = self.pending_byte.take() {
@@ -105,6 +122,7 @@ impl Channel {
             }
         }
         self.resampler.push(&input, &mut self.samples);
+        input.len()
     }
 
     fn clear(&mut self) {
@@ -117,6 +135,11 @@ impl Channel {
 struct Playback {
     speech: Channel,
     cue: Channel,
+    rate: u32,
+    pushed: u64,
+    ducking: bool,
+    ducked: bool,
+    gain: f32,
 }
 
 impl Playback {
@@ -124,19 +147,44 @@ impl Playback {
         Self {
             speech: Channel::new(rate),
             cue: Channel::new(rate),
+            rate,
+            pushed: 0,
+            ducking: false,
+            ducked: false,
+            gain: 1.0,
         }
     }
 
-    fn push(&mut self, pcm: &[u8]) {
-        self.speech.push(pcm);
+    fn push(&mut self, pcm: &[u8]) -> Range<u64> {
+        let start = self.pushed;
+        self.pushed += self.speech.push(pcm) as u64;
+        start..self.pushed
+    }
+
+    fn played(&self) -> u64 {
+        let queued = self.speech.samples.len() as u64 * u64::from(SAMPLE_RATE);
+        self.pushed.saturating_sub(queued.div_ceil(u64::from(self.rate)))
+    }
+
+    fn set_ducking(&mut self, enabled: bool) {
+        self.ducking = enabled;
+        self.ducked &= enabled;
+    }
+
+    fn duck(&mut self, on: bool) {
+        self.ducked = on && self.ducking && (self.ducked || self.playing_speech());
     }
 
     fn push_cue(&mut self, pcm: &[u8]) {
         self.cue.push(pcm);
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> u64 {
+        let played = self.played();
         self.speech.clear();
+        self.ducked = false;
+        self.gain = 1.0;
+        played
     }
 
     fn clear_cue(&mut self) {
@@ -153,8 +201,11 @@ impl Playback {
     }
 
     fn pull(&mut self, output: &mut [f32]) {
+        let (target, seconds) = if self.ducked { (DUCK_GAIN, DUCK_ATTACK) } else { (1.0, DUCK_RELEASE) };
+        let step = (1.0 - DUCK_GAIN) / (seconds * self.rate as f32);
         for sample in output {
-            let speech = self.speech.samples.pop_front().unwrap_or(0.0);
+            self.gain += (target - self.gain).clamp(-step, step);
+            let speech = self.speech.samples.pop_front().unwrap_or(0.0) * self.gain;
             let cue = self.cue.samples.pop_front().unwrap_or(0.0);
             *sample = (speech + cue).clamp(-1.0, 1.0);
         }
@@ -243,15 +294,35 @@ impl AudioEngine {
         }
     }
 
-    pub fn play(&self, pcm: &[u8]) {
-        let mut playback = lock(&self.playback);
-        if self.running.load(Ordering::Acquire) {
-            playback.push(pcm);
+    #[cfg(test)]
+    pub fn stub() -> Self {
+        Self {
+            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
+            running: Arc::new(AtomicBool::new(true)),
+            mute: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(None),
         }
     }
 
-    pub fn clear(&self) {
-        lock(&self.playback).clear();
+    #[cfg(test)]
+    pub fn pull(&self, samples: usize) -> Vec<f32> {
+        let mut output = vec![0.0; samples];
+        lock(&self.playback).pull(&mut output);
+        output
+    }
+
+    pub fn play(&self, pcm: &[u8]) -> Range<u64> {
+        let mut playback = lock(&self.playback);
+        let pcm = if self.running.load(Ordering::Acquire) { pcm } else { &[] };
+        playback.push(pcm)
+    }
+
+    pub fn clear(&self) -> u64 {
+        lock(&self.playback).clear()
+    }
+
+    pub fn set_ducking(&self, enabled: bool) {
+        lock(&self.playback).set_ducking(enabled);
     }
 
     pub fn playing_speech(&self) -> bool {
@@ -353,7 +424,7 @@ fn run_capture(
         .default_input_config()
         .map_err(|error| format!("Cannot configure microphone: {error}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
-    let stream = open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), events.clone())?;
+    let stream = open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), Arc::default(), events.clone())?;
     stream
         .play()
         .map_err(|error| format!("Cannot start microphone: {error}"))?;
@@ -370,7 +441,7 @@ fn run_capture(
         }
         if samples.len() >= CHUNK {
             let pcm = samples.drain(..).flat_map(pcm_sample).collect();
-            if events.send(AudioEvent::Mic(pcm)).is_err() {
+            if events.send(AudioEvent::Mic { pcm, voice: false }).is_err() {
                 break;
             }
         }
@@ -405,6 +476,12 @@ fn send_samples<T>(
             }
         }
         Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+fn note_reroute(error: &cpal::Error, rerouted: &AtomicBool) {
+    if error.kind() == cpal::ErrorKind::DeviceChanged {
+        rerouted.store(true, Ordering::Release);
     }
 }
 
@@ -448,6 +525,7 @@ fn run_audio(
         .default_output_config()
         .map_err(|error| format!("Cannot configure output audio: {error}"))?;
     let playback = Arc::new(Mutex::new(Playback::new(output_config.sample_rate())));
+    let rerouted = Arc::new(AtomicBool::new(false));
     let (mic_tx, mic_rx) = mpsc::sync_channel(QUEUE_SIZE);
     let (render_tx, render_rx) = mpsc::sync_channel(QUEUE_SIZE);
     let output_stream = open_output(
@@ -455,14 +533,17 @@ fn run_audio(
         &output_config,
         playback.clone(),
         render_tx,
+        rerouted.clone(),
         events.clone(),
     )?;
-    let input_stream = open_input(&input, &input_config, mic_tx, mute.clone(), events.clone())?;
+    let input_stream = open_input(&input, &input_config, mic_tx, mute.clone(), rerouted.clone(), events.clone())?;
     let mut processor = Processor::new(
         input_config.sample_rate(),
         output_config.sample_rate(),
         events.clone(),
     );
+    processor.playback = Some(playback.clone());
+    processor.rerouted = rerouted;
     output_stream
         .play()
         .map_err(|error| format!("Cannot start output audio: {error}"))?;
@@ -485,11 +566,12 @@ fn open_input(
     config: &cpal::SupportedStreamConfig,
     tx: SyncSender<MicSamples>,
     mute: Arc<AtomicU64>,
+    rerouted: Arc<AtomicBool>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     macro_rules! build {
         ($ty:ty) => {
-            input_stream::<$ty>(device, config.config(), tx, mute, events)
+            input_stream::<$ty>(device, config.config(), tx, mute, rerouted, events)
         };
     }
     match config.sample_format() {
@@ -514,6 +596,7 @@ fn input_stream<T: SizedSample>(
     config: cpal::StreamConfig,
     tx: SyncSender<MicSamples>,
     mute: Arc<AtomicU64>,
+    rerouted: Arc<AtomicBool>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String>
 where
@@ -553,6 +636,7 @@ where
                 data_warned.store(false, Ordering::Relaxed);
             },
             move |error| {
+                note_reroute(&error, &rerouted);
                 emit_stream_error(&errors, "Microphone", error, &error_warned);
             },
             Some(Duration::from_secs(5)),
@@ -565,11 +649,12 @@ fn open_output(
     config: &cpal::SupportedStreamConfig,
     playback: Arc<Mutex<Playback>>,
     tx: SyncSender<Vec<f32>>,
+    rerouted: Arc<AtomicBool>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     macro_rules! build {
         ($ty:ty) => {
-            output_stream::<$ty>(device, config.config(), playback, tx, events)
+            output_stream::<$ty>(device, config.config(), playback, tx, rerouted, events)
         };
     }
     match config.sample_format() {
@@ -594,6 +679,7 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     config: cpal::StreamConfig,
     playback: Arc<Mutex<Playback>>,
     tx: SyncSender<Vec<f32>>,
+    rerouted: Arc<AtomicBool>,
     events: mpsc::Sender<AudioEvent>,
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels).max(1);
@@ -615,11 +701,52 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
                 data_warned.store(false, Ordering::Relaxed);
             },
             move |error| {
+                note_reroute(&error, &rerouted);
                 emit_stream_error(&errors, "Output", error, &error_warned);
             },
             Some(Duration::from_secs(5)),
         )
         .map_err(|error| format!("Cannot open output audio: {error}"))
+}
+
+fn decibels(samples: &[f32]) -> f32 {
+    let power = samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len().max(1) as f32;
+    (10.0 * power.log10()).max(SILENCE_LEVEL)
+}
+
+struct VoiceDetector {
+    floor: f32,
+    run: u32,
+    quiet: u32,
+    speaking: bool,
+    voice: bool,
+}
+
+impl Default for VoiceDetector {
+    fn default() -> Self {
+        Self { floor: NOISE_FLOOR, run: 0, quiet: 0, speaking: false, voice: false }
+    }
+}
+
+impl VoiceDetector {
+    fn push(&mut self, frame: &[f32], strict: bool) {
+        let (needed, least) = if strict {
+            (STRICT_VOICE_FRAMES, STRICT_VOICE_LEVEL)
+        } else {
+            (VOICE_FRAMES, VOICE_LEVEL)
+        };
+        let level = decibels(frame);
+        self.floor = level.max(NOISE_FLOOR).min(self.floor + NOISE_RISE);
+        let threshold = (self.floor + NOISE_MARGIN).clamp(least, MAX_VOICE_LEVEL);
+        self.run = if level > threshold { (self.run + 1).min(needed) } else { self.run.saturating_sub(1) };
+        self.speaking = self.run >= needed * 2 / 3;
+        self.voice = self.run >= needed || self.voice && self.run > 0;
+        self.quiet = if self.speaking { 0 } else { self.quiet.saturating_add(1) };
+    }
+
+    fn settled(&self) -> bool {
+        self.quiet >= QUIET_FRAMES
+    }
 }
 
 struct Processor {
@@ -630,7 +757,12 @@ struct Processor {
     mic: VecDeque<f32>,
     render: VecDeque<f32>,
     chunk: Vec<u8>,
+    voice: bool,
     mute: u64,
+    detector: VoiceDetector,
+    warmup: u32,
+    playback: Option<Arc<Mutex<Playback>>>,
+    rerouted: Arc<AtomicBool>,
 }
 
 impl Processor {
@@ -665,7 +797,35 @@ impl Processor {
             mic: VecDeque::new(),
             render: VecDeque::new(),
             chunk: Vec::with_capacity(CHUNK * 2),
+            voice: false,
             mute: 0,
+            detector: VoiceDetector::default(),
+            warmup: WARMUP_FRAMES,
+            playback: None,
+            rerouted: Arc::default(),
+        }
+    }
+
+    fn duck(&self, on: bool) {
+        if let Some(playback) = &self.playback {
+            lock(playback).duck(on);
+        }
+    }
+
+    fn reset_voice(&mut self) {
+        self.detector = VoiceDetector::default();
+        self.voice = false;
+        self.duck(false);
+    }
+
+    fn detect(&mut self, frame: &[f32]) {
+        let settled = self.detector.settled();
+        self.detector.push(frame, self.warmup > 0);
+        self.voice |= self.detector.voice;
+        if self.detector.speaking {
+            self.duck(true);
+        } else if self.detector.settled() && !settled {
+            self.duck(false);
         }
     }
 
@@ -703,11 +863,17 @@ impl Processor {
     }
 
     fn render(&mut self, samples: &[f32]) {
+        if self.rerouted.swap(false, Ordering::AcqRel) {
+            self.warmup = WARMUP_FRAMES;
+        }
         self.render_rate.push(samples, &mut self.render);
         while self.render.len() >= FRAME {
             let mut frame = [0.0; FRAME];
             for sample in &mut frame {
                 *sample = self.render.pop_front().unwrap_or(0.0);
+            }
+            if decibels(&frame) > RENDER_LEVEL {
+                self.warmup = self.warmup.saturating_sub(1);
             }
             let mut out = [0.0; FRAME];
             if let Some(aec) = &mut self.aec {
@@ -719,6 +885,7 @@ impl Processor {
                         "Echo cancellation unavailable: {result:?}"
                     )));
                     self.aec = None;
+                    self.reset_voice();
                 }
             }
         }
@@ -730,6 +897,7 @@ impl Processor {
             self.mic.clear();
             self.mic_rate.reset();
             self.chunk.clear();
+            self.reset_voice();
             self.mute = state;
         }
         if captured.mute != state {
@@ -751,18 +919,23 @@ impl Processor {
                         "Microphone processing unavailable: {result:?}"
                     )));
                     self.aec = None;
+                    self.reset_voice();
                     out = frame;
                 }
             }
             if state & 1 != 0 || mute.load(Ordering::Acquire) != state {
                 continue;
             }
+            if self.aec.is_some() {
+                self.detect(&out);
+            }
             for sample in out {
                 self.chunk.extend_from_slice(&pcm_sample(sample));
             }
             if self.chunk.len() == CHUNK * 2 {
                 let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK * 2));
-                let _ = self.events.send(AudioEvent::Mic(chunk));
+                let voice = std::mem::take(&mut self.voice);
+                let _ = self.events.send(AudioEvent::Mic { pcm: chunk, voice });
             }
         }
     }
@@ -864,12 +1037,7 @@ mod tests {
 
     #[test]
     fn cue_handle_plays_clears_and_respects_stop() {
-        let engine = AudioEngine {
-            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
-            running: Arc::new(AtomicBool::new(true)),
-            mute: Arc::new(AtomicU64::new(0)),
-            worker: Mutex::new(None),
-        };
+        let engine = AudioEngine::stub();
         let cues = engine.cue_sink();
         cues.play(VoiceCue::Connected);
         engine.clear();
@@ -920,7 +1088,7 @@ mod tests {
         assert!(mic_rx.try_recv().is_err());
         assert!(render_rx.try_recv().is_err());
         match receiver.try_recv().unwrap() {
-            AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
+            AudioEvent::Mic { pcm: data, .. } => assert_eq!(data.len(), CHUNK * 2),
             event => panic!("{event:?}"),
         }
         running.store(false, Ordering::Release);
@@ -972,19 +1140,14 @@ mod tests {
             &mute,
         );
         match receiver.try_recv().unwrap() {
-            AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
+            AudioEvent::Mic { pcm: data, .. } => assert_eq!(data.len(), CHUNK * 2),
             event => panic!("{event:?}"),
         }
     }
 
     #[test]
     fn playing_speech_tracks_queued_assistant_audio() {
-        let engine = AudioEngine {
-            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
-            running: Arc::new(AtomicBool::new(true)),
-            mute: Arc::new(AtomicU64::new(0)),
-            worker: Mutex::new(None),
-        };
+        let engine = AudioEngine::stub();
         assert!(!engine.playing_speech());
         let sample = 16384i16.to_le_bytes();
         engine.play(&sample);
@@ -1001,12 +1164,7 @@ mod tests {
 
     #[test]
     fn mute_generation_changes_only_on_transition() {
-        let engine = AudioEngine {
-            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
-            running: Arc::new(AtomicBool::new(true)),
-            mute: Arc::new(AtomicU64::new(0)),
-            worker: Mutex::new(None),
-        };
+        let engine = AudioEngine::stub();
         engine.set_muted(true);
         assert_eq!(engine.mute.load(Ordering::Acquire), 3);
         engine.set_muted(true);
@@ -1035,7 +1193,7 @@ mod tests {
         }
         assert!(processor.aec.is_some());
         match receiver.try_recv().unwrap() {
-            AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
+            AudioEvent::Mic { pcm: data, .. } => assert_eq!(data.len(), CHUNK * 2),
             event => panic!("{event:?}"),
         }
     }
@@ -1067,5 +1225,186 @@ mod tests {
         emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::PermissionDenied), &warned);
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
+    }
+
+    fn loud(samples: usize) -> Vec<u8> {
+        16384i16.to_le_bytes().repeat(samples)
+    }
+
+    #[test]
+    fn played_audio_is_counted_in_source_samples_and_survives_clearing() {
+        let mut playback = Playback::new(48_000);
+        assert_eq!(playback.push(&loud(2400)), 0..2400);
+        assert_eq!(playback.played(), 0);
+        playback.pull(&mut [0.0; 2400]);
+        assert!((1199..=1201).contains(&playback.played()), "{}", playback.played());
+        let played = playback.clear();
+        assert!((1199..=1201).contains(&played));
+        assert_eq!(playback.push(&loud(10)), 2400..2410);
+        playback.pull(&mut [0.0; 480]);
+        assert_eq!(playback.played(), 2410);
+    }
+
+    #[test]
+    fn ducking_ramps_speech_only_and_restores() {
+        let mut playback = Playback::new(SAMPLE_RATE);
+        let second = SAMPLE_RATE as usize;
+        playback.push(&loud(second * 4));
+        playback.duck(true);
+        assert!(!playback.ducked);
+        playback.set_ducking(true);
+        playback.duck(true);
+        let mut output = vec![0.0; second];
+        playback.pull(&mut output);
+        assert!(output[0] > 0.49);
+        assert!((output[second - 1] - 0.5 * DUCK_GAIN).abs() < 1e-4);
+        assert!(output.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.01));
+        playback.push_cue(&8192i16.to_le_bytes());
+        playback.pull(&mut output[..1]);
+        assert!((output[0] - 0.5 * DUCK_GAIN - 0.25).abs() < 1e-4);
+        playback.duck(false);
+        playback.pull(&mut output);
+        assert_eq!(output[second - 1], 0.5);
+
+        playback.duck(true);
+        playback.pull(&mut output);
+        playback.clear();
+        playback.duck(true);
+        playback.push(&loud(1));
+        playback.pull(&mut output[..1]);
+        assert_eq!(output[0], 0.5);
+    }
+
+    fn talker(pitch: f32, seconds: f32, peak: f32) -> Vec<f32> {
+        let rate = SAMPLE_RATE as f32;
+        let mut out: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|index| {
+                let t = index as f32 / rate;
+                let pitch = pitch * (1.0 + 0.08 * (t * 5.1).sin());
+                let syllable = (t * 11.0).sin().max(0.0).sqrt();
+                let voiced: f32 = (1..24)
+                    .map(|n| {
+                        let n = n as f32;
+                        (std::f32::consts::TAU * n * pitch * t + n * n).sin() / n.sqrt() * (0.6 + 0.4 * (t * 3.0 + n).sin())
+                    })
+                    .sum();
+                voiced * syllable
+            })
+            .collect();
+        let loudest = out.iter().fold(0.0f32, |max, sample| max.max(sample.abs()));
+        out.iter_mut().for_each(|sample| *sample *= peak / loudest);
+        out
+    }
+
+    fn run_conversation(near: &[f32]) -> (Vec<bool>, Vec<bool>) {
+        let (events, receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        let playback = Arc::new(Mutex::new(Playback::new(SAMPLE_RATE)));
+        lock(&playback).set_ducking(true);
+        processor.playback = Some(playback.clone());
+        let far: Vec<u8> = talker(118.0, 8.0, 0.5).into_iter().flat_map(pcm_sample).collect();
+        lock(&playback).push(&far);
+        let mute = AtomicU64::new(0);
+        let mut room = VecDeque::from(vec![0.0; FRAME * 4]);
+        let mut ducked = Vec::new();
+        for near in near.as_chunks::<FRAME>().0 {
+            let mut heard = [0.0; FRAME];
+            lock(&playback).pull(&mut heard);
+            processor.render(&heard);
+            room.extend(heard.map(|sample| sample * 0.1));
+            let samples = near.iter().map(|near| near + room.pop_front().unwrap()).collect();
+            processor.capture(MicSamples { samples, mute: 0 }, &mute);
+            ducked.push(lock(&playback).ducked);
+        }
+        assert!(processor.aec.is_some());
+        let voice = receiver
+            .try_iter()
+            .map(|event| match event {
+                AudioEvent::Mic { voice, .. } => voice,
+                event => panic!("{event:?}"),
+            })
+            .collect();
+        (voice, ducked)
+    }
+
+    #[test]
+    fn echo_alone_is_not_voice_but_a_user_talking_over_it_is() {
+        let mut near = vec![0.0; SAMPLE_RATE as usize * 8];
+        let (voice, ducked) = run_conversation(&near);
+        assert!(!voice.contains(&true), "{voice:?}");
+        assert!(!ducked.contains(&true));
+
+        let start = SAMPLE_RATE as usize * 4;
+        for (sample, user) in near[start..].iter_mut().zip(talker(207.0, 1.5, 0.2)) {
+            *sample = user;
+        }
+        let (voice, ducked) = run_conversation(&near);
+        assert!(!voice[..40].contains(&true), "{voice:?}");
+        assert!(voice[40..45].contains(&true), "{voice:?}");
+        assert!(ducked[400..450].contains(&true));
+        assert!(!ducked[ducked.len() - 1]);
+    }
+
+    #[test]
+    fn voice_needs_more_evidence_until_the_canceller_warms_up() {
+        let frame = [0.02; FRAME];
+        let frames = |strict| {
+            let mut detector = VoiceDetector::default();
+            (1..100).find(|_| {
+                detector.push(&frame, strict);
+                detector.voice
+            })
+        };
+        assert_eq!(frames(false), Some(VOICE_FRAMES));
+        assert_eq!(frames(true), Some(STRICT_VOICE_FRAMES));
+
+        let mut detector = VoiceDetector::default();
+        for _ in 0..VOICE_FRAMES * 2 / 3 {
+            detector.push(&frame, false);
+        }
+        for _ in 0..QUIET_FRAMES {
+            assert!(!detector.settled());
+            detector.push(&[0.0; FRAME], false);
+            assert!(!detector.voice);
+        }
+
+        let (events, _receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        processor.render(&[0.0; FRAME]);
+        assert_eq!(processor.warmup, WARMUP_FRAMES);
+        for _ in 0..WARMUP_FRAMES {
+            processor.render(&[0.1; FRAME]);
+        }
+        assert_eq!(processor.warmup, 0);
+        note_reroute(&cpal::Error::new(cpal::ErrorKind::Xrun), &processor.rerouted);
+        processor.render(&[0.0; FRAME]);
+        assert_eq!(processor.warmup, 0);
+        note_reroute(&cpal::Error::new(cpal::ErrorKind::DeviceChanged), &processor.rerouted);
+        processor.render(&[0.0; FRAME]);
+        assert_eq!(processor.warmup, WARMUP_FRAMES);
+    }
+
+    #[test]
+    fn voice_is_never_reported_without_echo_cancellation_or_across_mute() {
+        let samples = || talker(207.0, 0.5, 0.3);
+        let mute = AtomicU64::new(0);
+        let (events, receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        processor.aec = None;
+        processor.capture(MicSamples { samples: samples(), mute: 0 }, &mute);
+        assert!(receiver.try_iter().all(|event| matches!(event, AudioEvent::Mic { voice: false, .. })));
+
+        let (events, _receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        let playback = Arc::new(Mutex::new(Playback::new(SAMPLE_RATE)));
+        lock(&playback).set_ducking(true);
+        lock(&playback).push(&loud(SAMPLE_RATE as usize));
+        processor.playback = Some(playback.clone());
+        processor.capture(MicSamples { samples: samples(), mute: 0 }, &mute);
+        assert!(lock(&playback).ducked);
+        mute.store(3, Ordering::Release);
+        processor.capture(MicSamples { samples: samples(), mute: 3 }, &mute);
+        assert!(!lock(&playback).ducked);
+        assert!(!processor.voice && !processor.detector.voice);
     }
 }

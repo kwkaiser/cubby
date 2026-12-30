@@ -27,6 +27,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
+const TRUNCATE_EVENT: &str = "cubby-truncate-";
 const CLOSED: &str = "Voice realtime connection closed";
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -38,7 +39,13 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioItem {
+    pub id: String,
+    pub content_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum RealtimeCommand {
     UpdateInstructions(String),
     UpdateVoice(String),
@@ -46,6 +53,7 @@ pub enum RealtimeCommand {
     FunctionOutput { call_id: String, output: String },
     Context(String),
     CreateResponse,
+    Truncate { item: AudioItem, audio_end_ms: u64 },
     Close,
 }
 
@@ -60,7 +68,7 @@ pub enum RealtimeEvent {
     InputTranscriptDone(String),
     OutputTranscriptDelta(String),
     OutputTranscriptDone(String),
-    OutputAudio(Vec<u8>),
+    OutputAudio(Vec<u8>, Option<AudioItem>),
     FunctionCall {
         call_id: String,
         name: String,
@@ -87,6 +95,7 @@ pub struct RealtimeClient {
     commands: Sender<RealtimeCommand>,
     closed: Arc<AtomicBool>,
     bedrock: bool,
+    truncates: bool,
 }
 
 impl RealtimeClient {
@@ -102,6 +111,7 @@ impl RealtimeClient {
         let worker_closed = Arc::clone(&closed);
         let worker_events = events.clone();
         let bedrock = matches!(endpoint, RealtimeEndpoint::Bedrock(_));
+        let truncates = truncates(&endpoint);
         let worker = thread::Builder::new()
             .name("voice-realtime".into())
             .spawn(move || {
@@ -149,13 +159,18 @@ impl RealtimeClient {
                 "Could not start the voice realtime worker: {error}"
             )));
         }
-        Self { commands, closed, bedrock }
+        Self { commands, closed, bedrock, truncates }
     }
 
     #[cfg(test)]
     pub fn stub() -> Self {
-        let (commands, _) = mpsc::channel();
-        Self { commands, closed: Arc::new(AtomicBool::new(false)), bedrock: false }
+        Self::recording(false).0
+    }
+
+    #[cfg(test)]
+    pub fn recording(truncates: bool) -> (Self, Receiver<RealtimeCommand>) {
+        let (commands, sent) = mpsc::channel();
+        (Self { commands, closed: Arc::new(AtomicBool::new(false)), bedrock: false, truncates }, sent)
     }
 
     pub fn bedrock(&self) -> bool { self.bedrock }
@@ -163,7 +178,10 @@ impl RealtimeClient {
     pub fn send(&self, cmd: RealtimeCommand) {
         if matches!(cmd, RealtimeCommand::Close) {
             self.close();
-        } else if !self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let supported = self.truncates || !matches!(cmd, RealtimeCommand::Truncate { .. });
+        if supported && !self.closed.load(Ordering::Relaxed) {
             let _ = self.commands.send(cmd);
         }
     }
@@ -176,6 +194,16 @@ impl RealtimeClient {
 impl Drop for RealtimeClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn truncates(endpoint: &RealtimeEndpoint) -> bool {
+    match endpoint {
+        RealtimeEndpoint::OpenAi { .. } => true,
+        RealtimeEndpoint::WebSocket { url, .. } => {
+            url.as_str().into_client_request().is_ok_and(|request| request.uri().host() == Some(HOST))
+        }
+        RealtimeEndpoint::Bedrock(_) => false,
     }
 }
 
@@ -300,6 +328,7 @@ fn run_worker(
     let mut instructions = instructions.to_owned();
     let mut pending = Some(session_update(model, &instructions, tools, &voice).to_string());
     let mut connected = false;
+    let mut responses = Responses::default();
 
     while !closed.load(Ordering::Relaxed) {
         let writable = ready(socket.flush())?.is_some();
@@ -340,8 +369,8 @@ fn run_worker(
         if let Some(message) = ready(socket.read())? {
             progressed = true;
             let event = match message {
-                Message::Text(text) => decode_event(text.as_bytes()),
-                Message::Binary(bytes) => decode_event(&bytes),
+                Message::Text(text) => responses.decode(text.as_bytes()),
+                Message::Binary(bytes) => responses.decode(&bytes),
                 Message::Close(frame) => {
                     close_socket(&mut socket);
                     return Ok(frame.map_or_else(
@@ -481,6 +510,13 @@ fn command_json(command: RealtimeCommand, model: &str, instructions: &str, tools
             },
         }),
         RealtimeCommand::CreateResponse => json!({"type": "response.create"}),
+        RealtimeCommand::Truncate { item, audio_end_ms } => json!({
+            "type": "conversation.item.truncate",
+            "event_id": format!("{TRUNCATE_EVENT}{}", item.id),
+            "item_id": item.id,
+            "content_index": item.content_index,
+            "audio_end_ms": audio_end_ms,
+        }),
         RealtimeCommand::Close => return None,
     })
 }
@@ -495,15 +531,59 @@ struct ServerEnvelope {
     name: Option<String>,
     arguments: Option<String>,
     error: Option<ServerError>,
+    response_id: Option<String>,
+    item_id: Option<String>,
+    content_index: Option<u32>,
+    response: Option<ServerResponse>,
+}
+
+#[derive(Deserialize)]
+struct ServerResponse {
+    id: Option<String>,
+    status: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ServerError {
     message: Option<String>,
+    event_id: Option<String>,
 }
 
-fn decode_event(bytes: &[u8]) -> Option<RealtimeEvent> {
-    let event: ServerEnvelope = serde_json::from_slice(bytes).ok()?;
+#[derive(Default)]
+struct Responses {
+    active: Option<String>,
+    canceled: Option<String>,
+}
+
+impl Responses {
+    fn decode(&mut self, bytes: &[u8]) -> Option<RealtimeEvent> {
+        let event: ServerEnvelope = serde_json::from_slice(bytes).ok()?;
+        let response = event.response.as_ref();
+        let id = event.response_id.as_ref().or_else(|| response?.id.as_ref());
+        let canceled = id.is_some() && id == self.canceled.as_ref();
+        match event.kind.as_str() {
+            "input_audio_buffer.speech_started" => {
+                if let Some(active) = self.active.take() {
+                    self.canceled = Some(active);
+                }
+            }
+            "response.done" => {
+                if response.is_some_and(|response| response.status.as_deref() == Some("cancelled")) && id.is_some() {
+                    self.canceled = id.cloned();
+                }
+                if self.active.as_ref() == id {
+                    self.active = None;
+                }
+            }
+            kind if canceled && kind.starts_with("response.output_") => return None,
+            _ if id.is_some() && !canceled => self.active = id.cloned(),
+            _ => {}
+        }
+        translate(event)
+    }
+}
+
+fn translate(event: ServerEnvelope) -> Option<RealtimeEvent> {
     Some(match event.kind.as_str() {
         "session.created" => RealtimeEvent::Connected,
         "input_audio_buffer.speech_started" => RealtimeEvent::SpeechStarted,
@@ -515,7 +595,8 @@ fn decode_event(bytes: &[u8]) -> Option<RealtimeEvent> {
             RealtimeEvent::InputTranscriptDone(event.transcript.unwrap_or_default())
         }
         "response.output_audio.delta" => {
-            RealtimeEvent::OutputAudio(STANDARD.decode(event.delta?).ok()?)
+            let item = event.item_id.map(|id| AudioItem { id, content_index: event.content_index.unwrap_or_default() });
+            RealtimeEvent::OutputAudio(STANDARD.decode(event.delta?).ok()?, item)
         }
         "response.output_audio_transcript.delta" => {
             RealtimeEvent::OutputTranscriptDelta(event.delta.unwrap_or_default())
@@ -532,6 +613,9 @@ fn decode_event(bytes: &[u8]) -> Option<RealtimeEvent> {
                 .unwrap_or_else(|| "{}".into()),
         },
         "response.done" => RealtimeEvent::ResponseDone,
+        "error" if event.error.as_ref().and_then(|error| error.event_id.as_deref()).is_some_and(|id| id.starts_with(TRUNCATE_EVENT)) => {
+            return None;
+        }
         "error" => RealtimeEvent::Error(
             event
                 .error
@@ -698,6 +782,16 @@ mod tests {
                 RealtimeCommand::CreateResponse,
                 Some(json!({"type": "response.create"})),
             ),
+            (
+                RealtimeCommand::Truncate { item: AudioItem { id: "item_1".into(), content_index: 0 }, audio_end_ms: 1500 },
+                Some(json!({
+                    "type": "conversation.item.truncate",
+                    "event_id": "cubby-truncate-item_1",
+                    "item_id": "item_1",
+                    "content_index": 0,
+                    "audio_end_ms": 1500,
+                })),
+            ),
             (RealtimeCommand::Close, None),
         ];
         for (command, wire) in cases {
@@ -730,7 +824,7 @@ mod tests {
             ),
             (
                 r#"{"type":"response.output_audio.delta","delta":"AP8qgA=="}"#,
-                Some(RealtimeEvent::OutputAudio(vec![0, 255, 42, 128])),
+                Some(RealtimeEvent::OutputAudio(vec![0, 255, 42, 128], None)),
             ),
             (
                 r#"{"type":"response.output_audio_transcript.delta","delta":"Wel"}"#,
@@ -778,11 +872,66 @@ mod tests {
                 r#"{"type":"response.audio.delta","delta":"AP8qgA=="}"#,
                 None,
             ),
+            (
+                r#"{"type":"response.output_audio.delta","response_id":"resp_1","item_id":"item_1","content_index":1,"delta":"AP8="}"#,
+                Some(RealtimeEvent::OutputAudio(vec![0, 255], Some(AudioItem { id: "item_1".into(), content_index: 1 }))),
+            ),
+            (
+                r#"{"type":"error","event_id":"event_1","error":{"message":"Audio content of 900ms is already shorter than 1000ms","event_id":"cubby-truncate-item_1"}}"#,
+                None,
+            ),
             (r#"{"type":"session.updated"}"#, None),
             ("invalid JSON", None),
         ];
         for (wire, event) in cases {
-            assert_eq!(decode_event(wire.as_bytes()), event, "{wire}");
+            assert_eq!(Responses::default().decode(wire.as_bytes()), event, "{wire}");
+        }
+    }
+
+    #[test]
+    fn late_output_from_a_canceled_response_is_dropped() {
+        let audio = |id: &str| json!({"type": "response.output_audio.delta", "response_id": id, "delta": "AP8="});
+        let text = |id: &str| json!({"type": "response.output_audio_transcript.done", "response_id": id, "transcript": "Hi"});
+        let created = |id: &str| json!({"type": "response.created", "response": {"id": id, "status": "in_progress"}});
+        let done = |id: &str, status: &str| json!({"type": "response.done", "response": {"id": id, "status": status}});
+        let speech = json!({"type": "input_audio_buffer.speech_started"});
+        let mut responses = Responses::default();
+        let mut decode = |event: Value| responses.decode(event.to_string().as_bytes());
+        let played = Some(RealtimeEvent::OutputAudio(vec![0, 255], None));
+
+        decode(created("a"));
+        assert_eq!(decode(audio("a")), played);
+        assert_eq!(decode(speech.clone()), Some(RealtimeEvent::SpeechStarted));
+        assert_eq!(decode(audio("a")), None);
+        assert_eq!(decode(text("a")), None);
+        assert_eq!(decode(speech.clone()), Some(RealtimeEvent::SpeechStarted));
+        assert_eq!(decode(audio("a")), None);
+        assert_eq!(decode(done("a", "cancelled")), Some(RealtimeEvent::ResponseDone));
+
+        decode(created("b"));
+        assert_eq!(decode(audio("b")), played);
+        assert_eq!(decode(done("b", "completed")), Some(RealtimeEvent::ResponseDone));
+        decode(speech);
+        assert_eq!(decode(audio("c")), played);
+        decode(done("c", "cancelled"));
+        assert_eq!(decode(audio("c")), None);
+        assert_eq!(decode(json!({"type": "response.output_audio.delta", "delta": "AP8="})), played);
+    }
+
+    #[test]
+    fn only_openai_receives_truncation() {
+        let socket = |url: &str| RealtimeEndpoint::WebSocket { url: url.into(), token: String::new(), model: String::new() };
+        assert!(truncates(&RealtimeEndpoint::OpenAi { api_key: String::new(), model: String::new() }));
+        assert!(truncates(&socket("wss://api.openai.com/v1/realtime?model=gpt-realtime")));
+        assert!(!truncates(&socket("wss://api.x.ai/v1/realtime?model=grok-voice-3.0")));
+        assert!(!truncates(&socket("wss://example.com/api.openai.com")));
+        assert!(!truncates(&RealtimeEndpoint::Bedrock(Default::default())));
+
+        let truncate = RealtimeCommand::Truncate { item: AudioItem { id: "item_1".into(), content_index: 0 }, audio_end_ms: 1 };
+        for supported in [true, false] {
+            let (client, sent) = RealtimeClient::recording(supported);
+            client.send(truncate.clone());
+            assert_eq!(sent.try_iter().count(), usize::from(supported));
         }
     }
 }

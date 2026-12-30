@@ -219,7 +219,7 @@ fn signed_stream_carries_a_call_with_a_tool_and_closes_cleanly() {
     server.say("a1", "ASSISTANT", "SPECULATIVE", "Working on it.");
     server.speak("s1");
     assert_eq!(harness.event(), RealtimeEvent::OutputTranscriptDelta("Working on it.".into()));
-    assert_eq!(harness.event(), RealtimeEvent::OutputAudio(vec![0, 0]));
+    assert_eq!(harness.event(), RealtimeEvent::OutputAudio(vec![0, 0], None));
     assert_eq!(harness.event(), RealtimeEvent::OutputTranscriptDone("Working on it.".into()));
     assert_eq!(harness.event(), RealtimeEvent::ResponseDone);
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -16,25 +17,29 @@ use serde_json::{Value, json};
 use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
-use crate::voice_audio::{AudioEngine, AudioEvent};
+use crate::voice_audio::{AudioEngine, AudioEvent, CHUNK_MS, SAMPLE_RATE};
 use crate::voice_bedrock;
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL, ProviderModel};
-use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEndpoint, RealtimeEvent as Event, ToolDef};
+use crate::voice_realtime::{AudioItem, RealtimeClient, RealtimeCommand as Command, RealtimeEndpoint, RealtimeEvent as Event, ToolDef};
 use crate::voice_wake::{self, Listener, Mode as WakeMode};
 
 const TICK: Duration = Duration::from_millis(25);
 const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
+const VOICE_HOLD: Duration = Duration::from_millis(800);
+const PREROLL_CHUNKS: usize = (300 / CHUNK_MS) as usize;
 pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
 pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
 pub(crate) const PROFILE_PICKER_KEY: &str = "voice-aws-profile";
 pub(crate) const REGION_PICKER_KEY: &str = "voice-aws-region";
+pub(crate) const BARGE_IN_PICKER_KEY: &str = "voice-barge-in";
 pub(crate) const MODEL_TRIGGER: &str = "voice-model-trigger";
 pub(crate) const VOICE_TRIGGER: &str = "voice-voice-trigger";
 pub(crate) const PROFILE_TRIGGER: &str = "voice-aws-profile-trigger";
 pub(crate) const REGION_TRIGGER: &str = "voice-aws-region-trigger";
-pub(crate) const PICKER_TRIGGERS: &[&str] = &[MODEL_TRIGGER, VOICE_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER];
+pub(crate) const BARGE_IN_TRIGGER: &str = "voice-barge-in-trigger";
+pub(crate) const PICKER_TRIGGERS: &[&str] = &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER];
 pub(crate) const KEY_FIELD: &str = "voice-key";
 pub(crate) const AWS_HINT: &str = "Connects straight to Amazon Bedrock with your AWS credentials: environment, ~/.aws profile or SSO. Bedrock API keys don't support voice.";
 
@@ -52,6 +57,20 @@ impl AwsSettings {
     fn is_default(&self) -> bool { *self == Self::default() }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BargeIn {
+    Always,
+    Off,
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl BargeIn {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
     #[serde(default = "default_model")]
@@ -64,12 +83,14 @@ pub(crate) struct Settings {
     pub(crate) voice: Option<String>,
     #[serde(default)]
     pub(crate) wake_word: bool,
+    #[serde(default, skip_serializing_if = "BargeIn::is_default")]
+    pub(crate) barge_in: BargeIn,
     #[serde(default, skip_serializing_if = "AwsSettings::is_default")]
     pub(crate) aws: AwsSettings,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false, aws: AwsSettings::default() } }
+    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto } }
 }
 
 impl Settings {
@@ -136,12 +157,14 @@ pub(crate) struct Setup {
     pub(crate) key: SecretInput,
     pub(crate) saved: Settings,
     pub(crate) aws: AwsSettings,
+    pub(crate) barge_in: BargeIn,
     pub(crate) aws_profiles: Vec<String>,
     pub(crate) error: Option<String>,
     pub(crate) model_picker: SelectState,
     pub(crate) voice_picker: SelectState,
     pub(crate) profile_picker: SelectState,
     pub(crate) region_picker: SelectState,
+    pub(crate) barge_in_picker: SelectState,
 }
 
 impl Setup {
@@ -155,6 +178,7 @@ impl Setup {
             voice,
             key: SecretInput::empty(),
             aws: saved.aws.clone(),
+            barge_in: saved.barge_in,
             aws_profiles: Vec::new(),
             saved,
             error: None,
@@ -162,6 +186,7 @@ impl Setup {
             voice_picker: SelectState::new(),
             profile_picker: SelectState::new(),
             region_picker: SelectState::new(),
+            barge_in_picker: SelectState::new(),
         }
     }
 
@@ -169,11 +194,11 @@ impl Setup {
 
     pub(crate) fn fields(&self) -> &'static [&'static str] {
         if self.nova().is_some() {
-            &[MODEL_TRIGGER, VOICE_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER]
         } else if self.provider.is_some() {
-            &[MODEL_TRIGGER, VOICE_TRIGGER]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER]
         } else {
-            &[MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD]
         }
     }
 
@@ -186,7 +211,7 @@ impl Setup {
         if provider.is_none() && api_key.trim().is_empty() {
             return Err("Enter an OpenAI API key or choose a configured provider model.".into());
         }
-        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word, aws: self.aws.clone() })
+        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word, aws: self.aws.clone(), barge_in: self.barge_in })
     }
 
     pub(crate) fn choose_model(&mut self, model: &str) {
@@ -223,7 +248,7 @@ impl Setup {
     }
 
     pub(crate) fn picker_open(&self) -> bool {
-        [&self.model_picker, &self.voice_picker, &self.profile_picker, &self.region_picker].into_iter().any(SelectState::is_open)
+        [&self.model_picker, &self.voice_picker, &self.profile_picker, &self.region_picker, &self.barge_in_picker].into_iter().any(SelectState::is_open)
     }
 }
 
@@ -363,7 +388,7 @@ impl Screen {
             let event = events.try_recv()?;
             if self.until.is_none() { return Ok(event); }
             match event {
-                Event::OutputAudio(_) | Event::OutputTranscriptDelta(_) | Event::OutputTranscriptDone(_)
+                Event::OutputAudio(..) | Event::OutputTranscriptDelta(_) | Event::OutputTranscriptDone(_)
                     | Event::FunctionCall { .. } | Event::ResponseDone => self.held.push_back(event),
                 Event::SpeechStarted => {
                     self.release();
@@ -376,13 +401,21 @@ impl Screen {
 }
 
 #[derive(Default)]
-struct SelfEcho {
+struct MicGate {
+    barge_in: BargeIn,
     responding: bool,
     until: Option<Instant>,
+    open: Option<Instant>,
+    preroll: VecDeque<Vec<u8>>,
 }
 
-impl SelfEcho {
-    fn start(&mut self) { self.responding = true; }
+impl MicGate {
+    fn new(barge_in: BargeIn) -> Self { Self { barge_in, ..Self::default() } }
+
+    fn start(&mut self) {
+        if !self.responding { self.open = None; }
+        self.responding = true;
+    }
 
     fn finish(&mut self) { self.responding = false; }
 
@@ -399,6 +432,58 @@ impl SelfEcho {
         if self.responding || playing {
             self.until = Some(now + SELF_ECHO_TAIL);
         }
+    }
+
+    fn forget_voice(&mut self) {
+        self.open = None;
+        self.preroll.clear();
+    }
+
+    fn pass(&mut self, pcm: Vec<u8>, voice: bool, now: Instant, playing: bool) -> Vec<Vec<u8>> {
+        if self.barge_in == BargeIn::Always { return vec![pcm]; }
+        let voice = voice && self.barge_in == BargeIn::Auto;
+        if voice { self.open = Some(now + VOICE_HOLD); }
+        if self.guarded(now, playing) && self.open.is_none_or(|until| now >= until) {
+            let silence = vec![0; pcm.len()];
+            if self.preroll.len() == PREROLL_CHUNKS { self.preroll.pop_front(); }
+            self.preroll.push_back(pcm);
+            return vec![silence];
+        }
+        let mut out: Vec<_> = self.preroll.drain(..).filter(|_| voice).collect();
+        out.push(pcm);
+        out
+    }
+}
+
+struct Delivery {
+    item: AudioItem,
+    samples: Range<u64>,
+    done: bool,
+}
+
+#[derive(Default)]
+struct Deliveries(Vec<Delivery>);
+
+impl Deliveries {
+    fn add(&mut self, item: AudioItem, samples: Range<u64>) {
+        match self.0.last_mut() {
+            Some(last) if last.item == item => last.samples.end = samples.end,
+            _ => self.0.push(Delivery { item, samples, done: false }),
+        }
+    }
+
+    fn finish(&mut self) {
+        for delivery in &mut self.0 { delivery.done = true; }
+    }
+
+    fn interrupt(&mut self, played: u64) -> Vec<Command> {
+        self.0.drain(..)
+            .filter(|delivery| !delivery.done || played < delivery.samples.end)
+            .map(|Delivery { item, samples, .. }| {
+                let heard = played.clamp(samples.start, samples.end) - samples.start;
+                Command::Truncate { item, audio_end_ms: heard * 1000 / u64::from(SAMPLE_RATE) }
+            })
+            .collect()
     }
 }
 
@@ -427,13 +512,18 @@ struct Call {
     handoffs: crate::voice::Handoffs,
     pending: Vec<Pending>,
     instructions: String,
-    self_echo: SelfEcho,
+    gate: MicGate,
+    deliveries: Deliveries,
 }
 
 impl Call {
-    fn server_audio(&self, pcm: Vec<u8>, now: Instant) -> Vec<u8> {
-        let playing = self.audio.as_ref().is_some_and(AudioEngine::playing_speech);
-        if self.self_echo.guarded(now, playing) { vec![0; pcm.len()] } else { pcm }
+    fn playing(&self) -> bool { self.audio.as_ref().is_some_and(AudioEngine::playing_speech) }
+
+    fn set_barge_in(&mut self, barge_in: BargeIn) {
+        if self.gate.barge_in == barge_in { return; }
+        self.gate.barge_in = barge_in;
+        self.gate.forget_voice();
+        if let Some(audio) = &self.audio { audio.set_ducking(barge_in == BargeIn::Auto); }
     }
 }
 
@@ -547,10 +637,14 @@ fn update_voice(s: &App, settings: &Settings) {
     }
 }
 
-pub(crate) fn save_voice_settings(s: &App, setup: &Setup) -> Result<(), String> {
-    let settings = setup.settings()?;
+fn update_call(s: &mut App, settings: &Settings) {
+    update_voice(s, settings);
+    if let Some(call) = &mut s.voice_call.call { call.set_barge_in(settings.barge_in); }
+}
+
+pub(crate) fn save_voice_settings(s: &mut App, settings: &Settings) -> Result<(), String> {
     settings.save()?;
-    update_voice(s, &settings);
+    update_call(s, settings);
     Ok(())
 }
 
@@ -567,7 +661,7 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
         return;
     }
     if mode == Mode::Settings {
-        update_voice(s, &settings);
+        update_call(s, &settings);
         close_setup(s, tx);
         return;
     }
@@ -650,8 +744,9 @@ fn start_bedrock_call(
     start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
     let voice = settings.resolved_voice();
+    let barge_in = settings.barge_in;
     let target = voice_bedrock::Target { model: settings.model, region: settings.aws.region, profile: settings.aws.profile };
-    start_with_endpoint(s, RealtimeEndpoint::Bedrock(target), voice, tx, start_audio);
+    start_with_endpoint(s, RealtimeEndpoint::Bedrock(target), voice, barge_in, tx, start_audio);
 }
 
 fn start_server_call(s: &mut App, settings: Settings, tx: &mut Tx) {
@@ -692,7 +787,7 @@ fn start_with_transport(s: &mut App, settings: Settings, transport: VoiceTranspo
         VoiceTransport::WebSocket { url, token, .. } => {
             let endpoint = RealtimeEndpoint::WebSocket { url, token, model: settings.resolved_model() };
             let voice = settings.resolved_voice();
-            start_with_endpoint(s, endpoint, voice, tx, AudioEngine::start);
+            start_with_endpoint(s, endpoint, voice, settings.barge_in, tx, AudioEngine::start);
         }
         VoiceTransport::WebRtc { .. } => {
             s.fail("Voice call failed", "This voice model only offers a WebRTC transport.");
@@ -733,13 +828,14 @@ fn start_with_audio(
 ) {
     let args = settings.realtime_args();
     let endpoint = RealtimeEndpoint::OpenAi { api_key: args.api_key, model: args.model };
-    start_with_endpoint(s, endpoint, args.voice, tx, start_audio);
+    start_with_endpoint(s, endpoint, args.voice, settings.barge_in, tx, start_audio);
 }
 
 fn start_with_endpoint(
     s: &mut App,
     endpoint: RealtimeEndpoint,
     voice: String,
+    barge_in: BargeIn,
     tx: &mut Tx,
     start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
@@ -755,7 +851,7 @@ fn start_with_endpoint(
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
                 screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
-                self_echo: SelfEcho::default(),
+                gate: MicGate::default(), deliveries: Deliveries::default(),
             }, tx);
             tx.instant();
             return;
@@ -765,13 +861,14 @@ fn start_with_endpoint(
     let (event_tx, events) = channel();
     let client = RealtimeClient::connect(endpoint, voice, instructions.clone(), tools(), event_tx);
     let cues = audio.cue_sink();
+    audio.set_ducking(barge_in == BargeIn::Auto);
     let mut call = Call {
         status: Status::Connecting, error: None, session: None, audio: Some(audio), audio_rx, client: Some(client), events,
         cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
         screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions,
-        self_echo: SelfEcho::default(),
+        gate: MicGate::new(barge_in), deliveries: Deliveries::default(),
     };
     begin_connecting_cues(&mut call, Instant::now());
     begin(s, call, tx);
@@ -891,6 +988,7 @@ pub fn forget_session(s: &mut App, id: &str) {
 fn mute(s: &mut App, tx: &mut Tx) {
     if let Some(call) = &mut s.voice_call.call {
         call.muted = !call.muted;
+        call.gate.forget_voice();
         if let Some(audio) = &call.audio { audio.set_muted(call.muted); }
         tx.instant();
     }
@@ -1233,10 +1331,13 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
     let now = Instant::now();
     for _ in 0..128 {
         match call.audio_rx.try_recv() {
-            Ok(AudioEvent::Mic(pcm)) => if !call.muted && let Some(client) = &call.client {
+            Ok(AudioEvent::Mic { pcm, voice }) => if !call.muted {
                 s.voice_call.wake.feed(&pcm);
-                let pcm = call.server_audio(pcm, now);
-                client.send(Command::AppendAudio(pcm));
+                let playing = call.playing();
+                let chunks = call.gate.pass(pcm, voice, now, playing);
+                if let Some(client) = &call.client {
+                    for pcm in chunks { client.send(Command::AppendAudio(pcm)); }
+                }
             },
             Ok(AudioEvent::Warning(e)) => eprintln!("cubby: voice audio: {e}"),
             Ok(AudioEvent::Error(e)) => { failure = Some((Status::Error, e)); break; }
@@ -1257,9 +1358,17 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => {
+                if !call.assistant_done && !call.assistant.trim().is_empty() {
+                    record_entry(s, &call, Role::Assistant, &call.assistant);
+                }
                 finalize_assistant(&mut call);
-                if let Some(audio) = &call.audio { audio.clear(); }
-                call.self_echo.release();
+                if let Some(audio) = &call.audio {
+                    let truncated = call.deliveries.interrupt(audio.clear());
+                    if let Some(client) = &call.client {
+                        for command in truncated { client.send(command); }
+                    }
+                }
+                call.gate.release();
                 call.user.clear();
                 call.user_done = false;
                 call.speaking = true;
@@ -1284,7 +1393,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                 }
             }
             Event::OutputTranscriptDelta(delta) => {
-                call.self_echo.start();
+                call.gate.start();
                 if call.new_assistant { call.assistant.clear(); call.assistant_done = false; call.new_assistant = false; call.assistant_framing = None; }
                 call.assistant.push_str(&delta);
             }
@@ -1301,21 +1410,25 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                     call.assistant_framing = Some(text);
                 }
             }
-            Event::OutputAudio(pcm) => {
-                call.self_echo.start();
-                if let Some(audio) = &call.audio { audio.play(&pcm); }
+            Event::OutputAudio(pcm, item) => {
+                call.gate.start();
+                if let Some(audio) = &call.audio {
+                    let samples = audio.play(&pcm);
+                    if let Some(item) = item { call.deliveries.add(item, samples); }
+                }
             }
             Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, tx),
             Event::ResponseDone => {
                 finalize_assistant(&mut call);
                 call.assistant_framing = None;
-                call.self_echo.finish();
+                call.gate.finish();
+                call.deliveries.finish();
             }
         }
     }
     if failure.is_none() {
-        let playing = call.audio.as_ref().is_some_and(AudioEngine::playing_speech);
-        call.self_echo.advance(Instant::now(), playing);
+        let playing = call.playing();
+        call.gate.advance(Instant::now(), playing);
     }
     if let Some((status, error)) = failure {
         stop(&mut call);
@@ -1522,13 +1635,24 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
         .focus_highlight(true)
         .build(&k, layer)
         .grow(1.0).shrink().min_w(0.0);
+    let barge_in = voice_options::barge_in_select(BARGE_IN_PICKER_KEY, setup.barge_in)
+        .open_state(&setup.barge_in_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").barge_in_picker)
+        .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+            if let Some(setup) = &mut s.voice_call.setup { setup.barge_in = voice_options::barge_in_choice(id); }
+            tx.instant();
+        })
+        .focus_highlight(true)
+        .build(&k, layer)
+        .grow(1.0).shrink().min_w(0.0);
     let title = if setup.mode == Mode::Settings { "Voice call settings" } else { "Voice call" };
     let mut card = col().key("voice-setup-body").w(440.0).px(16.0).py(14.0).gap(10.0)
         .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
         .child(text("Model").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(model))
         .child(text("Voice").font(LABEL).color(p.text))
-        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice));
+        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice))
+        .child(text("Interruptions").font(LABEL).color(p.text))
+        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(barge_in));
     if setup.nova().is_some() {
         let profile = voice_options::aws_profile_select(PROFILE_PICKER_KEY, &setup.aws_profiles, setup.aws.profile.as_deref())
             .open_state(&setup.profile_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").profile_picker)
@@ -1567,7 +1691,7 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
     }
     if setup.mode == Mode::Settings {
         let note = if active_call {
-            "Voice changes apply to the active call. Model and API key changes apply to the next call."
+            "Voice and interruption changes apply to the active call. Model and API key changes apply to the next call."
         } else {
             "Voice call settings are saved for new calls."
         };
@@ -1612,7 +1736,7 @@ mod tests {
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
             screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
-            self_echo: SelfEcho::default(),
+            gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
 
@@ -1654,7 +1778,7 @@ mod tests {
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
                     transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), pending: Vec::new(),
-                    instructions: String::new(), self_echo: SelfEcho::default(),
+                    instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
                 },
                 events: event_tx,
                 audio: audio_tx,
@@ -1887,6 +2011,7 @@ mod tests {
             voice: Some("verse".into()),
             wake_word: false,
             aws: AwsSettings::default(),
+            barge_in: BargeIn::Auto,
         };
         assert!(settings.configured());
         let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
@@ -2016,7 +2141,7 @@ mod tests {
         let card = setup_card(&p, &setup, false, &[], &mut Vec::new());
         for key in setup.fields() { assert!(has_key(&card, key), "missing {key}"); }
         assert!(!has_key(&card, KEY_FIELD));
-        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, setup.fields()), PROFILE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, setup.fields()), BARGE_IN_TRIGGER);
         assert_eq!(setup_tab_target(Some(REGION_TRIGGER), false, setup.fields()), MODEL_TRIGGER);
     }
 
@@ -2024,7 +2149,7 @@ mod tests {
     fn settings_file_is_private_and_preserves_voice() {
         let dir = crate::testing::temp_dir("voice-settings");
         let path = dir.join("voice.toml");
-        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false, aws: AwsSettings::default() };
+        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "model");
@@ -2105,7 +2230,7 @@ mod tests {
         let setup = form(Settings { api_key: "saved".into(), voice: Some("marin".into()), ..Settings::default() });
         let mut layers = Vec::new();
         let card = setup_card(&p, &setup, true, &[], &mut layers);
-        for key in [MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD, "voice-save"] {
+        for key in [MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD, "voice-save"] {
             assert!(has_key(&card, key), "missing {key}");
         }
         assert!(!has_key(&card, "voice-start"));
@@ -2126,7 +2251,7 @@ mod tests {
 
     #[test]
     fn picker_choices_update_setup_and_persist_model_and_voice() {
-        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
         assert_eq!(setup.model, DEFAULT_MODEL);
         assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
         setup.choose_model("gpt-realtime-mini");
@@ -2149,7 +2274,7 @@ mod tests {
 
     #[test]
     fn saving_setup_persists_an_explicit_default_voice() {
-        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
         let settings = setup.settings().unwrap();
         assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         assert!(settings.configured());
@@ -2157,7 +2282,7 @@ mod tests {
 
     #[test]
     fn setup_preserves_saved_custom_model_and_voice() {
-        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
+        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
         assert_eq!(setup.model, "custom-model");
         assert_eq!(setup.voice, "custom-voice");
         let settings = setup.settings().unwrap();
@@ -2169,12 +2294,12 @@ mod tests {
 
     #[test]
     fn realtime_args_use_selected_model_and_voice_with_defaults() {
-        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false, aws: AwsSettings::default() };
+        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
         let args = selected.realtime_args();
         assert_eq!(args.api_key, "key");
         assert_eq!(args.model, "gpt-realtime-2");
         assert_eq!(args.voice, "coral");
-        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() };
+        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
         let args = defaults.realtime_args();
         assert_eq!(args.model, DEFAULT_MODEL);
         assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
@@ -2184,7 +2309,7 @@ mod tests {
     fn open_voice_picker_keeps_keys_for_the_select() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup));
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup));
         s.voice_call.setup.as_mut().unwrap().voice_picker.open();
         let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
         assert!(!key_capture(&mut s, &ev, &mut tx));
@@ -2334,7 +2459,7 @@ mod tests {
         Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(), self_echo: SelfEcho::default() }
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default() }
     }
 
     fn last_user_prompt(s: &App, session: &str) -> String {
@@ -2448,7 +2573,7 @@ mod tests {
             status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript: entries, transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(),
-            pending: Vec::new(), instructions: String::new(), self_echo: SelfEcho::default(),
+            pending: Vec::new(), instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
 
@@ -2986,11 +3111,11 @@ mod tests {
         let (_events, audio, _log) = h.install(&mut s);
         let sleeping = listen(&mut s).unwrap();
         let mut tx = Tx::default();
-        audio.send(AudioEvent::Mic(vec![1, 2])).unwrap();
+        audio.send(AudioEvent::Mic { pcm: vec![1, 2], voice: false }).unwrap();
         poll(&mut s, &mut tx);
-        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [1, 2]));
+        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic { pcm, .. }) if pcm == [1, 2]));
         mute(&mut s, &mut tx);
-        audio.send(AudioEvent::Mic(vec![3, 4])).unwrap();
+        audio.send(AudioEvent::Mic { pcm: vec![3, 4], voice: false }).unwrap();
         poll(&mut s, &mut tx);
         assert!(sleeping.audio.try_recv().is_err());
     }
@@ -3056,20 +3181,20 @@ mod tests {
         let mut screen = Screen::default();
         let now = Instant::now();
         screen.hold(now);
-        tx.send(Event::OutputAudio(vec![1])).unwrap();
+        tx.send(Event::OutputAudio(vec![1], None)).unwrap();
         tx.send(Event::ResponseDone).unwrap();
         tx.send(Event::InputTranscriptDone("hello".into())).unwrap();
         assert_eq!(screen.next(&events, now), Ok(Event::InputTranscriptDone("hello".into())));
         screen.release();
         tx.send(Event::SpeechStarted).unwrap();
-        for expected in [Event::OutputAudio(vec![1]), Event::ResponseDone, Event::SpeechStarted] {
+        for expected in [Event::OutputAudio(vec![1], None), Event::ResponseDone, Event::SpeechStarted] {
             assert_eq!(screen.next(&events, now), Ok(expected));
         }
 
         screen.hold(now);
-        tx.send(Event::OutputAudio(vec![2])).unwrap();
+        tx.send(Event::OutputAudio(vec![2], None)).unwrap();
         assert_eq!(screen.next(&events, now), Err(TryRecvError::Empty));
-        assert_eq!(screen.next(&events, now + SCREEN_TIMEOUT), Ok(Event::OutputAudio(vec![2])));
+        assert_eq!(screen.next(&events, now + SCREEN_TIMEOUT), Ok(Event::OutputAudio(vec![2], None)));
 
         screen.hold(now);
         tx.send(Event::ResponseDone).unwrap();
@@ -3113,60 +3238,168 @@ mod tests {
     }
 
     #[test]
-    fn self_echo_guard_covers_responses_playback_and_tail() {
-        let mut guard = SelfEcho::default();
+    fn mic_gate_covers_responses_playback_and_tail() {
+        let mut gate = MicGate::default();
         let now = Instant::now();
-        assert!(!guard.guarded(now, false));
-        guard.start();
-        guard.advance(now, false);
-        assert!(guard.guarded(now + Duration::from_secs(5), false));
-        guard.finish();
+        assert!(!gate.guarded(now, false));
+        gate.start();
+        gate.advance(now, false);
+        assert!(gate.guarded(now + Duration::from_secs(5), false));
+        gate.finish();
         let ended = now + Duration::from_secs(1);
-        guard.advance(ended, true);
-        assert!(guard.guarded(ended, true));
-        assert!(guard.guarded(now + Duration::from_secs(6), true));
-        guard.advance(now + Duration::from_secs(2), false);
-        assert!(guard.guarded(ended + SELF_ECHO_TAIL - Duration::from_millis(1), false));
-        assert!(!guard.guarded(ended + SELF_ECHO_TAIL, false));
-        guard.start();
-        guard.release();
-        assert!(!guard.guarded(now, false));
+        gate.advance(ended, true);
+        assert!(gate.guarded(ended, true));
+        assert!(gate.guarded(now + Duration::from_secs(6), true));
+        gate.advance(now + Duration::from_secs(2), false);
+        assert!(gate.guarded(ended + SELF_ECHO_TAIL - Duration::from_millis(1), false));
+        assert!(!gate.guarded(ended + SELF_ECHO_TAIL, false));
+        gate.start();
+        gate.release();
+        assert!(!gate.guarded(now, false));
     }
 
     #[test]
-    fn assistant_output_sends_silence_to_the_server_and_keeps_wake_audio() {
-        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+    fn mic_gate_opens_for_voice_with_preroll_once_and_closes_after_quiet() {
+        let mut gate = MicGate::default();
+        let now = Instant::now();
+        let chunk = Duration::from_millis(u64::from(CHUNK_MS));
+        gate.start();
+        for byte in 1..=5 { assert_eq!(gate.pass(vec![byte], false, now, true), [[0]]); }
+        assert_eq!(gate.pass(vec![6], true, now, true), [[3], [4], [5], [6]]);
+        assert_eq!(gate.pass(vec![7], true, now + chunk, true), [[7]]);
+        assert_eq!(gate.pass(vec![8], false, now + chunk * 2, true), [[8]]);
+        let quiet = now + chunk + VOICE_HOLD;
+        assert_eq!(gate.pass(vec![9], false, quiet, true), [[0]]);
+        assert_eq!(gate.pass(vec![10], true, quiet + chunk, true), [[9], [10]]);
+
+        gate.release();
+        gate.start();
+        assert_eq!(gate.pass(vec![11], false, quiet + chunk, true), [[0]]);
+        gate.release();
+        assert_eq!(gate.pass(vec![12], false, quiet + chunk, false), [[12]]);
+        assert_eq!(gate.pass(vec![13], true, quiet + chunk, false), [[13]]);
+    }
+
+    #[test]
+    fn mic_gate_modes_keep_the_microphone_open_or_closed() {
+        let now = Instant::now();
+        let mut always = MicGate::new(BargeIn::Always);
+        always.start();
+        assert_eq!(always.pass(vec![1], false, now, true), [[1]]);
+        let mut off = MicGate::new(BargeIn::Off);
+        off.start();
+        assert_eq!(off.pass(vec![1], true, now, true), [[0]]);
+        off.release();
+        assert_eq!(off.pass(vec![2], true, now, false), [[2]]);
+    }
+
+    fn sent_audio(sent: &Receiver<Command>) -> Vec<Vec<u8>> {
+        sent.try_iter().filter_map(|command| match command { Command::AppendAudio(pcm) => Some(pcm), _ => None }).collect()
+    }
+
+    #[test]
+    fn assistant_output_silences_the_server_until_the_user_speaks_and_keeps_wake_audio() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let h = Harness::new(Status::Live, Some(client));
         let mut s = waking(&[]);
         let (events, audio, _log) = h.install(&mut s);
         let sleeping = listen(&mut s).unwrap();
         let mut tx = Tx::default();
-        audio.send(AudioEvent::Mic(vec![1, 2])).unwrap();
-        poll(&mut s, &mut tx);
-        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [1, 2]));
-        let call = s.voice_call.call.as_ref().unwrap();
-        assert_eq!(call.server_audio(vec![1, 2], Instant::now()), vec![1, 2]);
-
-        events.send(Event::OutputAudio(vec![1, 2])).unwrap();
-        poll(&mut s, &mut tx);
-        let call = s.voice_call.call.as_ref().unwrap();
-        assert!(call.self_echo.responding);
-        assert_eq!(call.server_audio(vec![1, 2], Instant::now()), vec![0, 0]);
-
-        audio.send(AudioEvent::Mic(vec![3, 4])).unwrap();
-        poll(&mut s, &mut tx);
-        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [3, 4]));
-        let call = s.voice_call.call.as_ref().unwrap();
-        assert_eq!(call.server_audio(vec![3, 4], Instant::now()), vec![0, 0]);
+        let mut speak = |s: &mut App, byte: u8, voice: bool| {
+            audio.send(AudioEvent::Mic { pcm: vec![byte], voice }).unwrap();
+            poll(s, &mut tx);
+            let muted = s.voice_call.call.as_ref().unwrap().muted;
+            assert_eq!(sleeping.audio.try_recv().is_ok_and(|event| matches!(event, AudioEvent::Mic { pcm, .. } if pcm == [byte])), !muted);
+            sent_audio(&sent)
+        };
+        assert_eq!(speak(&mut s, 1, false), [[1]]);
+        events.send(Event::OutputAudio(vec![1, 2], None)).unwrap();
+        poll(&mut s, &mut Tx::default());
+        assert_eq!(speak(&mut s, 2, false), [[0]]);
+        assert_eq!(speak(&mut s, 3, false), [[0]]);
+        assert_eq!(speak(&mut s, 4, true), [[2], [3], [4]]);
+        assert_eq!(speak(&mut s, 5, true), [[5]]);
 
         events.send(Event::ResponseDone).unwrap();
-        poll(&mut s, &mut tx);
-        let call = s.voice_call.call.as_ref().unwrap();
-        assert!(!call.self_echo.responding);
-        assert_eq!(call.server_audio(vec![3, 4], Instant::now()), vec![0, 0]);
+        events.send(Event::OutputAudio(vec![1, 2], None)).unwrap();
+        poll(&mut s, &mut Tx::default());
+        assert_eq!(speak(&mut s, 6, false), [[0]]);
+        mute(&mut s, &mut Tx::default());
+        assert!(speak(&mut s, 7, true).is_empty());
+        mute(&mut s, &mut Tx::default());
+        assert_eq!(speak(&mut s, 8, true), [[8]]);
 
         events.send(Event::SpeechStarted).unwrap();
+        poll(&mut s, &mut Tx::default());
+        assert_eq!(speak(&mut s, 9, false), [[9]]);
+    }
+
+    fn item(id: &str) -> AudioItem { AudioItem { id: id.into(), content_index: 0 } }
+
+    fn truncate(id: &str, audio_end_ms: u64) -> Command { Command::Truncate { item: item(id), audio_end_ms } }
+
+    #[test]
+    fn interrupting_truncates_items_to_what_was_heard() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let mut h = Harness::new(Status::Live, Some(client));
+        h.call.audio = Some(AudioEngine::stub());
+        h.call.session = Some("ses_a".into());
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        let (events, _audio, _log) = h.install(&mut s);
+        let mut tx = Tx::default();
+        let second = SAMPLE_RATE as usize;
+        for id in ["a", "b", "b", "c"] {
+            events.send(Event::OutputAudio(vec![1; second], Some(item(id)))).unwrap();
+        }
         poll(&mut s, &mut tx);
-        let call = s.voice_call.call.as_ref().unwrap();
-        assert_eq!(call.server_audio(vec![5, 6], Instant::now()), vec![5, 6]);
+        events.send(Event::ResponseDone).unwrap();
+        events.send(Event::SpeechStarted).unwrap();
+        s.voice_call.call.as_ref().unwrap().audio.as_ref().unwrap().pull(second * 3 / 4);
+        poll(&mut s, &mut tx);
+        let truncated: Vec<_> = sent.try_iter().filter(|command| matches!(command, Command::Truncate { .. })).collect();
+        assert_eq!(truncated, [truncate("b", 250), truncate("c", 0)]);
+        assert!(!s.voice_call.call.as_ref().unwrap().playing());
+
+        events.send(Event::OutputTranscriptDelta("Half a reply".into())).unwrap();
+        events.send(Event::SpeechStarted).unwrap();
+        poll(&mut s, &mut tx);
+        let saved: Vec<_> = s.voice_call.transcripts.get("ses_a").iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(saved, ["Half a reply"]);
+        assert!(!sent.try_iter().any(|command| matches!(command, Command::Truncate { .. })));
+        assert!(s.voice_call.active());
+    }
+
+    #[test]
+    fn truncation_never_exceeds_received_audio() {
+        let mut deliveries = Deliveries::default();
+        deliveries.add(item("a"), 0..2400);
+        assert_eq!(deliveries.interrupt(u64::MAX), [truncate("a", 100)]);
+        deliveries.add(item("b"), 2400..2423);
+        assert_eq!(deliveries.interrupt(0), [truncate("b", 0)]);
+        deliveries.add(item("c"), 2423..4823);
+        deliveries.finish();
+        assert_eq!(deliveries.interrupt(4823), []);
+    }
+
+    #[test]
+    fn barge_in_setting_persists_and_tolerates_missing_or_unknown_values() {
+        let load = |body: &str| toml::from_str::<Settings>(body).unwrap().barge_in;
+        assert_eq!(load("api_key = 'secret'"), BargeIn::Auto);
+        assert_eq!(load("barge_in = 'sometimes'"), BargeIn::Auto);
+        assert!(!toml::to_string_pretty(&Settings::default()).unwrap().contains("barge_in"));
+        for barge_in in [BargeIn::Always, BargeIn::Off] {
+            let mut settings = Settings { api_key: "key".into(), barge_in, ..Settings::default() };
+            settings.aws.region = Some("us-west-2".into());
+            assert_eq!(load(&toml::to_string_pretty(&settings).unwrap()), barge_in);
+            assert_eq!(form(settings).settings().unwrap().barge_in, barge_in);
+        }
+    }
+
+    #[test]
+    fn barge_in_changes_apply_to_the_active_call() {
+        let mut s = crate::testing::app_with(&[]);
+        s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
+        update_call(&mut s, &Settings { barge_in: BargeIn::Always, ..Settings::default() });
+        assert_eq!(s.voice_call.call.as_ref().unwrap().gate.barge_in, BargeIn::Always);
     }
 }
