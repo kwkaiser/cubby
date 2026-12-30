@@ -449,10 +449,11 @@ fn mark_live(call: &mut Call, now: Instant) {
 }
 
 fn stop(call: &mut Call) {
+    let was_active = active_status(call.status);
     let was_live = call.status == Status::Live;
     call.cue_next = None;
     call.last_connecting = None;
-    if let Some(cues) = &call.cues {
+    if was_active && let Some(cues) = &call.cues {
         cues.clear();
         if was_live { cues.play(VoiceCue::Disconnected); }
     }
@@ -1212,6 +1213,19 @@ mod tests {
         let (_events, _audio, log) = h.install(&mut s);
         end_call(&mut s, &mut Tx::default());
         assert_eq!(s.voice_call.call.as_ref().unwrap().status, Status::Ended);
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![CueCall::Clear, CueCall::Play(VoiceCue::Disconnected)]);
+    }
+
+    #[test]
+    fn dismissing_immediately_after_ending_keeps_disconnected_cue_playing() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (_events, _audio, log) = h.install(&mut s);
+        let mut tx = Tx::default();
+        assert!(key_capture(&mut s, &escape(), &mut tx));
+        assert!(key_capture(&mut s, &escape(), &mut tx));
+        assert!(s.voice_call.call.is_none());
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries, vec![CueCall::Clear, CueCall::Play(VoiceCue::Disconnected)]);
     }
