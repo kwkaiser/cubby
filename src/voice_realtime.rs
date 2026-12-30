@@ -13,6 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
+use tungstenite::http::Request;
 use tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tungstenite::stream::MaybeTlsStream;
@@ -67,6 +68,18 @@ pub enum RealtimeEvent {
     ResponseDone,
 }
 
+#[derive(Clone, Debug)]
+pub enum RealtimeEndpoint {
+    OpenAi { api_key: String, model: String },
+    WebSocket { url: String, token: String, model: String },
+}
+
+fn endpoint_model(endpoint: &RealtimeEndpoint) -> &str {
+    match endpoint {
+        RealtimeEndpoint::OpenAi { model, .. } | RealtimeEndpoint::WebSocket { model, .. } => model,
+    }
+}
+
 pub struct RealtimeClient {
     commands: Sender<RealtimeCommand>,
     closed: Arc<AtomicBool>,
@@ -74,8 +87,7 @@ pub struct RealtimeClient {
 
 impl RealtimeClient {
     pub fn connect(
-        api_key: String,
-        model: String,
+        endpoint: RealtimeEndpoint,
         voice: String,
         instructions: String,
         tools: Vec<ToolDef>,
@@ -89,8 +101,7 @@ impl RealtimeClient {
             .name("voice-realtime".into())
             .spawn(move || {
                 let result = run_worker(
-                    &api_key,
-                    &model,
+                    &endpoint,
                     &voice,
                     &instructions,
                     &tools,
@@ -143,23 +154,52 @@ impl Drop for RealtimeClient {
     }
 }
 
+fn endpoint_request(endpoint: &RealtimeEndpoint) -> tungstenite::Result<Request<()>> {
+    match endpoint {
+        RealtimeEndpoint::OpenAi { api_key, model } => {
+            let mut request =
+                format!("wss://{HOST}/v1/realtime?model={}", encode_model(model)).into_client_request()?;
+            let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Invalid OpenAI API key"))?;
+            authorization.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, authorization);
+            Ok(request)
+        }
+        RealtimeEndpoint::WebSocket { url, token, .. } => {
+            let mut request = url.as_str().into_client_request()?;
+            let token = token.trim();
+            if !token.is_empty() {
+                let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Invalid voice session token"))?;
+                authorization.set_sensitive(true);
+                request.headers_mut().insert(AUTHORIZATION, authorization);
+            }
+            Ok(request)
+        }
+    }
+}
+
 fn open_socket(
-    api_key: &str,
-    model: &str,
+    endpoint: &RealtimeEndpoint,
     closed: &AtomicBool,
 ) -> tungstenite::Result<Option<Socket>> {
     if closed.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut request =
-        format!("wss://{HOST}/v1/realtime?model={}", encode_model(model)).into_client_request()?;
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Invalid OpenAI API key"))?;
-    authorization.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, authorization);
-
-    let mut last_error = io::Error::new(ErrorKind::NotFound, "OpenAI could not be resolved");
-    for address in net_trust::order_socket_addrs((HOST, 443).to_socket_addrs()?) {
+    let request = endpoint_request(endpoint)?;
+    let uri = request.uri().clone();
+    let tls = match uri.scheme_str() {
+        Some("wss") | Some("https") => true,
+        Some("ws") | Some("http") => false,
+        _ => return Err(io::Error::new(ErrorKind::InvalidInput, "Unsupported voice WebSocket URL").into()),
+    };
+    let host = uri
+        .host()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Voice WebSocket URL has no host"))?;
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let mut last_error = io::Error::new(ErrorKind::NotFound, "Voice service could not be resolved");
+    for address in net_trust::order_socket_addrs((host, port).to_socket_addrs()?) {
         if closed.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -176,14 +216,17 @@ fn open_socket(
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
 
-        let connector = net_trust::rustls_client_config()
-            .map(tungstenite::Connector::Rustls)
-            .ok_or_else(|| {
-                io::Error::new(ErrorKind::Unsupported, "TLS configuration is unavailable")
-            })?;
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let mut handshake =
-            tungstenite::client_tls_with_config(request, stream, None, Some(connector));
+        let mut handshake = if tls {
+            let connector = net_trust::rustls_client_config()
+                .map(tungstenite::Connector::Rustls)
+                .ok_or_else(|| {
+                    io::Error::new(ErrorKind::Unsupported, "TLS configuration is unavailable")
+                })?;
+            tungstenite::client_tls_with_config(request.clone(), stream, None, Some(connector))
+        } else {
+            tungstenite::client::client_with_config(request.clone(), MaybeTlsStream::Plain(stream), None)
+        };
         loop {
             match handshake {
                 Ok((socket, _)) => return Ok(Some(socket)),
@@ -209,8 +252,7 @@ fn open_socket(
 }
 
 fn run_worker(
-    api_key: &str,
-    model: &str,
+    endpoint: &RealtimeEndpoint,
     voice: &str,
     instructions: &str,
     tools: &[ToolDef],
@@ -218,13 +260,14 @@ fn run_worker(
     events: &Sender<RealtimeEvent>,
     closed: &AtomicBool,
 ) -> tungstenite::Result<String> {
-    let Some(mut socket) = open_socket(api_key, model, closed)? else {
+    let Some(mut socket) = open_socket(endpoint, closed)? else {
         return Ok(CLOSED.into());
     };
     if closed.load(Ordering::Relaxed) {
         close_socket(&mut socket);
         return Ok(CLOSED.into());
     }
+    let model = endpoint_model(endpoint);
     let mut voice = effective_voice(voice).to_owned();
     let mut instructions = instructions.to_owned();
     let mut pending = Some(session_update(model, &instructions, tools, &voice).to_string());
@@ -474,6 +517,32 @@ fn decode_event(bytes: &[u8]) -> Option<RealtimeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_openai_and_server_websocket_requests() {
+        let openai = endpoint_request(&RealtimeEndpoint::OpenAi {
+            api_key: "secret".into(),
+            model: "gpt-realtime_2.1".into(),
+        })
+        .unwrap();
+        assert_eq!(openai.uri().to_string(), "wss://api.openai.com/v1/realtime?model=gpt-realtime_2.1");
+        assert_eq!(openai.headers().get(AUTHORIZATION).unwrap().to_str().unwrap(), "Bearer secret");
+        let server = endpoint_request(&RealtimeEndpoint::WebSocket {
+            url: "wss://api.x.ai/v1/realtime?model=grok-voice-3.0".into(),
+            token: "ephemeral".into(),
+            model: "grok-voice-3.0".into(),
+        })
+        .unwrap();
+        assert_eq!(server.uri().to_string(), "wss://api.x.ai/v1/realtime?model=grok-voice-3.0");
+        assert_eq!(server.headers().get(AUTHORIZATION).unwrap().to_str().unwrap(), "Bearer ephemeral");
+        let keyless = endpoint_request(&RealtimeEndpoint::WebSocket {
+            url: "ws://127.0.0.1:8080/v1/realtime?model=local".into(),
+            token: String::new(),
+            model: "local".into(),
+        })
+        .unwrap();
+        assert!(keyless.headers().get(AUTHORIZATION).is_none());
+    }
 
     #[test]
     fn encodes_model_as_one_query_parameter() {

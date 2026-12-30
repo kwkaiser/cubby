@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use opencode_feature_dictation::DictationHost as _;
-use opencode_kit::client::{Prompt, Write};
+use opencode_kit::client::{Prompt, VoiceSessionRequest, VoiceTransport, VoiceTransportInput, Write};
 use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
@@ -18,39 +18,41 @@ use session_view::palette::Pal;
 use crate::app::{App, Panel};
 use crate::voice_audio::{AudioEngine, AudioEvent};
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
-use crate::voice_options::{self, DEFAULT_MODEL};
-use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
+use crate::voice_options::{self, DEFAULT_MODEL, ProviderModel};
+use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEndpoint, RealtimeEvent as Event, ToolDef};
 use crate::voice_wake::{self, Listener, Mode as WakeMode};
 
 const TICK: Duration = Duration::from_millis(25);
 const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
-const MODEL_PICKER_KEY: &str = "voice-model";
-const VOICE_PICKER_KEY: &str = "voice-voice";
-const MODEL_TRIGGER: &str = "voice-model-trigger";
-const VOICE_TRIGGER: &str = "voice-voice-trigger";
-const KEY_FIELD: &str = "voice-key";
+pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
+pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
+pub(crate) const MODEL_TRIGGER: &str = "voice-model-trigger";
+pub(crate) const VOICE_TRIGGER: &str = "voice-voice-trigger";
+pub(crate) const KEY_FIELD: &str = "voice-key";
 
 fn default_model() -> String { DEFAULT_MODEL.into() }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Settings {
+pub(crate) struct Settings {
     #[serde(default = "default_model")]
-    model: String,
-    #[serde(default)]
-    api_key: String,
+    pub(crate) model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    voice: Option<String>,
+    pub(crate) provider: Option<String>,
     #[serde(default)]
-    wake_word: bool,
+    pub(crate) api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice: Option<String>,
+    #[serde(default)]
+    pub(crate) wake_word: bool,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { model: default_model(), api_key: String::new(), voice: None, wake_word: false } }
+    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false } }
 }
 
 impl Settings {
-    fn load() -> Result<Self, String> {
+    pub(crate) fn load() -> Result<Self, String> {
         let path = crate::paths::state_dir().ok_or("No state directory")?.join("voice.toml");
         Self::load_from(&path)
     }
@@ -63,7 +65,7 @@ impl Settings {
         }
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         let path = crate::paths::state_dir().ok_or("No state directory")?.join("voice.toml");
         self.save_to(&path)
     }
@@ -77,11 +79,15 @@ impl Settings {
         Self { wake_word: enabled, ..Self::load_from(path)? }.save_to(path)
     }
 
-    fn configured(&self) -> bool { !self.model.trim().is_empty() && !self.api_key.trim().is_empty() }
+    fn configured(&self) -> bool {
+        !self.model.trim().is_empty()
+            && (!self.api_key.trim().is_empty()
+                || self.provider.as_deref().is_some_and(|provider| !provider.trim().is_empty()))
+    }
 
     fn resolved_model(&self) -> String { voice_options::resolve_model(&self.model) }
 
-    fn resolved_voice(&self) -> String { voice_options::resolve_voice(self.voice.as_deref()) }
+    pub(crate) fn resolved_voice(&self) -> String { voice_options::resolve_voice(self.voice.as_deref()) }
 
     fn voice_or_default(&self) -> String { self.resolved_voice() }
 
@@ -97,26 +103,28 @@ struct RealtimeArgs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode { Setup, Settings }
+pub(crate) enum Mode { Setup, Settings }
 
-struct Setup {
-    mode: Mode,
-    model: String,
-    voice: String,
-    key: SecretInput,
-    saved: Settings,
-    error: Option<String>,
-    model_picker: SelectState,
-    voice_picker: SelectState,
+pub(crate) struct Setup {
+    pub(crate) mode: Mode,
+    pub(crate) model: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) voice: String,
+    pub(crate) key: SecretInput,
+    pub(crate) saved: Settings,
+    pub(crate) error: Option<String>,
+    pub(crate) model_picker: SelectState,
+    pub(crate) voice_picker: SelectState,
 }
 
 impl Setup {
-    fn new(saved: Settings, mode: Mode) -> Self {
+    pub(crate) fn new(saved: Settings, mode: Mode) -> Self {
         let model = voice_options::resolve_model(&saved.model);
         let voice = voice_options::resolve_voice(saved.voice.as_deref());
         Self {
             mode,
             model,
+            provider: saved.provider.clone(),
             voice,
             key: SecretInput::empty(),
             saved,
@@ -126,26 +134,41 @@ impl Setup {
         }
     }
 
-    fn settings(&self) -> Result<Settings, String> {
+    pub(crate) fn settings(&self) -> Result<Settings, String> {
         let model = voice_options::resolve_model(&self.model);
         let voice = voice_options::resolve_voice(Some(&self.voice));
         let key = self.key.expose_secret(|v| v.trim().to_owned());
         let api_key = if key.is_empty() { self.saved.api_key.clone() } else { key };
-        if api_key.trim().is_empty() { return Err("Enter an OpenAI API key.".into()); }
-        Ok(Settings { model, api_key, voice: Some(voice), wake_word: self.saved.wake_word })
+        let provider = self.provider.clone().filter(|provider| !provider.trim().is_empty());
+        if provider.is_none() && api_key.trim().is_empty() {
+            return Err("Enter an OpenAI API key or choose a configured provider model.".into());
+        }
+        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word })
     }
 
-    fn choose_model(&mut self, model: &str) {
+    pub(crate) fn choose_model(&mut self, model: &str) {
         let model = model.trim();
-        if !model.is_empty() { self.model = model.to_owned(); }
+        if !model.is_empty() {
+            self.model = model.to_owned();
+            self.provider = None;
+        }
     }
 
-    fn choose_voice(&mut self, voice: &str) {
+    pub(crate) fn choose_option(&mut self, id: &str, models: &[ProviderModel]) {
+        if let Some(model) = models.iter().find(|model| model.option_id() == id) {
+            self.model = model.id.clone();
+            self.provider = Some(model.provider.clone());
+        } else {
+            self.choose_model(id);
+        }
+    }
+
+    pub(crate) fn choose_voice(&mut self, voice: &str) {
         let voice = voice.trim();
         if !voice.is_empty() { self.voice = voice.to_owned(); }
     }
 
-    fn picker_open(&self) -> bool { self.model_picker.is_open() || self.voice_picker.is_open() }
+    pub(crate) fn picker_open(&self) -> bool { self.model_picker.is_open() || self.voice_picker.is_open() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,12 +381,20 @@ impl Call {
     }
 }
 
+struct PendingStart {
+    settings: Settings,
+    rx: Receiver<Result<VoiceTransport, String>>,
+}
+
 #[derive(Default)]
 pub struct State {
     setup: Option<Setup>,
     call: Option<Call>,
     transcripts: Transcripts,
     wake: voice_wake::State,
+    pub(crate) models: Vec<ProviderModel>,
+    models_rx: Option<Receiver<Result<Vec<ProviderModel>, String>>>,
+    pending_start: Option<PendingStart>,
 }
 
 impl State {
@@ -398,9 +429,52 @@ fn close_setup(s: &mut App, tx: &mut Tx) {
     tx.animated();
 }
 
+fn model_list_path(directory: &str) -> String {
+    format!("/api/model?types=realtime&location%5Bdirectory%5D={}", opencode_search::query::percent_encode(directory))
+}
+
+fn provider_list_path(directory: &str) -> String {
+    format!("/api/provider?location%5Bdirectory%5D={}", opencode_search::query::percent_encode(directory))
+}
+
+pub(crate) fn refresh_models(s: &mut App) {
+    let Some(server) = s.server() else { return };
+    if s.voice_call.models_rx.is_some() { return; }
+    let directory = s.active_directory();
+    let rx = crate::ui::background("cubby-voice-models", s.waker.clone(), async move {
+        let dir = (!directory.is_empty()).then_some(directory.as_str());
+        let voice = server.voice_models(dir).await.ok();
+        let models = server.get(&model_list_path(&directory)).await.ok();
+        let providers = server.get(&provider_list_path(&directory)).await.ok();
+        Ok(voice_options::parse_provider_models(voice.as_ref(), models.as_ref(), providers.as_ref()))
+    });
+    s.voice_call.models_rx = Some(rx);
+}
+
+fn poll_models(s: &mut App) -> bool {
+    let Some(rx) = &s.voice_call.models_rx else { return false };
+    match rx.try_recv() {
+        Ok(Ok(models)) => {
+            s.voice_call.models = models;
+            s.voice_call.models_rx = None;
+            true
+        }
+        Ok(Err(_)) => {
+            s.voice_call.models_rx = None;
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            s.voice_call.models_rx = None;
+            true
+        }
+    }
+}
+
 fn open_form(s: &mut App, settings: Settings, mode: Mode, tx: &mut Tx) {
     s.edit.focused = false;
     s.voice_call.setup = Some(Setup::new(settings, mode));
+    refresh_models(s);
     focus_setup(s, MODEL_TRIGGER, tx);
     tx.animated();
 }
@@ -409,11 +483,13 @@ fn open_setup(s: &mut App, settings: Settings, tx: &mut Tx) {
     open_form(s, settings, Mode::Setup, tx);
 }
 
-pub fn open_settings(s: &mut App, tx: &mut Tx) {
-    match Settings::load() {
-        Ok(settings) => open_form(s, settings, Mode::Settings, tx),
-        Err(e) => { s.fail("Voice call settings unavailable", e); tx.instant(); }
+pub(crate) fn save_voice_settings(s: &App, setup: &Setup) -> Result<(), String> {
+    let settings = setup.settings()?;
+    settings.save()?;
+    if let Some(client) = s.voice_call.call.as_ref().and_then(|call| call.client.as_ref()) {
+        client.send(Command::UpdateVoice(settings.resolved_voice()));
     }
+    Ok(())
 }
 
 fn submit_setup(s: &mut App, tx: &mut Tx) {
@@ -468,7 +544,7 @@ fn toggle_wake(s: &mut App, tx: &mut Tx) {
 
 fn wanted_wake_mode(s: &App) -> Option<WakeMode> {
     if s.voice_call.active() { return Some(WakeMode::Call); }
-    (!s.voice_call.setup_open() && !s.dictation.active()).then_some(WakeMode::Passive)
+    (!s.voice_call.setup_open() && !s.settings.page_open() && !s.dictation.active()).then_some(WakeMode::Passive)
 }
 
 fn sync_wake(s: &mut App, launch: impl FnOnce(&App, WakeMode) -> Listener) -> bool {
@@ -498,12 +574,99 @@ fn poll_wake(s: &mut App, tx: &mut Tx, start: impl FnOnce(&mut App, &mut Tx)) ->
 }
 
 fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
-    start_with_audio(s, settings, tx, AudioEngine::start);
+    if settings.provider.as_deref().is_some_and(|provider| !provider.trim().is_empty()) {
+        start_server_call(s, settings, tx);
+    } else {
+        start_with_audio(s, settings, tx, AudioEngine::start);
+    }
+}
+
+fn start_server_call(s: &mut App, settings: Settings, tx: &mut Tx) {
+    let Some(provider) = settings.provider.as_deref().map(str::trim).filter(|provider| !provider.is_empty()) else {
+        start_with_audio(s, settings, tx, AudioEngine::start);
+        return;
+    };
+    let Some(model) = s.voice_call.models.iter().find(|model| model.provider == provider && model.id == settings.model && model.supported).cloned() else {
+        s.fail("Voice call unavailable", "This voice model isn't supported in Cubby yet.");
+        tx.instant();
+        return;
+    };
+    let Some(server) = s.server() else {
+        s.fail("Voice call unavailable", "Voice calls need a live OpenCode server.");
+        tx.instant();
+        return;
+    };
+    let directory = s.active_directory();
+    let session_model = model.session_model;
+    let rx = crate::ui::background("cubby-voice-session", s.waker.clone(), async move {
+        let dir = (!directory.is_empty()).then_some(directory.as_str());
+        server
+            .create_voice_session(
+                &VoiceSessionRequest { model: session_model, transport: VoiceTransportInput::WebSocket, session: None },
+                dir,
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|transport| transport.ok_or_else(|| "The OpenCode server didn't return a voice transport.".into()))
+    });
+    s.voice_call.pending_start = Some(PendingStart { settings, rx });
+    tx.request_poll();
+    tx.instant();
+}
+
+fn start_with_transport(s: &mut App, settings: Settings, transport: VoiceTransport, tx: &mut Tx) {
+    match transport {
+        VoiceTransport::WebSocket { url, token, .. } => {
+            let endpoint = RealtimeEndpoint::WebSocket { url, token, model: settings.resolved_model() };
+            let voice = settings.resolved_voice();
+            start_with_endpoint(s, endpoint, voice, tx, AudioEngine::start);
+        }
+        VoiceTransport::WebRtc { .. } => {
+            s.fail("Voice call failed", "This voice model only offers a WebRTC transport.");
+            tx.instant();
+        }
+    }
+}
+
+fn poll_pending_start(s: &mut App, tx: &mut Tx) -> bool {
+    let Some(pending) = s.voice_call.pending_start.as_ref() else { return false };
+    match pending.rx.try_recv() {
+        Ok(Ok(transport)) => {
+            let pending = s.voice_call.pending_start.take().expect("pending voice start");
+            start_with_transport(s, pending.settings, transport, tx);
+            true
+        }
+        Ok(Err(error)) => {
+            s.voice_call.pending_start = None;
+            s.fail("Voice call failed", error);
+            tx.instant();
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            s.voice_call.pending_start = None;
+            s.fail("Voice call failed", "The voice session request stopped.");
+            tx.instant();
+            true
+        }
+    }
 }
 
 fn start_with_audio(
     s: &mut App,
     settings: Settings,
+    tx: &mut Tx,
+    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+) {
+    let args = settings.realtime_args();
+    let endpoint = RealtimeEndpoint::OpenAi { api_key: args.api_key, model: args.model };
+    start_with_endpoint(s, endpoint, args.voice, tx, start_audio);
+}
+
+fn start_with_endpoint(
+    s: &mut App,
+    endpoint: RealtimeEndpoint,
+    voice: String,
     tx: &mut Tx,
     start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
@@ -527,8 +690,7 @@ fn start_with_audio(
     };
     let instructions = instructions(s);
     let (event_tx, events) = channel();
-    let args = settings.realtime_args();
-    let client = RealtimeClient::connect(args.api_key, args.model, args.voice, instructions.clone(), tools(), event_tx);
+    let client = RealtimeClient::connect(endpoint, voice, instructions.clone(), tools(), event_tx);
     let cues = audio.cue_sink();
     let mut call = Call {
         status: Status::Connecting, error: None, session: None, audio: Some(audio), audio_rx, client: Some(client), events,
@@ -678,11 +840,29 @@ fn overlay_open(s: &App) -> bool {
         || s.servers_dialog.is_some()
         || s.providers.connect.is_open()
         || s.mcp_modal_open()
+        || s.settings.page_open()
         || s.pickers.open().is_some()
         || s.perm_menu.is_some()
         || s.view.diagram.is_open()
         || s.confirm.is_some()
         || s.dictation.active()
+}
+
+fn setup_tab_target(current: Option<&str>, shift: bool, has_key: bool) -> &'static str {
+    if shift {
+        match current {
+            Some(MODEL_TRIGGER) if has_key => KEY_FIELD,
+            Some(MODEL_TRIGGER) => VOICE_TRIGGER,
+            Some(KEY_FIELD) => VOICE_TRIGGER,
+            _ => MODEL_TRIGGER,
+        }
+    } else {
+        match current {
+            Some(MODEL_TRIGGER) => VOICE_TRIGGER,
+            Some(VOICE_TRIGGER) if has_key => KEY_FIELD,
+            _ => MODEL_TRIGGER,
+        }
+    }
 }
 
 pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -696,19 +876,7 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 submit_setup(s, tx);
             }
             Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => {
-                let next = if ev.mods.shift {
-                    match tx.focused() {
-                        Some(MODEL_TRIGGER) => KEY_FIELD,
-                        Some(KEY_FIELD) => VOICE_TRIGGER,
-                        _ => MODEL_TRIGGER,
-                    }
-                } else {
-                    match tx.focused() {
-                        Some(MODEL_TRIGGER) => VOICE_TRIGGER,
-                        Some(VOICE_TRIGGER) => KEY_FIELD,
-                        _ => MODEL_TRIGGER,
-                    }
-                };
+                let next = setup_tab_target(tx.focused(), ev.mods.shift, setup.provider.is_none());
                 focus_setup(s, next, tx);
             }
             _ => return false,
@@ -984,6 +1152,8 @@ fn asleep(call: &mut Call) -> (Status, String) {
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = poll_wake(s, tx, toggle);
+    changed |= poll_models(s);
+    changed |= poll_pending_start(s, tx);
     changed |= poll_call(s, tx);
     if !s.headless { changed |= sync_wake(s, launch_wake); }
     changed
@@ -1227,7 +1397,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
     if active {
         actions = actions.child(button(p, "voice-mute", if call.muted { "Unmute" } else { "Mute" }, mute));
     } else {
-        actions = actions.child(button(p, "voice-settings", "Settings", open_settings));
+        actions = actions.child(button(p, "voice-settings", "Settings", crate::settings::open));
     }
     actions = actions.child(button(p, "voice-end", if active { "End" } else { "Dismiss" }, end_or_dismiss));
     head = head.child(actions).child(wake_control(s, p));
@@ -1260,17 +1430,22 @@ pub fn sidebar_button(p: &Pal) -> El {
         .fill(p.bg_deep)
         .hover_fill(p.hover)
         .cursor(Cursor::Pointer)
-        .on_press(open_settings)
+        .on_press(crate::settings::open)
         .child(icon(&SETTINGS_GEAR, 14.0).color(p.icon_faint))
         .child(text("Settings").font(LABEL).color(p.muted))
 }
 
-fn setup_card(p: &Pal, setup: &Setup, active_call: bool, layer: &mut Vec<El>) -> El {
+fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel], layer: &mut Vec<El>) -> El {
     let k = opencode_ui::palette::kit(p);
-    let model = voice_options::model_select(MODEL_PICKER_KEY, &setup.model)
+    let model = voice_options::model_select_with(MODEL_PICKER_KEY, &setup.model, setup.provider.as_deref(), models)
         .open_state(&setup.model_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").model_picker)
         .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
-            if let Some(setup) = &mut s.voice_call.setup { setup.choose_model(id); }
+            let models = &s.voice_call.models;
+            if let Some(setup) = &mut s.voice_call.setup { setup.choose_option(id, models); }
+            let hide_key = s.voice_call.setup.as_ref().is_some_and(|setup| setup.provider.is_some());
+            if hide_key && tx.focused() == Some(KEY_FIELD) {
+                focus_setup(s, MODEL_TRIGGER, tx);
+            }
             tx.instant();
         })
         .focus_highlight(true)
@@ -1285,19 +1460,24 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, layer: &mut Vec<El>) ->
         .focus_highlight(true)
         .build(&k, layer)
         .grow(1.0).shrink().min_w(0.0);
-    let placeholder = if setup.saved.api_key.is_empty() { "OpenAI API key" } else { "Saved key — leave blank to keep" };
-    let key = secret_input(&setup.key, BODY).key(KEY_FIELD).single_line().grow(1.0).shrink().min_w(0.0)
-        .label("OpenAI API key").placeholder(placeholder, p.faint).color(p.text).caret(p.text, p.selection)
-        .selection_style(p.field_selection).on_secret_edit(|s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").key);
     let title = if setup.mode == Mode::Settings { "Voice call settings" } else { "Voice call" };
     let mut card = col().key("voice-setup-body").w(440.0).px(16.0).py(14.0).gap(10.0)
         .child(text(title).font(opencode_ui::dialog::TITLE).color(p.text))
         .child(text("Model").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(model))
         .child(text("Voice").font(LABEL).color(p.text))
-        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice))
-        .child(text("OpenAI API key").font(LABEL).color(p.text))
-        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(key));
+        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice));
+    if setup.provider.is_some() {
+        card = card.child(text("Uses the configured provider's credentials from OpenCode.").font(LABEL).color(p.faint).wrap());
+    } else {
+        let placeholder = if setup.saved.api_key.is_empty() { "OpenAI API key" } else { "Saved key — leave blank to keep" };
+        let key = secret_input(&setup.key, BODY).key(KEY_FIELD).single_line().grow(1.0).shrink().min_w(0.0)
+            .label("OpenAI API key").placeholder(placeholder, p.faint).color(p.text).caret(p.text, p.selection)
+            .selection_style(p.field_selection).on_secret_edit(|s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").key);
+        card = card
+            .child(text("OpenAI API key").font(LABEL).color(p.text))
+            .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(key));
+    }
     if setup.mode == Mode::Settings {
         let note = if active_call {
             "Voice changes apply to the active call. Model and API key changes apply to the next call."
@@ -1318,7 +1498,7 @@ pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
     if let Some(setup) = &s.voice_call.setup {
         let mut picker_layers = Vec::new();
-        let card = setup_card(p, setup, s.voice_call.active(), &mut picker_layers);
+        let card = setup_card(p, setup, s.voice_call.active(), &s.voice_call.models, &mut picker_layers);
         out.extend(crate::ui::dialog("voice-setup", p, card, Some(120.0), close_setup));
         out.extend(picker_layers);
     }
@@ -1612,10 +1792,87 @@ mod tests {
     }
 
     #[test]
+    fn provider_voice_settings_round_trip_without_api_key() {
+        let settings = Settings {
+            model: "grok-voice-3.0".into(),
+            provider: Some("xai".into()),
+            api_key: String::new(),
+            voice: Some("verse".into()),
+            wake_word: false,
+        };
+        assert!(settings.configured());
+        let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("xai"));
+        assert_eq!(loaded.model, "grok-voice-3.0");
+        assert!(loaded.configured());
+        let setup = Setup::new(Settings { provider: Some("xai".into()), model: "grok-voice-3.0".into(), ..Settings::default() }, Mode::Setup);
+        let saved = setup.settings().unwrap();
+        assert_eq!(saved.provider.as_deref(), Some("xai"));
+        assert_eq!(saved.api_key, "");
+    }
+
+    #[test]
+    fn provider_model_choice_sets_provider_and_clears_it_for_builtin_models() {
+        let models = vec![ProviderModel {
+            provider: "xai".into(),
+            provider_name: "xAI".into(),
+            id: "grok-voice-3.0".into(),
+            name: "Grok Voice 3.0".into(),
+            engine: Some("xai-realtime".into()),
+            session_model: "grok-voice-3.0".into(),
+            supported: true,
+        }];
+        let mut setup = Setup::new(Settings::default(), Mode::Setup);
+        setup.choose_option("xai:grok-voice-3.0", &models);
+        assert_eq!(setup.provider.as_deref(), Some("xai"));
+        assert_eq!(setup.model, "grok-voice-3.0");
+        setup.choose_model("gpt-realtime-mini");
+        assert_eq!(setup.provider, None);
+        assert_eq!(setup.model, "gpt-realtime-mini");
+    }
+
+    #[test]
+    fn provider_model_settings_card_hides_api_key() {
+        fn has_key(el: &El, key: &str) -> bool {
+            el.key_ref() == Some(key) || el.children.iter().any(|child| has_key(child, key))
+        }
+        let p = session_view::palette::pal(true);
+        let setup = form(Settings { provider: Some("xai".into()), model: "grok-voice-3.0".into(), ..Settings::default() });
+        let mut layers = Vec::new();
+        let card = setup_card(&p, &setup, false, &[], &mut layers);
+        for key in [MODEL_TRIGGER, VOICE_TRIGGER, "voice-save"] {
+            assert!(has_key(&card, key), "missing {key}");
+        }
+        assert!(!has_key(&card, KEY_FIELD));
+    }
+
+    #[test]
+    fn provider_model_tab_cycle_skips_the_hidden_api_key() {
+        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), false, false), VOICE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, false), MODEL_TRIGGER);
+        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), true, false), VOICE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, true), KEY_FIELD);
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        open_form(&mut s, Settings { provider: Some("xai".into()), model: "grok-voice-3.0".into(), ..Settings::default() }, Mode::Settings, &mut tx);
+        assert!(s.voice_call.setup.is_some());
+    }
+
+    #[test]
+    fn unsupported_provider_model_does_not_start_a_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        let settings = Settings { provider: Some("amazon-bedrock".into()), model: "amazon.nova-2-sonic-v1:0".into(), ..Settings::default() };
+        start_server_call(&mut s, settings, &mut tx);
+        assert!(s.voice_call.call.is_none());
+        assert!(s.voice_call.pending_start.is_none());
+    }
+
+    #[test]
     fn settings_file_is_private_and_preserves_voice() {
         let dir = crate::testing::temp_dir("voice-settings");
         let path = dir.join("voice.toml");
-        let settings = Settings { model: "model".into(), api_key: "key".into(), voice: Some("voice".into()), wake_word: false };
+        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "model");
@@ -1695,7 +1952,7 @@ mod tests {
         let p = session_view::palette::pal(true);
         let setup = form(Settings { api_key: "saved".into(), voice: Some("marin".into()), ..Settings::default() });
         let mut layers = Vec::new();
-        let card = setup_card(&p, &setup, true, &mut layers);
+        let card = setup_card(&p, &setup, true, &[], &mut layers);
         for key in [MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD, "voice-save"] {
             assert!(has_key(&card, key), "missing {key}");
         }
@@ -1717,7 +1974,7 @@ mod tests {
 
     #[test]
     fn picker_choices_update_setup_and_persist_model_and_voice() {
-        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
         assert_eq!(setup.model, DEFAULT_MODEL);
         assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
         setup.choose_model("gpt-realtime-mini");
@@ -1740,7 +1997,7 @@ mod tests {
 
     #[test]
     fn saving_setup_persists_an_explicit_default_voice() {
-        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
         let settings = setup.settings().unwrap();
         assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         assert!(settings.configured());
@@ -1748,7 +2005,7 @@ mod tests {
 
     #[test]
     fn setup_preserves_saved_custom_model_and_voice() {
-        let setup = Setup::new(Settings { model: "custom-model".into(), api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false }, Mode::Setup);
+        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false }, Mode::Setup);
         assert_eq!(setup.model, "custom-model");
         assert_eq!(setup.voice, "custom-voice");
         let settings = setup.settings().unwrap();
@@ -1760,12 +2017,12 @@ mod tests {
 
     #[test]
     fn realtime_args_use_selected_model_and_voice_with_defaults() {
-        let selected = Settings { model: "gpt-realtime-2".into(), api_key: "key".into(), voice: Some("coral".into()), wake_word: false };
+        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false };
         let args = selected.realtime_args();
         assert_eq!(args.api_key, "key");
         assert_eq!(args.model, "gpt-realtime-2");
         assert_eq!(args.voice, "coral");
-        let defaults = Settings { model: String::new(), api_key: "key".into(), voice: None, wake_word: false };
+        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false };
         let args = defaults.realtime_args();
         assert_eq!(args.model, DEFAULT_MODEL);
         assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
@@ -1775,7 +2032,7 @@ mod tests {
     fn open_voice_picker_keeps_keys_for_the_select() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup));
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup));
         s.voice_call.setup.as_mut().unwrap().voice_picker.open();
         let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
         assert!(!key_capture(&mut s, &ev, &mut tx));

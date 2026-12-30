@@ -96,6 +96,7 @@ pub struct App {
     pub plugin_task: RefCell<Option<(String, serde_json::Value)>>,
     pub dictation: opencode_feature_dictation::Dictation,
     pub voice_call: crate::voice_call::State,
+    pub settings: crate::settings::State,
     pub leader_dictate: bool,
     pub blurred: bool,
     pub dark: bool,
@@ -219,6 +220,7 @@ impl App {
             plugin_task: RefCell::new(None),
             dictation: Default::default(),
             voice_call: crate::voice_call::State::load(),
+            settings: Default::default(),
             leader_dictate: false,
             blurred: false,
             dark: true,
@@ -293,6 +295,7 @@ impl App {
         }
         if !self.headless {
             self.auto_tags = crate::autotag::State::load();
+            self.auto_tags.apply_saved_model(&mut self.cfg.auto_tags);
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let cfg = self.cfg.clone();

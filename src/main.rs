@@ -24,6 +24,7 @@ mod remote;
 mod scenes;
 mod search;
 mod service;
+mod settings;
 mod session_poll;
 mod steps;
 mod suggest;
@@ -94,6 +95,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= opencode_ui::popup::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
     changed |= voice_call::poll(s, tx);
+    changed |= settings::poll(s);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= s.view.media.poll();
@@ -104,10 +106,13 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if settings::key_capture(s, ev, tx) {
+        return true;
+    }
     if voice_call::key_capture(s, ev, tx) {
         return true;
     }
-    if s.voice_call.setup_open() {
+    if s.voice_call.setup_open() || s.settings.page_open() {
         return false;
     }
     if search::capture(s, ev, tx) {
@@ -140,11 +145,11 @@ fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {
 }
 
 fn on_ime(s: &mut App, ime: &rune::Ime, _tx: &mut Tx) -> bool {
-    !s.voice_call.setup_open() && term::ime(s, ime)
+    !s.voice_call.setup_open() && !s.settings.page_open() && term::ime(s, ime)
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.search.is_open() || s.mcp_modal_open() || s.voice_call.setup_open() {
+    if s.search.is_open() || s.mcp_modal_open() || s.voice_call.setup_open() || s.settings.page_open() {
         return false;
     }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);

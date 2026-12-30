@@ -110,9 +110,12 @@ patch when bumping the pinned revision.
   filtered to sessions carrying every selected tag (`C-a b t`). The task picker (`C-a G`) stores
   a per-session TMT task association in the same state file. New sessions are
   tagged from their first message, or their first two if the first gives no tags, using the
-  predefined tags and a decision model (configured under `[auto_tags]`). Sessions created
-  elsewhere since cubby last ran are queued a few at a time; progress is kept in
-  `~/.local/state/cubby/auto_tags.toml`. Editing a session's tags by hand stops auto-tagging it. Legacy `workspace=`, `parent=`
+  predefined tags and a model configured under `[auto_tags]` or the Settings page. Decision
+  models answer predicate questions; chat models are asked for a JSON list of matching tags, so
+  providers without a decision model still work. Automatic selection prefers a decision model
+  from the session's provider, then any decision model, then a chat model. Sessions created
+  elsewhere since cubby last ran are queued a few at a time; progress and the model chosen in
+  Settings are kept in `~/.local/state/cubby/auto_tags.toml`. Editing a session's tags by hand stops auto-tagging it. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
   session in another directory. The same TOML stores the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
@@ -189,7 +192,9 @@ patch when bumping the pinned revision.
 - **Voice call**: the phone button or `C-a M` (`voice-call` under `[keys.leader]`) starts a realtime
   voice conversation and delegates requests to the current coding session. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
-  `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls.
+  `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
+  button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
+  tagging provider and model from the models the current OpenCode server offers.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
@@ -252,7 +257,7 @@ down = ["j", "down", "ctrl+n"]
 
 [auto_tags]
 enabled = true
-model = "openrouter/google/gemini-decision-2" # omit to use the first available decision model
+model = "openrouter/google/gemini-decision-2" # omit to auto-pick a decision model, then a chat model
 threshold = 0.5
 ```
 
