@@ -89,6 +89,11 @@ plugin (`plugins/context/`), which Desktop loads from disk, its plugin type decl
 (`raw_modal.js`). Re-apply them when bumping the pinned revision. The copied files stay JavaScript so
 they can be compared with upstream; cubby's own scripts are TypeScript.
 
+The opencode server built by cubby's flake also patches the server's system prompts
+(`nix/cubby-prompts.patch`, applied in `nix/opencode.nix`) so the agent is told it is running in
+Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Refresh the
+patch when bumping the pinned revision.
+
 ## What cubby adds
 
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including

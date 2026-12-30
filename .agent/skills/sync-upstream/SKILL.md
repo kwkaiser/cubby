@@ -60,6 +60,8 @@ Run `nix develop -c .agent/skills/sync-upstream/upstream.sh bump <REF>` and act 
 
 If upstream's `rust-toolchain.toml` needs a newer Rust than `nix develop -c rustc --version`, run `nix flake update nixpkgs`.
 
+If upstream changed the server's system prompts, refresh `nix/cubby-prompts.patch` against the new source so the Cubby prompt identity still applies.
+
 ## 4. Fix what the compiler reports
 
 Run `cargo build` and work through the errors. For each one, look at how upstream's own host changed in the same range, then adapt that to cubby's `App`:
