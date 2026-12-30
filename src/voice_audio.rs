@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -19,10 +19,12 @@ pub const CHANNELS: u16 = 1;
 pub const CHUNK_MS: u32 = 100;
 const FRAME: usize = SAMPLE_RATE as usize / 100;
 const CHUNK: usize = SAMPLE_RATE as usize * CHUNK_MS as usize / 1000;
+const QUEUE_SIZE: usize = 512;
 
 #[derive(Debug)]
 pub enum AudioEvent {
     Mic(Vec<u8>),
+    Warning(String),
     Error(String),
 }
 
@@ -310,7 +312,7 @@ fn send_samples<T>(
         Ok(()) => overflow.store(false, Ordering::Relaxed),
         Err(TrySendError::Full(_)) => {
             if !overflow.swap(true, Ordering::Relaxed) {
-                let _ = events.send(AudioEvent::Error(format!(
+                let _ = events.send(AudioEvent::Warning(format!(
                     "{what} audio processing fell behind; samples were dropped"
                 )));
             }
@@ -339,8 +341,8 @@ fn run_audio(
         .default_output_config()
         .map_err(|error| format!("Cannot configure output audio: {error}"))?;
     let playback = Arc::new(Mutex::new(Playback::new(output_config.sample_rate())));
-    let (mic_tx, mic_rx) = mpsc::sync_channel(128);
-    let (render_tx, render_rx) = mpsc::sync_channel(128);
+    let (mic_tx, mic_rx) = mpsc::sync_channel(QUEUE_SIZE);
+    let (render_tx, render_rx) = mpsc::sync_channel(QUEUE_SIZE);
     let output_stream = open_output(
         &output,
         &output_config,
@@ -363,16 +365,8 @@ fn run_audio(
     if ready.send(Ok(playback)).is_err() {
         return Ok(());
     }
-    while running.load(Ordering::Acquire) {
-        let captured = mic_rx.recv_timeout(Duration::from_millis(10));
-        for samples in render_rx.try_iter() {
-            processor.render(&samples);
-        }
-        match captured {
-            Ok(captured) => processor.capture(captured, &mute),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+    while processor.pump(&mic_rx, &render_rx, &mute, &running) {
+        thread::sleep(Duration::from_millis(1));
     }
     drop(input_stream);
     drop(output_stream);
@@ -544,7 +538,7 @@ impl Processor {
         })
         .ok();
         if aec.is_none() {
-            let _ = events.send(AudioEvent::Error(
+            let _ = events.send(AudioEvent::Warning(
                 "Audio processing unavailable; using unprocessed microphone audio".into(),
             ));
         }
@@ -560,6 +554,39 @@ impl Processor {
         }
     }
 
+    fn pump(
+        &mut self,
+        mic_rx: &Receiver<MicSamples>,
+        render_rx: &Receiver<Vec<f32>>,
+        mute: &AtomicU64,
+        running: &AtomicBool,
+    ) -> bool {
+        let mut idle = false;
+        while !idle {
+            idle = true;
+            match render_rx.try_recv() {
+                Ok(samples) => {
+                    self.render(&samples);
+                    idle = false;
+                }
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
+            }
+            match mic_rx.try_recv() {
+                Ok(captured) => {
+                    self.capture(captured, mute);
+                    idle = false;
+                }
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
+            }
+            if !running.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn render(&mut self, samples: &[f32]) {
         self.render_rate.push(samples, &mut self.render);
         while self.render.len() >= FRAME {
@@ -573,7 +600,7 @@ impl Processor {
                     aec.process_render_f32(&[&frame], &mut [&mut out])
                 }));
                 if !matches!(result, Ok(Ok(()))) {
-                    let _ = self.events.send(AudioEvent::Error(format!(
+                    let _ = self.events.send(AudioEvent::Warning(format!(
                         "Echo cancellation unavailable: {result:?}"
                     )));
                     self.aec = None;
@@ -605,7 +632,7 @@ impl Processor {
                     aec.process_capture_f32(&[&frame], &mut [&mut out])
                 }));
                 if !matches!(result, Ok(Ok(()))) {
-                    let _ = self.events.send(AudioEvent::Error(format!(
+                    let _ = self.events.send(AudioEvent::Warning(format!(
                         "Microphone processing unavailable: {result:?}"
                     )));
                     self.aec = None;
@@ -744,6 +771,46 @@ mod tests {
         output.fill(0.0);
         lock(&engine.playback).pull(&mut output);
         assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn overflow_warns_without_ending_the_audio_stream() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (events, receiver) = mpsc::channel();
+        let overflow = AtomicBool::new(false);
+        send_samples(&tx, vec![1], &overflow, &events, "Microphone");
+        send_samples(&tx, vec![2], &overflow, &events, "Microphone");
+        assert_eq!(rx.try_recv().unwrap(), vec![1]);
+        match receiver.try_recv().unwrap() {
+            AudioEvent::Warning(message) => assert!(message.contains("Microphone")),
+            event => panic!("{event:?}"),
+        }
+        send_samples(&tx, vec![3], &overflow, &events, "Microphone");
+        assert_eq!(rx.try_recv().unwrap(), vec![3]);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn pump_drains_bidirectional_render_and_mic_without_blocking() {
+        let (events, receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        processor.aec = None;
+        let (mic_tx, mic_rx) = mpsc::channel();
+        let (render_tx, render_rx) = mpsc::channel();
+        let mute = AtomicU64::new(0);
+        let running = AtomicBool::new(true);
+        mic_tx.send(MicSamples { samples: vec![0.25; CHUNK], mute: 0 }).unwrap();
+        render_tx.send(vec![0.0; FRAME]).unwrap();
+        render_tx.send(vec![0.0; FRAME]).unwrap();
+        assert!(processor.pump(&mic_rx, &render_rx, &mute, &running));
+        assert!(mic_rx.try_recv().is_err());
+        assert!(render_rx.try_recv().is_err());
+        match receiver.try_recv().unwrap() {
+            AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
+            event => panic!("{event:?}"),
+        }
+        running.store(false, Ordering::Release);
+        assert!(!processor.pump(&mic_rx, &render_rx, &mute, &running));
     }
 
     #[test]

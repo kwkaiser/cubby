@@ -665,6 +665,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     for _ in 0..128 {
         match call.audio_rx.try_recv() {
             Ok(AudioEvent::Mic(pcm)) => if !call.muted && let Some(client) = &call.client { client.send(Command::AppendAudio(pcm)); },
+            Ok(AudioEvent::Warning(e)) => eprintln!("cubby: voice audio: {e}"),
             Ok(AudioEvent::Error(e)) => { failure = Some((Status::Error, e)); break; }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => { failure = Some((Status::Error, "Audio stopped unexpectedly".into())); break; }
@@ -1108,6 +1109,21 @@ mod tests {
         assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear]);
         assert_eq!(h_connected_count(&entries), 0);
         assert_eq!(h_disconnected_count(&entries), 0);
+    }
+
+    #[test]
+    fn audio_overflow_warning_does_not_end_the_call() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, audio, _log) = h.install(&mut s);
+        audio.send(AudioEvent::Warning("Microphone audio processing fell behind; samples were dropped".into())).unwrap();
+        events.send(Event::InputTranscriptDone("hello".into())).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Live);
+        assert_eq!(call.error, None);
+        assert!(call.client.is_some());
     }
 
     #[test]
