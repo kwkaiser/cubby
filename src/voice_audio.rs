@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -28,7 +28,7 @@ pub enum AudioEvent {
     Error(String),
 }
 
-struct Resampler {
+pub struct Resampler {
     input_rate: u32,
     output_rate: u32,
     previous: Option<f32>,
@@ -36,7 +36,7 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(input_rate: u32, output_rate: u32) -> Self {
+    pub fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
             input_rate,
             output_rate,
@@ -50,7 +50,7 @@ impl Resampler {
         self.position = 0;
     }
 
-    fn push(&mut self, input: &[f32], output: &mut impl Extend<f32>) {
+    pub fn push(&mut self, input: &[f32], output: &mut impl Extend<f32>) {
         if self.input_rate == self.output_rate {
             output.extend(input.iter().copied());
             return;
@@ -294,6 +294,85 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+pub struct MicCapture {
+    open: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MicCapture {
+    pub fn start(running: Arc<AtomicBool>, events: mpsc::Sender<AudioEvent>) -> Result<Self, String> {
+        let (ready, started) = mpsc::sync_channel(1);
+        let open = Arc::new(AtomicBool::new(true));
+        let worker_open = open.clone();
+        let worker = thread::Builder::new()
+            .name("voice-wake-mic".into())
+            .spawn(move || {
+                if let Err(error) = run_capture(&ready, events, &running, &worker_open) {
+                    let _ = ready.try_send(Err(error));
+                }
+            })
+            .map_err(|error| format!("Cannot start microphone worker: {error}"))?;
+        let capture = Self { open, worker: Some(worker) };
+        match started.recv() {
+            Ok(Ok(())) => Ok(capture),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("Microphone worker could not start".into()),
+        }
+    }
+}
+
+impl Drop for MicCapture {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_capture(
+    ready: &SyncSender<Result<(), String>>,
+    events: mpsc::Sender<AudioEvent>,
+    running: &AtomicBool,
+    open: &AtomicBool,
+) -> Result<(), String> {
+    let input = cpal::default_host()
+        .default_input_device()
+        .ok_or("No microphone was found")?;
+    let config = input
+        .default_input_config()
+        .map_err(|error| format!("Cannot configure microphone: {error}"))?;
+    let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
+    let stream = open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), events.clone())?;
+    stream
+        .play()
+        .map_err(|error| format!("Cannot start microphone: {error}"))?;
+    if ready.send(Ok(())).is_err() {
+        return Ok(());
+    }
+    let mut rate = Resampler::new(config.sample_rate(), SAMPLE_RATE);
+    let mut samples = Vec::with_capacity(CHUNK * 2);
+    while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(captured) => rate.push(&captured.samples, &mut samples),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if samples.len() >= CHUNK {
+            let pcm = samples.drain(..).flat_map(pcm_sample).collect();
+            if events.send(AudioEvent::Mic(pcm)).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pcm_sample(sample: f32) -> [u8; 2] {
+    let sample = (sample.clamp(-1.0, 1.0) * 32768.0).clamp(-32768.0, 32767.0) as i16;
+    sample.to_le_bytes()
 }
 
 struct MicSamples {
@@ -643,8 +722,7 @@ impl Processor {
                 continue;
             }
             for sample in out {
-                let sample = (sample.clamp(-1.0, 1.0) * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                self.chunk.extend_from_slice(&sample.to_le_bytes());
+                self.chunk.extend_from_slice(&pcm_sample(sample));
             }
             if self.chunk.len() == CHUNK * 2 {
                 let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK * 2));

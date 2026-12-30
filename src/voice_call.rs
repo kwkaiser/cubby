@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use opencode_feature_dictation::DictationHost as _;
 use opencode_kit::client::{Prompt, Write};
 use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
@@ -19,7 +20,10 @@ use crate::voice_audio::{AudioEngine, AudioEvent};
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL};
 use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
+use crate::voice_wake::{self, Listener, Mode as WakeMode};
+
 const TICK: Duration = Duration::from_millis(25);
+const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const MODEL_PICKER_KEY: &str = "voice-model";
 const VOICE_PICKER_KEY: &str = "voice-voice";
 const MODEL_TRIGGER: &str = "voice-model-trigger";
@@ -36,10 +40,12 @@ struct Settings {
     api_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice: Option<String>,
+    #[serde(default)]
+    wake_word: bool,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { model: default_model(), api_key: String::new(), voice: None } }
+    fn default() -> Self { Self { model: default_model(), api_key: String::new(), voice: None, wake_word: false } }
 }
 
 impl Settings {
@@ -64,6 +70,10 @@ impl Settings {
     fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         crate::paths::write_private(path, &body).map_err(|e| format!("Couldn't save voice settings: {e}"))
+    }
+
+    fn save_wake_word(path: &Path, enabled: bool) -> Result<(), String> {
+        Self { wake_word: enabled, ..Self::load_from(path)? }.save_to(path)
     }
 
     fn configured(&self) -> bool { !self.model.trim().is_empty() && !self.api_key.trim().is_empty() }
@@ -121,7 +131,7 @@ impl Setup {
         let key = self.key.expose_secret(|v| v.trim().to_owned());
         let api_key = if key.is_empty() { self.saved.api_key.clone() } else { key };
         if api_key.trim().is_empty() { return Err("Enter an OpenAI API key.".into()); }
-        Ok(Settings { model, api_key, voice: Some(voice) })
+        Ok(Settings { model, api_key, voice: Some(voice), wake_word: self.saved.wake_word })
     }
 
     fn choose_model(&mut self, model: &str) {
@@ -230,6 +240,61 @@ impl Transcripts {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptRole { User, Assistant }
+
+impl TranscriptRole {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "You",
+            Self::Assistant => "Assistant",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranscriptEntry {
+    role: TranscriptRole,
+    text: String,
+}
+
+#[derive(Default)]
+struct Screen {
+    until: Option<Instant>,
+    held: VecDeque<Event>,
+}
+
+impl Screen {
+    fn hold(&mut self, now: Instant) { self.until = Some(now + SCREEN_TIMEOUT); }
+
+    fn release(&mut self) { self.until = None; }
+
+    fn next(&mut self, events: &Receiver<Event>, now: Instant) -> Result<Event, TryRecvError> {
+        if self.until.is_some_and(|until| now >= until) { self.release(); }
+        loop {
+            if self.until.is_none() && let Some(event) = self.held.pop_front() { return Ok(event); }
+            let event = events.try_recv()?;
+            if self.until.is_none() { return Ok(event); }
+            match event {
+                Event::OutputAudio(_) | Event::OutputTranscriptDelta(_) | Event::OutputTranscriptDone(_)
+                    | Event::FunctionCall { .. } | Event::ResponseDone => self.held.push_back(event),
+                Event::SpeechStarted => {
+                    self.release();
+                    self.held.push_back(event);
+                }
+                _ => return Ok(event),
+            }
+        }
+    }
+}
+
 struct Call {
     status: Status,
     error: Option<String>,
@@ -249,7 +314,9 @@ struct Call {
     assistant_framing: Option<String>,
     assistant_done: bool,
     new_assistant: bool,
+    transcript: Vec<TranscriptEntry>,
     transcript_delta: Vec<String>,
+    screen: Screen,
     handoffs: crate::voice::Handoffs,
     pending: Vec<Pending>,
     instructions: String,
@@ -260,11 +327,13 @@ pub struct State {
     setup: Option<Setup>,
     call: Option<Call>,
     transcripts: Transcripts,
+    wake: voice_wake::State,
 }
 
 impl State {
     pub fn load() -> Self {
-        Self { transcripts: Transcripts::load(), ..Default::default() }
+        let wake = voice_wake::State::new(Settings::load().is_ok_and(|settings| settings.wake_word));
+        Self { transcripts: Transcripts::load(), wake, ..Default::default() }
     }
 
     pub fn setup_open(&self) -> bool { self.setup.is_some() }
@@ -349,6 +418,49 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
     }
 }
 
+fn toggle_wake(s: &mut App, tx: &mut Tx) {
+    let enabled = !s.voice_call.wake.enabled();
+    s.voice_call.wake.set_enabled(enabled);
+    if !s.headless {
+        let saved = crate::paths::state_dir().ok_or("No state directory".to_owned())
+            .and_then(|dir| Settings::save_wake_word(&dir.join("voice.toml"), enabled));
+        if let Err(e) = saved { s.fail("Couldn't save the wake word setting", e); }
+    }
+    tx.request_poll();
+    tx.instant();
+}
+
+fn wanted_wake_mode(s: &App) -> Option<WakeMode> {
+    if s.voice_call.active() { return Some(WakeMode::Call); }
+    (!s.voice_call.setup_open() && !s.dictation.active()).then_some(WakeMode::Passive)
+}
+
+fn sync_wake(s: &mut App, launch: impl FnOnce(&App, WakeMode) -> Listener) -> bool {
+    let wanted = wanted_wake_mode(s);
+    let mut wake = std::mem::take(&mut s.voice_call.wake);
+    let changed = wake.sync(wanted, |mode| launch(s, mode));
+    s.voice_call.wake = wake;
+    changed
+}
+
+fn launch_wake(s: &App, mode: WakeMode) -> Listener {
+    let endpoint = s.hex_support_dir().map(|dir| hex_client::discovery(&dir));
+    Listener::start(mode, endpoint, s.waker.clone())
+}
+
+fn poll_wake(s: &mut App, tx: &mut Tx, start: impl FnOnce(&mut App, &mut Tx)) -> bool {
+    let (changed, heard) = s.voice_call.wake.poll();
+    match heard {
+        Some(WakeMode::Passive) if wanted_wake_mode(s) == Some(WakeMode::Passive) => start(s, tx),
+        Some(WakeMode::Call) if s.voice_call.active() => {
+            if let Some(call) = &mut s.voice_call.call { call.user.clear(); }
+            end_call(s, tx);
+        }
+        _ => {}
+    }
+    changed
+}
+
 fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
     start_with_audio(s, settings, tx, AudioEngine::start);
 }
@@ -369,8 +481,8 @@ fn start_with_audio(
                 status: Status::Error, error: Some(e), session: None, audio: None, audio_rx, client: None, events,
                 cues: None, cue_next: None, last_connecting: None,
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
-                assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
-                handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+                assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
+                screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
             }, tx);
             tx.instant();
             return;
@@ -385,8 +497,8 @@ fn start_with_audio(
         status: Status::Connecting, error: None, session: None, audio: Some(audio), audio_rx, client: Some(client), events,
         cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
-        assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
-        handoffs: Default::default(), pending: Vec::new(), instructions,
+        assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
+        screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions,
     };
     begin_connecting_cues(&mut call, Instant::now());
     begin(s, call, tx);
@@ -597,7 +709,12 @@ fn instructions(s: &App) -> String {
     let context = s.active.as_deref().map(|id| format!("Active session: {} ({}), {}.", session_title(s, id), id,
         if s.pending.iter().any(|p| p.session() == id) { "waiting for input" } else if s.busy.contains(id) { "working" } else { "idle" }))
         .unwrap_or_else(|| "No active session; a new session will be created when work is delegated.".into());
-    format!("You are the OpenCode voice assistant. Speak naturally and concisely in one to three sentences. Do not speak markdown, code, paths, or IDs. Delegate requests for work with delegate, then briefly acknowledge that work started without claiming it is done. Never claim work is done until a [Session update] reports the result. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {context}")
+    let sleep = if s.voice_call.wake.enabled() {
+        format!("If the user says \"{}\", they are ending the call: do not reply and do not delegate. ", voice_wake::SLEEP_WORD)
+    } else {
+        String::new()
+    };
+    format!("You are the OpenCode voice assistant. Speak naturally and concisely in one to three sentences. Do not speak markdown, code, paths, or IDs. Delegate requests for work with delegate, then briefly acknowledge that work started without claiming it is done. Never claim work is done until a [Session update] reports the result. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {sleep}{context}")
 }
 
 fn tools() -> Vec<ToolDef> {
@@ -654,6 +771,44 @@ fn read_session(s: &mut App, id: Option<&str>) -> Value {
     let pending = s.pending.iter().filter(|p| p.session() == id.as_str()).count();
     json!({"id":id, "title":session_title(s, &id), "busy":s.busy.contains(&id), "waiting":pending > 0,
         "pending_requests":pending, "last_assistant":last_assistant(s.transcripts.get(&id)).map(|v| truncated(&v))})
+}
+
+fn append_text(existing: &mut String, addition: &str) {
+    let addition = addition.trim();
+    if addition.is_empty() || existing == addition { return; }
+    if !existing.is_empty() && !existing.ends_with(char::is_whitespace) {
+        existing.push(' ');
+    }
+    existing.push_str(addition);
+}
+
+fn record_transcript(call: &mut Call, role: TranscriptRole, text: &str) {
+    let text = text.trim();
+    if text.is_empty() { return; }
+    if let Some(last) = call.transcript.last_mut() && last.role == role {
+        append_text(&mut last.text, text);
+    } else {
+        call.transcript.push(TranscriptEntry { role, text: text.to_owned() });
+    }
+    let prefix = role.prefix();
+    let marker = format!("{prefix}: ");
+    if let Some(last) = call.transcript_delta.last_mut() && let Some(existing) = last.strip_prefix(&marker) {
+        let mut merged = existing.to_owned();
+        append_text(&mut merged, text);
+        *last = format!("{marker}{merged}");
+    } else {
+        call.transcript_delta.push(format!("{marker}{text}"));
+    }
+}
+
+fn finalize_assistant(call: &mut Call) {
+    if !call.assistant_done && !call.assistant.trim().is_empty() {
+        let text = call.assistant.clone();
+        call.assistant_done = true;
+        record_transcript(call, TranscriptRole::Assistant, &text);
+        call.assistant_framing = Some(text);
+    }
+    call.new_assistant = true;
 }
 
 fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: &mut Tx) -> Value {
@@ -784,7 +939,19 @@ fn record_entry(s: &mut App, call: &Call, role: Role, text: &str) {
     save_transcripts(s);
 }
 
+fn asleep(call: &mut Call) -> (Status, String) {
+    call.user.clear();
+    (Status::Ended, String::new())
+}
+
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    let mut changed = poll_wake(s, tx, toggle);
+    changed |= poll_call(s, tx);
+    if !s.headless { changed |= sync_wake(s, launch_wake); }
+    changed
+}
+
+fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
     let Some(mut call) = s.voice_call.call.take() else { return false };
     if call.client.is_none() {
         s.voice_call.call = Some(call);
@@ -792,9 +959,13 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
     let mut failure = None;
+    let screening = s.voice_call.wake.enabled();
     for _ in 0..128 {
         match call.audio_rx.try_recv() {
-            Ok(AudioEvent::Mic(pcm)) => if !call.muted && let Some(client) = &call.client { client.send(Command::AppendAudio(pcm)); },
+            Ok(AudioEvent::Mic(pcm)) => if !call.muted && let Some(client) = &call.client {
+                s.voice_call.wake.feed(&pcm);
+                client.send(Command::AppendAudio(pcm));
+            },
             Ok(AudioEvent::Warning(e)) => eprintln!("cubby: voice audio: {e}"),
             Ok(AudioEvent::Error(e)) => { failure = Some((Status::Error, e)); break; }
             Err(TryRecvError::Empty) => break,
@@ -803,7 +974,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     for _ in 0..128 {
         if failure.is_some() { break; }
-        let event = match call.events.try_recv() {
+        let event = match call.screen.next(&call.events, Instant::now()) {
             Ok(event) => event,
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => { failure = Some((Status::Error, "Voice connection stopped unexpectedly".into())); break; }
@@ -814,19 +985,28 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => {
+                finalize_assistant(&mut call);
                 if let Some(audio) = &call.audio { audio.clear(); }
                 call.user.clear();
                 call.user_done = false;
                 call.speaking = true;
                 call.assistant_framing = None;
             }
-            Event::SpeechStopped => call.speaking = false,
-            Event::InputTranscriptDelta(delta) => call.user.push_str(&delta),
+            Event::SpeechStopped => {
+                call.speaking = false;
+                if screening { call.screen.hold(Instant::now()); }
+            }
+            Event::InputTranscriptDelta(delta) => {
+                call.user.push_str(&delta);
+                if screening && WakeMode::Call.hears(&call.user) { failure = Some(asleep(&mut call)); }
+            }
+            Event::InputTranscriptDone(text) if screening && WakeMode::Call.hears(&text) => failure = Some(asleep(&mut call)),
             Event::InputTranscriptDone(text) => {
+                call.screen.release();
                 call.user = text.clone();
                 call.user_done = true;
+                record_transcript(&mut call, TranscriptRole::User, &text);
                 if !text.trim().is_empty() {
-                    call.transcript_delta.push(format!("user: {text}"));
                     record_entry(s, &call, Role::You, &text);
                 }
             }
@@ -835,20 +1015,24 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 call.assistant.push_str(&delta);
             }
             Event::OutputTranscriptDone(text) => {
+                let text = if text.trim().is_empty() { call.assistant.clone() } else { text };
                 call.assistant = text.clone();
                 call.assistant_done = true;
                 call.new_assistant = true;
                 if text.trim().is_empty() {
                     call.assistant_framing = None;
                 } else {
-                    call.transcript_delta.push(format!("assistant: {text}"));
+                    record_transcript(&mut call, TranscriptRole::Assistant, &text);
                     record_entry(s, &call, Role::Assistant, &text);
                     call.assistant_framing = Some(text);
                 }
             }
             Event::OutputAudio(pcm) => if let Some(audio) = &call.audio { audio.play(&pcm); },
             Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, tx),
-            Event::ResponseDone => call.assistant_framing = None,
+            Event::ResponseDone => {
+                finalize_assistant(&mut call);
+                call.assistant_framing = None;
+            }
         }
     }
     if let Some((status, error)) = failure {
@@ -884,14 +1068,21 @@ fn button(p: &Pal, key: &'static str, label: &'static str, action: fn(&mut App, 
         .child(text(label).font(LABEL).color(p.text))
 }
 
-fn transcript_line(line: &str) -> (&'static str, String) {
-    if let Some(text) = line.strip_prefix("user: ") {
-        ("You", text.to_owned())
-    } else if let Some(text) = line.strip_prefix("assistant: ") {
-        ("Assistant", text.to_owned())
+fn wake_control(s: &App, p: &Pal) -> El {
+    let wake = &s.voice_call.wake;
+    let (label, action, color) = if wake.enabled() {
+        ("Wake word: On", "Stop listening for the wake and stop words", p.accent)
     } else {
-        ("Voice", line.to_owned())
-    }
+        ("Wake word: Off", "Listen for the wake and stop words", p.text)
+    };
+    let muted = s.voice_call.active() && s.voice_call.call.as_ref().is_some_and(|call| call.muted);
+    let summary = if wake.enabled() && muted { format!("Muted. Unmute to end the call with “{}”.", voice_wake::SLEEP_WORD) } else { wake.summary() };
+    col().key("voice-wake").w_full().gap(6.0)
+        .child(row().w_full().child(
+            row().key("voice-wake-toggle").role("button").label(action).px(10.0).h(28.0).center_y().radius(6.0)
+                .fill(p.row_active).hover_fill(p.hover).cursor(Cursor::Pointer).on_press(toggle_wake)
+                .child(text(label).font(LABEL).color(color))))
+        .child(text(summary).key("voice-wake-status").font(LABEL).color(p.muted).wrap())
 }
 
 fn live_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
@@ -906,10 +1097,9 @@ fn live_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
 }
 
 fn transcript_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
-    let mut out: Vec<_> = call.transcript_delta.iter().map(|line| {
-        let (role, text) = transcript_line(line);
-        (role, text, false)
-    }).collect();
+    let mut out: Vec<(&'static str, String, bool)> = call.transcript.iter()
+        .map(|entry| (entry.role.label(), entry.text.clone(), false))
+        .collect();
     out.extend(live_entries(call));
     out
 }
@@ -948,7 +1138,8 @@ pub fn panel(s: &App, p: &Pal) -> El {
         if entries.is_empty() {
             return body.px(16.0).py(16.0).gap(6.0)
                 .child(text("No active voice call").font(BODY).color(p.text))
-                .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap());
+                .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap())
+                .child(wake_control(s, p));
         }
         let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
         let head = col().key("voice-head").w_full().gap(8.0).px(16.0).pt(12.0).pb(12.0)
@@ -956,7 +1147,8 @@ pub fn panel(s: &App, p: &Pal) -> El {
             .child(row().key("voice-head-row").w_full().gap(8.0).center_y()
                 .child(text("Voice transcript").font(BODY).color(p.text))
                 .child(el().grow(1.0)))
-            .child(text(title).key("voice-session").font(LABEL).color(p.muted).max_lines(1));
+            .child(text(title).key("voice-session").font(LABEL).color(p.muted).max_lines(1))
+            .child(wake_control(s, p));
         let rows: Vec<El> = entries.into_iter()
             .enumerate()
             .map(|(i, (role, content, live))| transcript_row(p, i, role, content, live))
@@ -988,7 +1180,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
         actions = actions.child(button(p, "voice-settings", "Settings", open_settings));
     }
     actions = actions.child(button(p, "voice-end", if active { "End" } else { "Dismiss" }, end_or_dismiss));
-    head = head.child(actions);
+    head = head.child(actions).child(wake_control(s, p));
     let mut rows: Vec<El> = panel_entries(s, Some(call))
         .into_iter()
         .enumerate()
@@ -1101,8 +1293,8 @@ mod tests {
             status: if client.is_some() { Status::Live } else { Status::Ended },
             error: None, session: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
-            assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
-            handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+            assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
         }
     }
 
@@ -1143,7 +1335,7 @@ mod tests {
                     cues: Some(cues), cue_next: None, last_connecting: None, muted: false,
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
-                    transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(),
+                    transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), pending: Vec::new(),
                     instructions: String::new(),
                 },
                 events: event_tx,
@@ -1357,7 +1549,7 @@ mod tests {
     fn settings_file_is_private_and_preserves_voice() {
         let dir = crate::testing::temp_dir("voice-settings");
         let path = dir.join("voice.toml");
-        let settings = Settings { model: "model".into(), api_key: "key".into(), voice: Some("voice".into()) };
+        let settings = Settings { model: "model".into(), api_key: "key".into(), voice: Some("voice".into()), wake_word: false };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "model");
@@ -1459,7 +1651,7 @@ mod tests {
 
     #[test]
     fn picker_choices_update_setup_and_persist_model_and_voice() {
-        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup);
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
         assert_eq!(setup.model, DEFAULT_MODEL);
         assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
         setup.choose_model("gpt-realtime-mini");
@@ -1482,7 +1674,7 @@ mod tests {
 
     #[test]
     fn saving_setup_persists_an_explicit_default_voice() {
-        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup);
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
         let settings = setup.settings().unwrap();
         assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         assert!(settings.configured());
@@ -1490,7 +1682,7 @@ mod tests {
 
     #[test]
     fn setup_preserves_saved_custom_model_and_voice() {
-        let setup = Setup::new(Settings { model: "custom-model".into(), api_key: "key".into(), voice: Some("custom-voice".into()) }, Mode::Setup);
+        let setup = Setup::new(Settings { model: "custom-model".into(), api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false }, Mode::Setup);
         assert_eq!(setup.model, "custom-model");
         assert_eq!(setup.voice, "custom-voice");
         let settings = setup.settings().unwrap();
@@ -1502,12 +1694,12 @@ mod tests {
 
     #[test]
     fn realtime_args_use_selected_model_and_voice_with_defaults() {
-        let selected = Settings { model: "gpt-realtime-2".into(), api_key: "key".into(), voice: Some("coral".into()) };
+        let selected = Settings { model: "gpt-realtime-2".into(), api_key: "key".into(), voice: Some("coral".into()), wake_word: false };
         let args = selected.realtime_args();
         assert_eq!(args.api_key, "key");
         assert_eq!(args.model, "gpt-realtime-2");
         assert_eq!(args.voice, "coral");
-        let defaults = Settings { model: String::new(), api_key: "key".into(), voice: None };
+        let defaults = Settings { model: String::new(), api_key: "key".into(), voice: None, wake_word: false };
         let args = defaults.realtime_args();
         assert_eq!(args.model, DEFAULT_MODEL);
         assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
@@ -1517,7 +1709,7 @@ mod tests {
     fn open_voice_picker_keeps_keys_for_the_select() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup));
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup));
         s.voice_call.setup.as_mut().unwrap().voice_picker.open();
         let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
         assert!(!key_capture(&mut s, &ev, &mut tx));
@@ -1666,8 +1858,8 @@ mod tests {
         let (_, events) = channel();
         Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
-            assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
-            handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
+            assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
     }
 
     fn last_user_prompt(s: &App, session: &str) -> String {
@@ -1768,10 +1960,19 @@ mod tests {
     fn test_call(status: Status, transcript: Vec<String>) -> Call {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
+        let entries = transcript.into_iter().filter_map(|line| {
+            if let Some(text) = line.strip_prefix("user: ") {
+                Some(TranscriptEntry { role: TranscriptRole::User, text: text.to_owned() })
+            } else if let Some(text) = line.strip_prefix("assistant: ") {
+                Some(TranscriptEntry { role: TranscriptRole::Assistant, text: text.to_owned() })
+            } else {
+                None
+            }
+        }).collect();
         Call {
             status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
-            assistant_done: false, new_assistant: true, transcript_delta: transcript, handoffs: Default::default(),
+            assistant_done: false, new_assistant: true, transcript: entries, transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(),
             pending: Vec::new(), instructions: String::new(),
         }
     }
@@ -1850,6 +2051,65 @@ mod tests {
     }
 
     #[test]
+    fn prolonged_user_speech_consolidates_into_one_transcript_entry() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, _audio, _log) = h.install(&mut s);
+        for part in ["First sentence.", "Second sentence.", "Third sentence."] {
+            events.send(Event::InputTranscriptDone(part.into())).unwrap();
+        }
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.transcript, vec![TranscriptEntry {
+            role: TranscriptRole::User,
+            text: "First sentence. Second sentence. Third sentence.".into(),
+        }]);
+        assert_eq!(call.transcript_delta, vec!["user: First sentence. Second sentence. Third sentence.".to_owned()]);
+        let entries = transcript_entries(call);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], ("You", "First sentence. Second sentence. Third sentence.".into(), false));
+    }
+
+    #[test]
+    fn assistant_responses_are_recorded_and_survive_delegation_clearing_delta() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let (events, _audio, _log) = h.install(&mut s);
+        events.send(Event::InputTranscriptDone("Please check the tests".into())).unwrap();
+        events.send(Event::OutputTranscriptDelta("Checking ".into())).unwrap();
+        events.send(Event::OutputTranscriptDelta("them now.".into())).unwrap();
+        events.send(Event::ResponseDone).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let mut call = s.voice_call.call.take().unwrap();
+        assert_eq!(call.transcript, vec![
+            TranscriptEntry { role: TranscriptRole::User, text: "Please check the tests".into() },
+            TranscriptEntry { role: TranscriptRole::Assistant, text: "Checking them now.".into() },
+        ]);
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Check the tests", &mut tx)["status"], "sent");
+        assert!(call.transcript_delta.is_empty());
+        assert_eq!(call.transcript.len(), 2);
+        assert_eq!(transcript_entries(&call).iter().map(|e| e.0).collect::<Vec<_>>(), vec!["You", "Assistant"]);
+    }
+
+    #[test]
+    fn repeated_assistant_done_events_consolidate_within_a_turn() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, _audio, _log) = h.install(&mut s);
+        events.send(Event::OutputTranscriptDone("One.".into())).unwrap();
+        events.send(Event::OutputTranscriptDone("Two.".into())).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let entries = transcript_entries(s.voice_call.call.as_ref().unwrap());
+        assert_eq!(entries, vec![("Assistant", "One. Two.".into(), false)]);
+    }
+
+    #[test]
     fn active_call_panel_shows_mute_and_end() {
         let mut s = crate::testing::app_with(&[]);
         let mut call = test_call(Status::Live, vec![]);
@@ -1872,7 +2132,7 @@ mod tests {
         end_call(&mut s, &mut tx);
         let call = s.voice_call.call.as_ref().expect("kept call");
         assert!(call.status == Status::Ended);
-        assert_eq!(call.transcript_delta, vec!["user: hello".to_owned()]);
+        assert_eq!(call.transcript, vec![TranscriptEntry { role: TranscriptRole::User, text: "hello".into() }]);
         end_or_dismiss(&mut s, &mut tx);
         assert!(s.voice_call.call.is_none());
         end_or_dismiss(&mut s, &mut tx);
@@ -2129,5 +2389,251 @@ mod tests {
         events.send(Event::InputTranscriptDone("still listening".into())).unwrap();
         poll(&mut s, &mut tx);
         assert!(s.voice_call.transcripts.get("ses_a").iter().any(|entry| entry.text == "still listening"));
+    }
+
+    fn listen(s: &mut App) -> Option<voice_wake::Stub> {
+        let mut stub = None;
+        sync_wake(s, |_, mode| {
+            let (listener, handle) = Listener::stub(mode);
+            stub = Some(handle);
+            listener
+        });
+        stub
+    }
+
+    fn begin_live(s: &mut App, tx: &mut Tx) {
+        begin(s, call(Some(RealtimeClient::stub())), tx);
+    }
+
+    fn waking(ids: &[&str]) -> App {
+        let mut s = crate::testing::app_with(ids);
+        s.voice_call.wake.set_enabled(true);
+        s
+    }
+
+    #[test]
+    fn wake_word_starts_a_call_for_the_active_session_and_sleep_word_returns_to_passive() {
+        let mut s = waking(&["ses_a"]);
+        let mut tx = Tx::default();
+        s.active = Some("ses_a".into());
+        let passive = listen(&mut s).unwrap();
+        assert_eq!(s.voice_call.wake.mode(), Some(WakeMode::Passive));
+        assert!(!poll_wake(&mut s, &mut tx, |_, _| panic!("nothing heard")));
+
+        passive.notices.send(voice_wake::Notice::Heard).unwrap();
+        assert!(poll_wake(&mut s, &mut tx, begin_live));
+        assert!(!passive.running());
+        assert!(s.voice_call.active());
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert_eq!(s.voice_call.call.as_ref().unwrap().session.as_deref(), Some("ses_a"));
+
+        let sleeping = listen(&mut s).unwrap();
+        assert_eq!(s.voice_call.wake.mode(), Some(WakeMode::Call));
+        sleeping.notices.send(voice_wake::Notice::Heard).unwrap();
+        assert!(poll_wake(&mut s, &mut tx, |_, _| panic!("the sleep word never starts a call")));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Ended);
+        assert!(call.client.is_none());
+
+        listen(&mut s).unwrap();
+        assert_eq!(s.voice_call.wake.mode(), Some(WakeMode::Passive));
+    }
+
+    #[test]
+    fn a_wake_word_heard_after_a_manual_start_is_ignored() {
+        let mut s = waking(&[]);
+        let mut tx = Tx::default();
+        let passive = listen(&mut s).unwrap();
+        passive.notices.send(voice_wake::Notice::Heard).unwrap();
+        begin_live(&mut s, &mut tx);
+        poll_wake(&mut s, &mut tx, |_, _| panic!("already in a call"));
+        assert!(s.voice_call.active());
+    }
+
+    #[test]
+    fn a_sleep_word_heard_after_the_call_ended_is_ignored() {
+        let mut s = waking(&[]);
+        let mut tx = Tx::default();
+        begin_live(&mut s, &mut tx);
+        let sleeping = listen(&mut s).unwrap();
+        end_call(&mut s, &mut tx);
+        sleeping.notices.send(voice_wake::Notice::Heard).unwrap();
+        poll_wake(&mut s, &mut tx, |_, _| panic!("the sleep word never starts a call"));
+        assert!(!s.voice_call.active());
+        assert!(s.voice_call.call.is_some());
+    }
+
+    #[test]
+    fn listener_pauses_for_setup_and_follows_manual_calls() {
+        let mut s = waking(&[]);
+        let mut tx = Tx::default();
+        let passive = listen(&mut s).unwrap();
+        open_setup(&mut s, Settings::default(), &mut tx);
+        assert!(listen(&mut s).is_none());
+        assert!(!passive.running());
+        close_setup(&mut s, &mut tx);
+        assert!(listen(&mut s).is_some());
+
+        begin_live(&mut s, &mut tx);
+        listen(&mut s).unwrap();
+        assert_eq!(s.voice_call.wake.mode(), Some(WakeMode::Call));
+        close_on_session_switch(&mut s, &mut tx);
+        listen(&mut s).unwrap();
+        assert_eq!(s.voice_call.wake.mode(), Some(WakeMode::Passive));
+    }
+
+    #[test]
+    fn toggling_starts_and_tears_down_listening() {
+        let mut s = crate::testing::app_with(&[]);
+        let mut tx = Tx::default();
+        assert!(!s.voice_call.wake.enabled());
+        assert!(listen(&mut s).is_none());
+        toggle_wake(&mut s, &mut tx);
+        let passive = listen(&mut s).unwrap();
+        toggle_wake(&mut s, &mut tx);
+        assert!(!passive.running());
+        assert!(listen(&mut s).is_none());
+
+        begin_live(&mut s, &mut tx);
+        assert!(listen(&mut s).is_none());
+        toggle_wake(&mut s, &mut tx);
+        let sleeping = listen(&mut s).unwrap();
+        toggle_wake(&mut s, &mut tx);
+        assert!(!sleeping.running());
+        assert!(listen(&mut s).is_none());
+        assert!(s.voice_call.active());
+    }
+
+    #[test]
+    fn call_microphone_feeds_the_sleep_word_listener_unless_muted() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = waking(&[]);
+        let (_events, audio, _log) = h.install(&mut s);
+        let sleeping = listen(&mut s).unwrap();
+        let mut tx = Tx::default();
+        audio.send(AudioEvent::Mic(vec![1, 2])).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [1, 2]));
+        mute(&mut s, &mut tx);
+        audio.send(AudioEvent::Mic(vec![3, 4])).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(sleeping.audio.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_transcribed_sleep_word_ends_a_manual_call_without_reply_or_delegation() {
+        for event in [Event::InputTranscriptDone("Okay, Bongus.".into()), Event::InputTranscriptDelta("gus".into())] {
+            let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+            let mut s = waking(&["ses_a"]);
+            crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+            s.active = Some("ses_a".into());
+            s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+            let (events, _audio, log) = h.install(&mut s);
+            s.voice_call.call.as_mut().unwrap().session = Some("ses_a".into());
+            events.send(Event::SpeechStarted).unwrap();
+            events.send(Event::InputTranscriptDelta("Bon".into())).unwrap();
+            events.send(Event::SpeechStopped).unwrap();
+            events.send(Event::FunctionCall { call_id: "call_1".into(), name: "delegate".into(), arguments: r#"{"instruction":"Bongus"}"#.into() }).unwrap();
+            events.send(Event::OutputTranscriptDone("Goodbye!".into())).unwrap();
+            events.send(event).unwrap();
+            assert!(poll(&mut s, &mut Tx::default()));
+            let call = s.voice_call.call.as_ref().unwrap();
+            assert_eq!(call.status, Status::Ended);
+            assert_eq!(call.error, None);
+            assert!(call.client.is_none());
+            assert!(transcript_entries(call).is_empty());
+            assert!(s.voice_call.transcripts.get("ses_a").is_empty());
+            assert!(s.transcripts["ses_a"].messages.is_empty());
+            assert_eq!(h_disconnected_count(&log.lock().unwrap()), 1);
+        }
+    }
+
+    #[test]
+    fn wake_word_during_a_call_is_ordinary_speech() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = waking(&[]);
+        let (events, _audio, _log) = h.install(&mut s);
+        events.send(Event::InputTranscriptDone("Bingus".into())).unwrap();
+        poll(&mut s, &mut Tx::default());
+        assert!(s.voice_call.active());
+        assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 1);
+    }
+
+    #[test]
+    fn sleep_word_is_ordinary_speech_while_disabled() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, _audio, _log) = h.install(&mut s);
+        events.send(Event::SpeechStopped).unwrap();
+        events.send(Event::OutputTranscriptDone("Bye".into())).unwrap();
+        events.send(Event::InputTranscriptDone("Bongus".into())).unwrap();
+        poll(&mut s, &mut Tx::default());
+        assert!(s.voice_call.active());
+        assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 2);
+        assert!(!instructions(&s).contains(voice_wake::SLEEP_WORD));
+        s.voice_call.wake.set_enabled(true);
+        assert!(instructions(&s).contains(voice_wake::SLEEP_WORD));
+    }
+
+    #[test]
+    fn screened_replies_are_released_in_order_after_the_transcript_or_timeout() {
+        let (tx, events) = channel();
+        let mut screen = Screen::default();
+        let now = Instant::now();
+        screen.hold(now);
+        tx.send(Event::OutputAudio(vec![1])).unwrap();
+        tx.send(Event::ResponseDone).unwrap();
+        tx.send(Event::InputTranscriptDone("hello".into())).unwrap();
+        assert_eq!(screen.next(&events, now), Ok(Event::InputTranscriptDone("hello".into())));
+        screen.release();
+        tx.send(Event::SpeechStarted).unwrap();
+        for expected in [Event::OutputAudio(vec![1]), Event::ResponseDone, Event::SpeechStarted] {
+            assert_eq!(screen.next(&events, now), Ok(expected));
+        }
+
+        screen.hold(now);
+        tx.send(Event::OutputAudio(vec![2])).unwrap();
+        assert_eq!(screen.next(&events, now), Err(TryRecvError::Empty));
+        assert_eq!(screen.next(&events, now + SCREEN_TIMEOUT), Ok(Event::OutputAudio(vec![2])));
+
+        screen.hold(now);
+        tx.send(Event::ResponseDone).unwrap();
+        tx.send(Event::SpeechStarted).unwrap();
+        assert_eq!(screen.next(&events, now), Ok(Event::ResponseDone));
+        assert_eq!(screen.next(&events, now), Ok(Event::SpeechStarted));
+    }
+
+    #[test]
+    fn wake_word_setting_is_opt_in_and_persists() {
+        let dir = crate::testing::temp_dir("voice-wake-settings");
+        let path = dir.join("voice.toml");
+        Settings::save_wake_word(&path, true).unwrap();
+        assert!(Settings::load_from(&path).unwrap().wake_word);
+        std::fs::write(&path, "api_key = 'secret'\nvoice = 'marin'").unwrap();
+        assert!(!Settings::load_from(&path).unwrap().wake_word);
+        Settings::save_wake_word(&path, true).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert!(loaded.wake_word);
+        assert_eq!(loaded.api_key, "secret");
+        assert_eq!(loaded.voice.as_deref(), Some("marin"));
+        assert!(form(loaded).settings().unwrap().wake_word);
+        Settings::save_wake_word(&path, false).unwrap();
+        assert!(!Settings::load_from(&path).unwrap().wake_word);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn panel_always_offers_the_wake_word_toggle() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        let p = session_view::palette::pal(true);
+        assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
+        assert!(all_texts(&s).iter().any(|t| t == "Wake word: Off"));
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into() });
+        s.voice_call.wake.set_enabled(true);
+        assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
+        assert!(all_texts(&s).iter().any(|t| t == "Wake word: On"));
+        s.voice_call.call = Some(test_call(Status::Live, vec![]));
+        assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
     }
 }

@@ -25,6 +25,7 @@ opencode-feature-terminal-surface = { git = "https://github.com/anomalyco/openco
 opencode-plugin-spec = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 opencode-plugin-runtime = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 session-view = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
+hex-client = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 net-trust = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }

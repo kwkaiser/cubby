@@ -190,6 +190,12 @@ patch when bumping the pinned revision.
   voice conversation and delegates requests to the current coding session. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls.
+- **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
+  default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the default
+  microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "bingus" starts a
+  voice call for the active session and "bongus" ends any call. During a call Hex hears the call's
+  echo-cancelled audio, so muting also mutes "bongus". Turning it off releases the microphone and
+  Hex. Hex runs one such stream at a time, so only one cubby can listen.
 
 ## Configuration
 

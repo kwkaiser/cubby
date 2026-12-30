@@ -23,6 +23,8 @@ writeShellScriptBin "cargo" ''
     else
       rm -f "$link"
     fi
+
+    chmod -R u+w "''${CARGO_TARGET_DIR:-$root/target}"/{,*/}{debug,release}/build/zstd-sys{,-*}/{,*/}out/include 2>/dev/null
   fi
 
   exec ${cargo}/bin/cargo "$@"

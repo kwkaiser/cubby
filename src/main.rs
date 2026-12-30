@@ -45,6 +45,7 @@ mod voice_call;
 mod voice_cues;
 mod voice_options;
 mod voice_realtime;
+mod voice_wake;
 mod workspace;
 
 use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};

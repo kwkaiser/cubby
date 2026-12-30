@@ -310,6 +310,7 @@ dependencies = [
  "base64",
  "browser-policy",
  "cpal",
+ "hex-client",
  "net-trust",
  "opencode-feature-composer-input",
  "opencode-feature-connect",
