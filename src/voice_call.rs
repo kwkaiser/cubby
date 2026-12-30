@@ -2537,7 +2537,7 @@ mod tests {
 
     #[test]
     fn a_transcribed_sleep_word_ends_a_manual_call_without_reply_or_delegation() {
-        for event in [Event::InputTranscriptDone("Okay, Bongus.".into()), Event::InputTranscriptDelta("gus".into())] {
+        for event in [Event::InputTranscriptDone("Okay, Anvil.".into()), Event::InputTranscriptDelta("vil".into())] {
             let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
             let mut s = waking(&["ses_a"]);
             crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
@@ -2546,9 +2546,9 @@ mod tests {
             let (events, _audio, log) = h.install(&mut s);
             s.voice_call.call.as_mut().unwrap().session = Some("ses_a".into());
             events.send(Event::SpeechStarted).unwrap();
-            events.send(Event::InputTranscriptDelta("Bon".into())).unwrap();
+            events.send(Event::InputTranscriptDelta("An".into())).unwrap();
             events.send(Event::SpeechStopped).unwrap();
-            events.send(Event::FunctionCall { call_id: "call_1".into(), name: "delegate".into(), arguments: r#"{"instruction":"Bongus"}"#.into() }).unwrap();
+            events.send(Event::FunctionCall { call_id: "call_1".into(), name: "delegate".into(), arguments: r#"{"instruction":"Anvil"}"#.into() }).unwrap();
             events.send(Event::OutputTranscriptDone("Goodbye!".into())).unwrap();
             events.send(event).unwrap();
             assert!(poll(&mut s, &mut Tx::default()));
@@ -2568,7 +2568,7 @@ mod tests {
         let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
         let mut s = waking(&[]);
         let (events, _audio, _log) = h.install(&mut s);
-        events.send(Event::InputTranscriptDone("Bingus".into())).unwrap();
+        events.send(Event::InputTranscriptDone("Rutabaga".into())).unwrap();
         poll(&mut s, &mut Tx::default());
         assert!(s.voice_call.active());
         assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 1);
@@ -2581,7 +2581,7 @@ mod tests {
         let (events, _audio, _log) = h.install(&mut s);
         events.send(Event::SpeechStopped).unwrap();
         events.send(Event::OutputTranscriptDone("Bye".into())).unwrap();
-        events.send(Event::InputTranscriptDone("Bongus".into())).unwrap();
+        events.send(Event::InputTranscriptDone("Anvil".into())).unwrap();
         poll(&mut s, &mut Tx::default());
         assert!(s.voice_call.active());
         assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 2);

@@ -10,10 +10,10 @@ use rune::Waker;
 
 use crate::voice_audio::{AudioEvent, MicCapture, Resampler, SAMPLE_RATE};
 
-pub const WAKE_WORD: &str = "bingus";
-pub const SLEEP_WORD: &str = "bongus";
-const WAKE_FORMS: &[&str] = &[WAKE_WORD, "bengus", "bingas", "habingus", "hebingus", "hebingas", "heybingus"];
-const SLEEP_FORMS: &[&str] = &[SLEEP_WORD, "bongas", "bungus", "spongus"];
+pub const WAKE_WORD: &str = "rutabaga";
+pub const SLEEP_WORD: &str = "anvil";
+const WAKE_FORMS: &[&str] = &[WAKE_WORD];
+const SLEEP_FORMS: &[&str] = &[SLEEP_WORD];
 
 const PUSH_EVERY: Duration = Duration::from_millis(100);
 const HEARTBEAT: Duration = Duration::from_secs(3);
@@ -330,11 +330,11 @@ mod tests {
 
     #[test]
     fn words_match_across_case_punctuation_and_spacing() {
-        for text in ["bingus", "Bingus", "BINGUS!", "  hey, Bingus?  ", "Okay…bingus.", "“Bingus,” she said", "bing us", "Bing-us", "bingus's", "Hey Bengus", "Habingus"] {
+        for text in ["rutabaga", "Rutabaga", "RUTABAGA!", "  hey, Rutabaga?  ", "Okay…rutabaga.", "“Rutabaga,” she said", "rutabaga's", "ruta baga", "Ruta-baga"] {
             assert!(Mode::Passive.hears(text), "{text}");
             assert!(!Mode::Call.hears(text), "{text}");
         }
-        for text in ["bongus", "Okay, thanks, Bongus.", "BONGUS", "bong us", "bon-gus", "Goodbye, Bongas", "Please run the test spongus."] {
+        for text in ["anvil", "Okay, thanks, Anvil.", "ANVIL", "anvil's", "Goodbye, Anvil"] {
             assert!(Mode::Call.hears(text), "{text}");
             assert!(!Mode::Passive.hears(text), "{text}");
         }
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn similar_words_and_substrings_do_not_match() {
-        for text in ["", "...", "bing", "bingo", "being us", "business", "bingusy", "abingusx", "bongos", "bogus", "bonus", "fungus", "bang us", "bongusing", "humongus", "the bin gusts", "among us"] {
+        for text in ["", "...", "ruta", "baga", "rutabagas", "rutabago", "root a baga", "rootabaga", "unveil", "anvils", "anvilry", "an vel", "amvil", "anvils are heavy"] {
             assert!(!Mode::Passive.hears(text), "{text}");
             assert!(!Mode::Call.hears(text), "{text}");
         }
@@ -475,10 +475,10 @@ mod tests {
     #[test]
     fn a_heard_word_is_reported_once_and_ends_the_stream() {
         let hex = FakeHex::start("wake-heard", &[
-            r#"{"type":"partial","segment":0,"stable":"","tentative":"bongus"}"#,
-            r#"{"type":"segment","segment":0,"startMs":0,"endMs":1,"text":"Bingus"}"#,
-            r#"{"type":"partial","segment":1,"stable":"thanks bongus","tentative":""}"#,
-            r#"{"type":"segment","segment":1,"startMs":1,"endMs":2,"text":"Thanks, Bongus."}"#,
+            r#"{"type":"partial","segment":0,"stable":"","tentative":"anvil"}"#,
+            r#"{"type":"segment","segment":0,"startMs":0,"endMs":1,"text":"Rutabaga"}"#,
+            r#"{"type":"partial","segment":1,"stable":"thanks anvil","tentative":""}"#,
+            r#"{"type":"segment","segment":1,"startMs":1,"endMs":2,"text":"Thanks, Anvil."}"#,
         ]);
         let listener = Listener::start(Mode::Call, hex.endpoint(), None);
         assert_eq!(next(&listener), Notice::Listening);
