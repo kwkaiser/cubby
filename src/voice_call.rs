@@ -3560,7 +3560,7 @@ mod tests {
         let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
         let mut s = waking(&[]);
         let (events, _audio, _log) = h.install(&mut s);
-        events.send(Event::InputTranscriptDone("Rutabaga".into())).unwrap();
+        events.send(Event::InputTranscriptDone("Hammer".into())).unwrap();
         poll(&mut s, &mut Tx::default());
         assert!(s.voice_call.active());
         assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 1);

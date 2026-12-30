@@ -11,11 +11,13 @@ use rune::Waker;
 
 use crate::voice_audio::{AudioEvent, MicCapture, Resampler, SAMPLE_RATE};
 
-pub const WAKE_WORD: &str = "rutabaga";
+pub const WAKE_WORD: &str = "hammer";
 pub const SLEEP_WORD: &str = "anvil";
+const WAKE_FORMS: &[&str] = &[WAKE_WORD, "hemmer", "hamma", "hanner", "hayhammer", "heyhammer"];
+const WAKE_LEAD_INS: &[&[&str]] = &[&["okay"], &["ok"], &["k"], &["alright"], &["all", "right"], &["hey"], &["hay"], &["he"], &["yay"], &["hi"], &["hello"]];
 const SLEEP_FORMS: &[&str] = &[SLEEP_WORD, "anvill", "andvil", "andvill", "anzil", "andil", "anwill"];
 const SLEEP_ALONE: &[&[&str]] = &[&["andel"], &["and", "will"], &["and", "bill"], &["and", "all"], &["and", "view"]];
-const LEAD_INS: &[&[&str]] = &[&["okay"], &["ok"], &["alright"], &["all", "right"], &["hey"], &["thanks"], &["thank", "you"], &["bye"], &["goodbye"]];
+const SLEEP_LEAD_INS: &[&[&str]] = &[&["okay"], &["ok"], &["alright"], &["all", "right"], &["hey"], &["thanks"], &["thank", "you"], &["bye"], &["goodbye"]];
 
 const FRAME: usize = STREAM_RATE as usize / 50;
 const SPEECH_FRAMES: u32 = 5;
@@ -38,47 +40,39 @@ pub enum Mode { Passive, Call }
 
 impl Mode {
     pub fn hears(self, text: &str, complete: bool) -> bool {
-        let tokens: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
-        let spans = |longest: usize| (1..=longest).flat_map(|length| tokens.windows(length));
         match self {
-            Self::Passive => spans(3).any(sounds_like_wake_word),
-            Self::Call => spans(2).any(|span| SLEEP_FORMS.contains(&span.concat().as_str())) || complete && sleeps_alone(&tokens),
+            Self::Passive => complete && text.split(['.', '!', '?', '…']).any(|sentence| wakes_alone(&words(sentence))),
+            Self::Call => {
+                let tokens = words(text);
+                (1..=2).flat_map(|length| tokens.windows(length)).any(|span| SLEEP_FORMS.contains(&span.concat().as_str())) || complete && sleeps_alone(&tokens)
+            }
         }
     }
 }
 
-fn sleeps_alone(mut tokens: &[String]) -> bool {
-    let starts = |tokens: &[String], words: &[&str]| tokens.len() >= words.len() && tokens.iter().zip(words).all(|(token, word)| token == word);
-    while let Some(lead) = LEAD_INS.iter().find(|lead| starts(tokens, lead)) {
-        tokens = &tokens[lead.len()..];
-    }
-    SLEEP_ALONE.iter().any(|form| tokens.len() == form.len() && starts(tokens, form))
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
 }
 
-fn sounds_like_wake_word(span: &[String]) -> bool {
-    let joined = span.concat();
-    let word = ["hei", "hey", "ha", "he"].iter().find_map(|prefix| joined.strip_prefix(prefix).filter(|rest| rest.starts_with('r'))).unwrap_or(&joined);
-    let mut sounds: Vec<char> = word.replace("th", "t").replace("ch", "t").replace("sh", "t").chars().map(|c| match c {
-        'j' => 't',
-        'v' | 'f' | 'p' | 'm' => 'b',
-        c => c,
-    }).collect();
-    sounds.dedup();
-    let vowel = |c: char| "aeiouy".contains(c);
-    let groups: Vec<String> = sounds.chunk_by(|a, b| vowel(*a) == vowel(*b)).map(|group| group.iter().collect()).collect();
-    let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
-    let [onset, first, t, _, b, _, g, end @ ..] = groups.as_slice() else { return false };
-    let onset_fits = match word.chars().next() {
-        Some('r') => first.starts_with(['u', 'o']),
-        Some('m') => *onset == "b" && first.starts_with(['u', 'o']) && *g == "g",
-        _ => false,
-    };
-    let end_fits = match end {
-        ["a"] | ["a", "h"] => true,
-        ["e", "r"] => word.starts_with("root"),
-        _ => false,
-    };
-    onset_fits && end_fits && matches!(*t, "t" | "d") && *b == "b" && (*g == "g" || *g == "d" && span.len() == 1)
+fn starts(tokens: &[String], words: &[&str]) -> bool {
+    tokens.len() >= words.len() && tokens.iter().zip(words).all(|(token, word)| token == word)
+}
+
+fn after_lead_ins<'a>(mut tokens: &'a [String], lead_ins: &[&[&str]]) -> &'a [String] {
+    while let Some(lead) = lead_ins.iter().find(|lead| starts(tokens, lead)) {
+        tokens = &tokens[lead.len()..];
+    }
+    tokens
+}
+
+fn wakes_alone(tokens: &[String]) -> bool {
+    let tokens = after_lead_ins(tokens, WAKE_LEAD_INS);
+    !tokens.is_empty() && tokens.iter().all(|token| WAKE_FORMS.contains(&token.as_str()))
+}
+
+fn sleeps_alone(tokens: &[String]) -> bool {
+    let tokens = after_lead_ins(tokens, SLEEP_LEAD_INS);
+    SLEEP_ALONE.iter().any(|form| tokens.len() == form.len() && starts(tokens, form))
 }
 
 #[derive(Default)]
@@ -262,7 +256,7 @@ impl State {
             (None, _) => "Paused.".into(),
             (Some(Mode::Call), _) => format!("Say “{SLEEP_WORD}” to end the call."),
             (_, Status::Starting) => "Starting…".into(),
-            (_, Status::Listening) => format!("Listening. Say “{WAKE_WORD}” to start a call."),
+            (_, Status::Listening) => format!("Listening. Say “{WAKE_WORD}” on its own to start a call."),
             (_, Status::Unavailable(why)) => format!("Can't listen for “{WAKE_WORD}”: {why}. Retrying…"),
         }
     }
@@ -435,8 +429,9 @@ mod tests {
 
     #[test]
     fn words_match_across_case_punctuation_and_spacing() {
-        for text in ["rutabaga", "Rutabaga", "RUTABAGA!", "  hey, Rutabaga?  ", "Okay…rutabaga.", "“Rutabaga,” she said", "rutabaga's", "ruta baga", "Ruta-baga"] {
-            assert!(Mode::Passive.hears(text, false), "{text}");
+        for text in ["hammer", "Hammer", "HAMMER!", "  hey, Hammer?  ", "Okay…hammer.", "“Hammer.”", "Okay, hey hammer", "All right, hammer.", "Hammer, hammer!", "That's everything. Hammer."] {
+            assert!(Mode::Passive.hears(text, true), "{text}");
+            assert!(!Mode::Passive.hears(text, false), "{text}");
             assert!(!Mode::Call.hears(text, true), "{text}");
         }
         for text in ["anvil", "Okay, thanks, Anvil.", "ANVIL", "anvil's", "Goodbye, Anvil", "I'm at the anvil shop"] {
@@ -447,12 +442,31 @@ mod tests {
 
     #[test]
     fn misheard_wake_words_match() {
+        for text in ["Hemmer", "Hamma", "Hanner", "Hayhammer", "Heyhammer.", "Hay Hammer", "Hey Hemmer", "He hammer", "K-Hammer", "Yay Hammer"] {
+            assert!(Mode::Passive.hears(text, true), "{text}");
+        }
+    }
+
+    #[test]
+    fn words_near_the_wake_word_do_not_match() {
         for text in [
-            "Rudabaga", "Rochabaga", "Ruta Bega", "Rutabega", "Rudabega", "Ruta Vega", "Rutha Bega", "Rutavaga", "Rutabeda", "Rutabiga", "Rutavada",
-            "Ruda Vega", "Rude Vega", "Rucha Vega", "Rojabega", "Root of Vega", "Root of Mega", "Root Abaga", "Root Abiger", "Routabida",
-            "Mudabega", "Muchabega", "Mocha Vega", "Harudabega", "Hey Rutha Vega", "Heiruta Bega", "rootabaga", "root a baga", "So, Ruta Vega.",
+            "hammered", "hammers", "hammering", "hammer's", "hamper", "hummer", "hamster", "hamburger", "Hamburg", "Hamlet", "Hammond", "ham", "hammock",
+            "amber", "camera", "grammar", "glamour", "rammer", "Hannah", "Homer", "humor", "however", "jackhammer", "sledgehammer", "ham her", "ha mer",
         ] {
-            assert!(Mode::Passive.hears(text, false), "{text}");
+            for text in [text.to_owned(), format!("Hey, {text}."), format!("Okay {text}")] {
+                assert!(!Mode::Passive.hears(&text, true), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wake_word_inside_a_sentence_does_not_match() {
+        for text in [
+            "Let's hammer out the details", "Hammer out the plan first.", "Okay, hammer out the spec", "Hey, hammer on that endpoint for me", "Don't hammer the API",
+            "Where did I put the hammer?", "Pass me the hammer.", "a hammer", "the hammer", "MC Hammer", "hammer and nails", "Hammer time!", "hammer and anvil",
+            "Saw, hammer, drill", "The load test will hammer version 2.5 of the server", "When all you have is a hammer, everything looks like a nail.",
+        ] {
+            assert!(!Mode::Passive.hears(text, true), "{text}");
         }
     }
 
@@ -470,7 +484,7 @@ mod tests {
     #[test]
     fn similar_words_and_ordinary_sentences_do_not_match() {
         for text in [
-            "", "...", "ruta", "baga", "rutabagas", "root bag", "route big", "Las Vegas", "Las Vegas and Bill", "unveil", "anvils", "anvilry", "an vel", "amvil",
+            "", "...", "okay", "hey", "rutabaga", "Las Vegas", "Las Vegas and Bill", "unveil", "anvils", "anvilry", "an vel", "amvil",
             "anvils are heavy", "handle", "until", "angel", "Angel.", "and do", "and I will", "and will you check the tests", "I will and will",
             "tests pass and will ship today", "Ask Ann and Bill", "and all the others", "you and all", "open the and view", "Run a bigger batch",
             "run a mega build", "ride a bike", "I made a video", "that was a rude video", "the route of media", "he rode a bigger one",
@@ -647,7 +661,7 @@ mod tests {
     fn a_heard_word_is_reported_once_and_ends_the_stream() {
         let hex = FakeHex::start("wake-heard", &[
             r#"{"type":"partial","segment":0,"stable":"","tentative":"anvil"}"#,
-            r#"{"type":"segment","segment":0,"startMs":0,"endMs":1,"text":"Rutabaga"}"#,
+            r#"{"type":"segment","segment":0,"startMs":0,"endMs":1,"text":"Hammer"}"#,
             r#"{"type":"partial","segment":1,"stable":"thanks anvil","tentative":""}"#,
             r#"{"type":"segment","segment":1,"startMs":1,"endMs":2,"text":"Thanks, Anvil."}"#,
         ]);

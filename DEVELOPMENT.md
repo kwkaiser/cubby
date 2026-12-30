@@ -266,19 +266,22 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   reconnects. A call or listener only reports an error after the audio stays unavailable.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the system default
-  microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
-  voice call for the active session and "anvil" ends any call. Both words also match common
-  mishearings; forms that are ordinary English, such as "and will", end a call only when they are
-  the whole utterance (a lead-in such as "okay" or "thanks" is allowed). Cubby follows each pause in
-  the audio it sends Hex with a replay of recent room noise, so Hex transcribes a lone word
-  promptly. The voice service's own transcript is also checked, so "anvil" ends a call even while
-  the button is off. Both wake-word listening and call audio follow the system default input device,
-  switching streams when it changes, such as when Bluetooth earbuds connect. The Microphone setting
-  in Voice settings can pick a specific input device instead; it is saved as `microphone` (and
-  `microphone_name` for display) in `voice.toml`, applies to both wake-word listening and call
-  audio, and falls back to the system default while the chosen device is unavailable. During a call
-  Hex hears the call's echo-cancelled audio, so muting also mutes "anvil". Turning it off releases
-  the microphone and Hex. Hex runs one such stream at a time, so only one cubby can listen.
+  microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "hammer" starts a
+  voice call for the active session and "anvil" ends any call. "Hammer" is an everyday word, so it
+  counts only as a whole sentence in finished text, optionally after a lead-in such as "hey" or
+  "okay": "let's hammer out the plan" does nothing, and neither does "hammer, start a call". Both
+  words also match common mishearings; forms of "anvil" that are ordinary English, such as "and
+  will", end a call only when they are the whole utterance (a lead-in such as "okay" or "thanks" is
+  allowed). Cubby follows each pause in the audio it sends Hex with a replay of recent room noise,
+  so Hex transcribes a lone word promptly. The voice service's own transcript is also checked, so
+  "anvil" ends a call even while the button is off. Both wake-word listening and call audio follow
+  the system default input device, switching streams when it changes, such as when Bluetooth earbuds
+  connect. The Microphone setting in Voice settings can pick a specific input device instead; it is
+  saved as `microphone` (and `microphone_name` for display) in `voice.toml`, applies to both
+  wake-word listening and call audio, and falls back to the system default while the chosen device
+  is unavailable. During a call Hex hears the call's echo-cancelled audio, so muting also mutes
+  "anvil". Turning it off releases the microphone and Hex. Hex runs one such stream at a time, so
+  only one cubby can listen.
 
 ## Configuration
 
