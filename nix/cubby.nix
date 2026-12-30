@@ -22,6 +22,7 @@
 , udev
 , ghostty
 , opencode
+, gitHash ? "dev"
 , compilerCacheDir ? "/nix/var/cache/kache"
 }:
 
@@ -56,6 +57,7 @@ let
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../build.rs
       ../assets
       ../plugins
       ../src
@@ -108,6 +110,7 @@ let
 in
 craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts;
+  env = commonArgs.env // { CUBBY_GIT_HASH = gitHash; };
   disallowedReferences = [ cargoVendorDir ];
   postInstall = lib.optionalString (compilerCacheDir != null) ''
     sed -i 's!/kache/cc-root/[a-z0-9]\{32\}-!/kache/cc-root/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-!g' $out/bin/cubby

@@ -306,6 +306,9 @@ cargo build
 ./target/debug/cubby [--dir PATH] [--session ID]
 ```
 
+`cubby --version` (or `cubby-version`) prints the Git revision the binary was built from, with
+`-dirty` for local builds with tracked changes.
+
 The dev shell provides the toolchain extras the terminal library needs (Zig, and `cctools` on
 macOS) and the Linux windowing and GPU libraries. `Cargo.lock` was seeded from OpenCode Desktop's
 lockfile so dependency versions match theirs.
