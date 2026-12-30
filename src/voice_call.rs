@@ -1510,6 +1510,21 @@ mod tests {
     }
 
     #[test]
+    fn buffer_xrun_warning_does_not_end_the_call() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, audio, _log) = h.install(&mut s);
+        audio.send(AudioEvent::Warning("Microphone error: A buffer underrun or overrun occurred.".into())).unwrap();
+        events.send(Event::InputTranscriptDone("hello".into())).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Live);
+        assert_eq!(call.error, None);
+        assert!(call.client.is_some());
+    }
+
+    #[test]
     fn audio_failure_plays_no_cues() {
         let mut s = crate::testing::app_with(&[]);
         start_with_audio(&mut s, Settings::default(), &mut Tx::default(), || Err("No output audio device was found".into()));

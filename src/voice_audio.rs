@@ -400,6 +400,26 @@ fn send_samples<T>(
     }
 }
 
+fn emit_stream_error(
+    events: &mpsc::Sender<AudioEvent>,
+    what: &str,
+    error: cpal::Error,
+    warned: &AtomicBool,
+) {
+    let recoverable = matches!(
+        error.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    );
+    if recoverable {
+        if !warned.swap(true, Ordering::Relaxed) {
+            let _ = events.send(AudioEvent::Warning(format!("{what} error: {error}")));
+        }
+    } else {
+        warned.store(true, Ordering::Relaxed);
+        let _ = events.send(AudioEvent::Error(format!("{what} error: {error}")));
+    }
+}
+
 fn run_audio(
     ready: SyncSender<Result<Arc<Mutex<Playback>>, String>>,
     events: mpsc::Sender<AudioEvent>,
@@ -494,6 +514,9 @@ where
     let channels = usize::from(config.channels).max(1);
     let errors = events.clone();
     let overflow = AtomicBool::new(false);
+    let warned = Arc::new(AtomicBool::new(false));
+    let data_warned = warned.clone();
+    let error_warned = warned.clone();
     device
         .build_input_stream(
             config,
@@ -519,9 +542,10 @@ where
                     &events,
                     "Microphone",
                 );
+                data_warned.store(false, Ordering::Relaxed);
             },
             move |error| {
-                let _ = errors.send(AudioEvent::Error(format!("Microphone error: {error}")));
+                emit_stream_error(&errors, "Microphone", error, &error_warned);
             },
             Some(Duration::from_secs(5)),
         )
@@ -567,6 +591,9 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     let channels = usize::from(config.channels).max(1);
     let errors = events.clone();
     let overflow = AtomicBool::new(false);
+    let warned = Arc::new(AtomicBool::new(false));
+    let data_warned = warned.clone();
+    let error_warned = warned.clone();
     device
         .build_output_stream(
             config,
@@ -577,9 +604,10 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
                     frame.fill(T::from_sample(*sample));
                 }
                 send_samples(&tx, mono, &overflow, &events, "Output");
+                data_warned.store(false, Ordering::Relaxed);
             },
             move |error| {
-                let _ = errors.send(AudioEvent::Error(format!("Output audio error: {error}")));
+                emit_stream_error(&errors, "Output", error, &error_warned);
             },
             Some(Duration::from_secs(5)),
         )
@@ -980,5 +1008,34 @@ mod tests {
             AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
             event => panic!("{event:?}"),
         }
+    }
+
+    #[test]
+    fn buffer_xrun_warns_without_ending_the_stream() {
+        let (events, receiver) = mpsc::channel();
+        let warned = AtomicBool::new(false);
+        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::Xrun), &warned);
+        match receiver.try_recv().unwrap() {
+            AudioEvent::Warning(message) => {
+                assert!(message.contains("A buffer underrun or overrun occurred."));
+                assert!(message.contains("Microphone"));
+            }
+            event => panic!("{event:?}"),
+        }
+        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::Xrun), &warned);
+        assert!(receiver.try_recv().is_err());
+        warned.store(false, Ordering::Relaxed);
+        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::DeviceChanged), &warned);
+        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Warning(_))));
+    }
+
+    #[test]
+    fn fatal_stream_errors_still_report_errors() {
+        let (events, receiver) = mpsc::channel();
+        let warned = AtomicBool::new(false);
+        emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), &warned);
+        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::PermissionDenied), &warned);
+        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
+        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
     }
 }
