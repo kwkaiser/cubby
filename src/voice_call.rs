@@ -1160,11 +1160,7 @@ fn instructions(s: &App) -> String {
     let context = s.active.as_deref().map(|id| format!("Active session: {} ({}), {}.", session_title(s, id), id,
         if s.pending.iter().any(|p| p.session() == id) { "waiting for input" } else if s.busy.contains(id) { "working" } else { "idle" }))
         .unwrap_or_else(|| "No active session; a new session will be created when work is delegated.".into());
-    let sleep = if s.voice_call.wake.enabled() {
-        format!("If the user says \"{}\", they are ending the call: do not reply and do not delegate. ", voice_wake::SLEEP_WORD)
-    } else {
-        String::new()
-    };
+    let sleep = format!("If the user says \"{}\", they are ending the call: do not reply and do not delegate. ", voice_wake::SLEEP_WORD);
     format!("You are the OpenCode voice assistant. Speak naturally and concisely in one to three sentences. Do not speak markdown, code, paths, or IDs. Wait until the user has clearly finished speaking, including about a second of silence, before calling delegate; brief pauses are not the end of their request. If they resume speaking, wait and include everything they said. If delegate reports that the user is still speaking, wait for them to finish and call delegate again with their complete request. Delegate requests for work with delegate, then briefly acknowledge that work started without claiming it is done. Never claim work is done until a [Session update] reports the result. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {sleep}{context}")
 }
 
@@ -1460,7 +1456,6 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
     let mut failure = None;
-    let screening = s.voice_call.wake.enabled();
     let now = Instant::now();
     for _ in 0..128 {
         match call.audio_rx.try_recv() {
@@ -1512,14 +1507,14 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
             Event::SpeechStopped => {
                 call.user_activity = Some(now);
                 call.speaking = false;
-                if screening { call.screen.hold(Instant::now()); }
+                call.screen.hold(Instant::now());
             }
             Event::InputTranscriptDelta(delta) => {
                 call.user_activity = Some(now);
                 call.user.push_str(&delta);
-                if screening && WakeMode::Call.hears(&call.user) { failure = Some(asleep(&mut call)); }
+                if WakeMode::Call.hears(&call.user, false) { failure = Some(asleep(&mut call)); }
             }
-            Event::InputTranscriptDone(text) if screening && WakeMode::Call.hears(&text) => failure = Some(asleep(&mut call)),
+            Event::InputTranscriptDone(text) if WakeMode::Call.hears(&text, true) => failure = Some(asleep(&mut call)),
             Event::InputTranscriptDone(text) => {
                 call.user_activity = Some(now);
                 call.screen.release();
@@ -1605,12 +1600,12 @@ fn button(p: &Pal, key: &'static str, label: &'static str, action: fn(&mut App, 
 fn wake_control(s: &App, p: &Pal) -> El {
     let wake = &s.voice_call.wake;
     let (label, action, color) = if wake.enabled() {
-        ("Wake word: On", "Stop listening for the wake and stop words", p.accent)
+        ("Wake word: On", "Stop listening for the wake word", p.accent)
     } else {
-        ("Wake word: Off", "Listen for the wake and stop words", p.text)
+        ("Wake word: Off", "Listen for the wake word", p.text)
     };
     let muted = s.voice_call.active() && s.voice_call.call.as_ref().is_some_and(|call| call.muted);
-    let summary = if wake.enabled() && muted { format!("Muted. Unmute to end the call with “{}”.", voice_wake::SLEEP_WORD) } else { wake.summary() };
+    let summary = if muted { format!("Muted. Unmute to end the call with “{}”.", voice_wake::SLEEP_WORD) } else { wake.summary() };
     col().key("voice-wake").w_full().gap(6.0)
         .child(row().w_full().child(
             row().key("voice-wake-toggle").role("button").label(action).px(10.0).h(28.0).center_y().radius(6.0)
@@ -3476,19 +3471,19 @@ mod tests {
     }
 
     #[test]
-    fn sleep_word_is_ordinary_speech_while_disabled() {
+    fn sleep_word_ends_a_call_while_disabled() {
         let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
         let mut s = crate::testing::app_with(&[]);
         let (events, _audio, _log) = h.install(&mut s);
+        assert!(!s.voice_call.wake.enabled());
+        assert!(instructions(&s).contains(voice_wake::SLEEP_WORD));
         events.send(Event::SpeechStopped).unwrap();
         events.send(Event::OutputTranscriptDone("Bye".into())).unwrap();
         events.send(Event::InputTranscriptDone("Anvil".into())).unwrap();
         poll(&mut s, &mut Tx::default());
-        assert!(s.voice_call.active());
-        assert_eq!(s.voice_call.call.as_ref().unwrap().transcript.len(), 2);
-        assert!(!instructions(&s).contains(voice_wake::SLEEP_WORD));
-        s.voice_call.wake.set_enabled(true);
-        assert!(instructions(&s).contains(voice_wake::SLEEP_WORD));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Ended);
+        assert!(transcript_entries(call).is_empty());
     }
 
     #[test]
