@@ -148,6 +148,10 @@ impl Playback {
         self.cue.clear();
     }
 
+    fn playing_speech(&self) -> bool {
+        !self.speech.samples.is_empty() || self.speech.pending_byte.is_some()
+    }
+
     fn pull(&mut self, output: &mut [f32]) {
         for sample in output {
             let speech = self.speech.samples.pop_front().unwrap_or(0.0);
@@ -248,6 +252,10 @@ impl AudioEngine {
 
     pub fn clear(&self) {
         lock(&self.playback).clear();
+    }
+
+    pub fn playing_speech(&self) -> bool {
+        lock(&self.playback).playing_speech()
     }
 
     pub fn cue_sink(&self) -> CueHandle {
@@ -967,6 +975,28 @@ mod tests {
             AudioEvent::Mic(data) => assert_eq!(data.len(), CHUNK * 2),
             event => panic!("{event:?}"),
         }
+    }
+
+    #[test]
+    fn playing_speech_tracks_queued_assistant_audio() {
+        let engine = AudioEngine {
+            playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
+            running: Arc::new(AtomicBool::new(true)),
+            mute: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(None),
+        };
+        assert!(!engine.playing_speech());
+        let sample = 16384i16.to_le_bytes();
+        engine.play(&sample);
+        assert!(engine.playing_speech());
+        engine.clear();
+        assert!(!engine.playing_speech());
+        engine.play(&sample);
+        engine.play(&sample);
+        let mut output = [0.0; 2];
+        lock(&engine.playback).pull(&mut output);
+        assert!(!engine.playing_speech());
+        engine.stop();
     }
 
     #[test]

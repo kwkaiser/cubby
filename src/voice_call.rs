@@ -24,6 +24,7 @@ use crate::voice_wake::{self, Listener, Mode as WakeMode};
 
 const TICK: Duration = Duration::from_millis(25);
 const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
+const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
 const MODEL_PICKER_KEY: &str = "voice-model";
 const VOICE_PICKER_KEY: &str = "voice-voice";
 const MODEL_TRIGGER: &str = "voice-model-trigger";
@@ -295,6 +296,33 @@ impl Screen {
     }
 }
 
+#[derive(Default)]
+struct SelfEcho {
+    responding: bool,
+    until: Option<Instant>,
+}
+
+impl SelfEcho {
+    fn start(&mut self) { self.responding = true; }
+
+    fn finish(&mut self) { self.responding = false; }
+
+    fn release(&mut self) {
+        self.responding = false;
+        self.until = None;
+    }
+
+    fn guarded(&self, now: Instant, playing: bool) -> bool {
+        self.responding || playing || self.until.is_some_and(|until| now < until)
+    }
+
+    fn advance(&mut self, now: Instant, playing: bool) {
+        if self.responding || playing {
+            self.until = Some(now + SELF_ECHO_TAIL);
+        }
+    }
+}
+
 struct Call {
     status: Status,
     error: Option<String>,
@@ -320,6 +348,14 @@ struct Call {
     handoffs: crate::voice::Handoffs,
     pending: Vec<Pending>,
     instructions: String,
+    self_echo: SelfEcho,
+}
+
+impl Call {
+    fn server_audio(&self, pcm: Vec<u8>, now: Instant) -> Vec<u8> {
+        let playing = self.audio.as_ref().is_some_and(AudioEngine::playing_speech);
+        if self.self_echo.guarded(now, playing) { vec![0; pcm.len()] } else { pcm }
+    }
 }
 
 #[derive(Default)]
@@ -483,6 +519,7 @@ fn start_with_audio(
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
                 screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+                self_echo: SelfEcho::default(),
             }, tx);
             tx.instant();
             return;
@@ -499,6 +536,7 @@ fn start_with_audio(
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
         screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions,
+        self_echo: SelfEcho::default(),
     };
     begin_connecting_cues(&mut call, Instant::now());
     begin(s, call, tx);
@@ -960,10 +998,12 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut failure = None;
     let screening = s.voice_call.wake.enabled();
+    let now = Instant::now();
     for _ in 0..128 {
         match call.audio_rx.try_recv() {
             Ok(AudioEvent::Mic(pcm)) => if !call.muted && let Some(client) = &call.client {
                 s.voice_call.wake.feed(&pcm);
+                let pcm = call.server_audio(pcm, now);
                 client.send(Command::AppendAudio(pcm));
             },
             Ok(AudioEvent::Warning(e)) => eprintln!("cubby: voice audio: {e}"),
@@ -987,6 +1027,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
             Event::SpeechStarted => {
                 finalize_assistant(&mut call);
                 if let Some(audio) = &call.audio { audio.clear(); }
+                call.self_echo.release();
                 call.user.clear();
                 call.user_done = false;
                 call.speaking = true;
@@ -1011,6 +1052,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                 }
             }
             Event::OutputTranscriptDelta(delta) => {
+                call.self_echo.start();
                 if call.new_assistant { call.assistant.clear(); call.assistant_done = false; call.new_assistant = false; call.assistant_framing = None; }
                 call.assistant.push_str(&delta);
             }
@@ -1027,13 +1069,21 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                     call.assistant_framing = Some(text);
                 }
             }
-            Event::OutputAudio(pcm) => if let Some(audio) = &call.audio { audio.play(&pcm); },
+            Event::OutputAudio(pcm) => {
+                call.self_echo.start();
+                if let Some(audio) = &call.audio { audio.play(&pcm); }
+            }
             Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, tx),
             Event::ResponseDone => {
                 finalize_assistant(&mut call);
                 call.assistant_framing = None;
+                call.self_echo.finish();
             }
         }
+    }
+    if failure.is_none() {
+        let playing = call.audio.as_ref().is_some_and(AudioEngine::playing_speech);
+        call.self_echo.advance(Instant::now(), playing);
     }
     if let Some((status, error)) = failure {
         stop(&mut call);
@@ -1295,6 +1345,7 @@ mod tests {
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
             screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+            self_echo: SelfEcho::default(),
         }
     }
 
@@ -1336,7 +1387,7 @@ mod tests {
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
                     transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), pending: Vec::new(),
-                    instructions: String::new(),
+                    instructions: String::new(), self_echo: SelfEcho::default(),
                 },
                 events: event_tx,
                 audio: audio_tx,
@@ -1874,7 +1925,7 @@ mod tests {
         Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(), self_echo: SelfEcho::default() }
     }
 
     fn last_user_prompt(s: &App, session: &str) -> String {
@@ -1988,7 +2039,7 @@ mod tests {
             status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript: entries, transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(),
-            pending: Vec::new(), instructions: String::new(),
+            pending: Vec::new(), instructions: String::new(), self_echo: SelfEcho::default(),
         }
     }
 
@@ -2650,5 +2701,63 @@ mod tests {
         assert!(all_texts(&s).iter().any(|t| t == "Wake word: On"));
         s.voice_call.call = Some(test_call(Status::Live, vec![]));
         assert!(has_key(&panel(&s, &p), "voice-wake-toggle"));
+    }
+
+    #[test]
+    fn self_echo_guard_covers_responses_playback_and_tail() {
+        let mut guard = SelfEcho::default();
+        let now = Instant::now();
+        assert!(!guard.guarded(now, false));
+        guard.start();
+        guard.advance(now, false);
+        assert!(guard.guarded(now + Duration::from_secs(5), false));
+        guard.finish();
+        let ended = now + Duration::from_secs(1);
+        guard.advance(ended, true);
+        assert!(guard.guarded(ended, true));
+        assert!(guard.guarded(now + Duration::from_secs(6), true));
+        guard.advance(now + Duration::from_secs(2), false);
+        assert!(guard.guarded(ended + SELF_ECHO_TAIL - Duration::from_millis(1), false));
+        assert!(!guard.guarded(ended + SELF_ECHO_TAIL, false));
+        guard.start();
+        guard.release();
+        assert!(!guard.guarded(now, false));
+    }
+
+    #[test]
+    fn assistant_output_sends_silence_to_the_server_and_keeps_wake_audio() {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let mut s = waking(&[]);
+        let (events, audio, _log) = h.install(&mut s);
+        let sleeping = listen(&mut s).unwrap();
+        let mut tx = Tx::default();
+        audio.send(AudioEvent::Mic(vec![1, 2])).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [1, 2]));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.server_audio(vec![1, 2], Instant::now()), vec![1, 2]);
+
+        events.send(Event::OutputAudio(vec![1, 2])).unwrap();
+        poll(&mut s, &mut tx);
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert!(call.self_echo.responding);
+        assert_eq!(call.server_audio(vec![1, 2], Instant::now()), vec![0, 0]);
+
+        audio.send(AudioEvent::Mic(vec![3, 4])).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(matches!(sleeping.audio.try_recv(), Ok(AudioEvent::Mic(pcm)) if pcm == [3, 4]));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.server_audio(vec![3, 4], Instant::now()), vec![0, 0]);
+
+        events.send(Event::ResponseDone).unwrap();
+        poll(&mut s, &mut tx);
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert!(!call.self_echo.responding);
+        assert_eq!(call.server_audio(vec![3, 4], Instant::now()), vec![0, 0]);
+
+        events.send(Event::SpeechStarted).unwrap();
+        poll(&mut s, &mut tx);
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.server_audio(vec![5, 6], Instant::now()), vec![5, 6]);
     }
 }
