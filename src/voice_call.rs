@@ -225,6 +225,30 @@ fn mute(s: &mut App, tx: &mut Tx) {
     }
 }
 
+fn overlay_open(s: &App) -> bool {
+    s.search.is_open()
+        || s.popup.is_open()
+        || s.find.is_focused()
+        || s.find.is_open()
+        || s.help
+        || s.plugin_dialog.is_some()
+        || s.plugin_field.focused
+        || s.pair.is_some()
+        || s.tag_picker.is_some()
+        || s.task_picker.is_some()
+        || s.dir_prompt.is_some()
+        || s.rename.is_some()
+        || s.filter_ui.is_some()
+        || s.servers_dialog.is_some()
+        || s.providers.connect.is_open()
+        || s.mcp_modal_open()
+        || s.pickers.open().is_some()
+        || s.perm_menu.is_some()
+        || s.view.diagram.is_open()
+        || s.confirm.is_some()
+        || s.dictation.active()
+}
+
 pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.voice_call.setup.is_some() {
         match ev.key {
@@ -236,6 +260,10 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => return false,
         }
+        return true;
+    }
+    if s.voice_call.call.is_some() && ev.key == Key::Escape && !overlay_open(s) {
+        end(s, tx);
         return true;
     }
     false
@@ -531,6 +559,19 @@ pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::Mods;
+
+    fn escape() -> KeyEvent { KeyEvent { key: Key::Escape, mods: Mods::NONE } }
+
+    fn call(client: Option<RealtimeClient>) -> Call {
+        let (_, audio_rx) = channel();
+        let (_, events) = channel();
+        Call {
+            status: if client.is_some() { Status::Live } else { Status::Ended },
+            error: None, audio: None, audio_rx, client, events, muted: false, user: String::new(), speaking: false,
+            assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new(),
+        }
+    }
 
     #[test]
     fn settings_defaults_and_round_trip() {
@@ -669,5 +710,56 @@ mod tests {
         assert!(s.busy.contains(id));
         assert_eq!(s.edit.text, "keep my draft");
         assert_eq!(call.pending[0].session, id);
+    }
+
+    #[test]
+    fn escape_ends_an_active_voice_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
+        assert!(s.voice_call.active());
+        assert!(key_capture(&mut s, &escape(), &mut tx));
+        assert!(s.voice_call.call.is_none());
+        assert!(!s.voice_call.active());
+    }
+
+    #[test]
+    fn escape_dismisses_an_ended_call_card() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        s.voice_call.call = Some(call(None));
+        assert!(!s.voice_call.active());
+        assert!(key_capture(&mut s, &escape(), &mut tx));
+        assert!(s.voice_call.call.is_none());
+    }
+
+    #[test]
+    fn escape_closes_voice_setup_without_starting_a_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        open_setup(&mut s, Settings::default(), &mut tx);
+        assert!(key_capture(&mut s, &escape(), &mut tx));
+        assert!(!s.voice_call.setup_open());
+        assert!(s.voice_call.call.is_none());
+    }
+
+    #[test]
+    fn non_escape_keys_do_not_end_an_active_voice_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
+        assert!(!key_capture(&mut s, &KeyEvent { key: Key::Enter, mods: Mods::NONE }, &mut tx));
+        assert!(!key_capture(&mut s, &KeyEvent { key: Key::Text("a".into()), mods: Mods::NONE }, &mut tx));
+        assert!(s.voice_call.call.is_some());
+    }
+
+    #[test]
+    fn open_overlay_keeps_escape_during_a_voice_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
+        s.help = true;
+        assert!(!key_capture(&mut s, &escape(), &mut tx));
+        assert!(s.voice_call.call.is_some());
     }
 }
