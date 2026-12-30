@@ -42,6 +42,7 @@ mod ui;
 mod view;
 mod voice;
 mod voice_audio;
+mod voice_bedrock;
 mod voice_call;
 mod voice_cues;
 mod voice_options;

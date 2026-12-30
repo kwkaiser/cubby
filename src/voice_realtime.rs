@@ -19,6 +19,7 @@ use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WebSocketError, HandshakeError, Message, WebSocket};
 
+use crate::voice_bedrock;
 use crate::voice_options::DEFAULT_VOICE;
 
 const HOST: &str = "api.openai.com";
@@ -72,17 +73,20 @@ pub enum RealtimeEvent {
 pub enum RealtimeEndpoint {
     OpenAi { api_key: String, model: String },
     WebSocket { url: String, token: String, model: String },
+    Bedrock(voice_bedrock::Target),
 }
 
 fn endpoint_model(endpoint: &RealtimeEndpoint) -> &str {
     match endpoint {
         RealtimeEndpoint::OpenAi { model, .. } | RealtimeEndpoint::WebSocket { model, .. } => model,
+        RealtimeEndpoint::Bedrock(target) => &target.model,
     }
 }
 
 pub struct RealtimeClient {
     commands: Sender<RealtimeCommand>,
     closed: Arc<AtomicBool>,
+    bedrock: bool,
 }
 
 impl RealtimeClient {
@@ -97,9 +101,28 @@ impl RealtimeClient {
         let closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&closed);
         let worker_events = events.clone();
+        let bedrock = matches!(endpoint, RealtimeEndpoint::Bedrock(_));
         let worker = thread::Builder::new()
             .name("voice-realtime".into())
             .spawn(move || {
+                if let RealtimeEndpoint::Bedrock(target) = &endpoint {
+                    let result = voice_bedrock::run(
+                        target,
+                        voice,
+                        instructions,
+                        &tools,
+                        receiver,
+                        &worker_events,
+                        &worker_closed,
+                    );
+                    let event = match result {
+                        Err(error) if !worker_closed.load(Ordering::Relaxed) => RealtimeEvent::Error(error),
+                        _ => RealtimeEvent::Disconnected(CLOSED.into()),
+                    };
+                    worker_closed.store(true, Ordering::Relaxed);
+                    let _ = worker_events.send(event);
+                    return;
+                }
                 let result = run_worker(
                     &endpoint,
                     &voice,
@@ -126,14 +149,16 @@ impl RealtimeClient {
                 "Could not start the voice realtime worker: {error}"
             )));
         }
-        Self { commands, closed }
+        Self { commands, closed, bedrock }
     }
 
     #[cfg(test)]
     pub fn stub() -> Self {
         let (commands, _) = mpsc::channel();
-        Self { commands, closed: Arc::new(AtomicBool::new(false)) }
+        Self { commands, closed: Arc::new(AtomicBool::new(false)), bedrock: false }
     }
+
+    pub fn bedrock(&self) -> bool { self.bedrock }
 
     pub fn send(&self, cmd: RealtimeCommand) {
         if matches!(cmd, RealtimeCommand::Close) {
@@ -175,6 +200,9 @@ fn endpoint_request(endpoint: &RealtimeEndpoint) -> tungstenite::Result<Request<
                 request.headers_mut().insert(AUTHORIZATION, authorization);
             }
             Ok(request)
+        }
+        RealtimeEndpoint::Bedrock(_) => {
+            Err(io::Error::new(ErrorKind::Unsupported, "Amazon Bedrock voice doesn't use WebSockets").into())
         }
     }
 }

@@ -4,6 +4,8 @@ use opencode_kit::client::{VoiceModels, VoiceTransportType};
 use rune_kit::{Select, SelectOption};
 use serde_json::Value;
 
+use crate::voice_bedrock;
+
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 pub const DEFAULT_VOICE: &str = "alloy";
 
@@ -34,6 +36,14 @@ pub fn resolve_model(model: &str) -> String {
 
 pub fn resolve_voice(voice: Option<&str>) -> String {
     voice.map(str::trim).filter(|voice| !voice.is_empty()).unwrap_or(DEFAULT_VOICE).to_owned()
+}
+
+pub fn resolve_voice_for(nova: Option<&voice_bedrock::Model>, voice: Option<&str>) -> String {
+    let Some(nova) = nova else { return resolve_voice(voice) };
+    let voice = voice.map(str::trim).unwrap_or_default().to_lowercase();
+    let offered = nova.voices.iter().any(|(id, _)| *id == voice);
+    let foreign = VOICES.contains(&voice.as_str()) || voice_bedrock::known_voice(&voice);
+    if voice.is_empty() || !offered && foreign { voice_bedrock::DEFAULT_VOICE.to_owned() } else { voice }
 }
 
 fn provider_names(providers: Option<&Value>) -> HashMap<String, String> {
@@ -109,14 +119,15 @@ pub fn parse_provider_models(
                 if !capabilities.and_then(|caps| caps.get("tools")).and_then(Value::as_bool).unwrap_or(true) { continue; }
                 if !has_audio(capabilities, "input") || !has_audio(capabilities, "output") { continue; }
                 let info = voice_map.get(&(provider.to_owned(), id.to_owned())).copied();
-                if info.is_some_and(|info| !info.available) { continue; }
-                let engine = info
-                    .map(|info| info.engine.trim().to_owned())
+                let nova = voice_bedrock::model(Some(provider), id);
+                if nova.is_none() && info.is_some_and(|info| !info.available) { continue; }
+                let engine = nova.map(voice_bedrock::Model::detail)
+                    .or_else(|| info.map(|info| info.engine.trim().to_owned()))
                     .filter(|engine| !engine.is_empty())
                     .or_else(|| item.get("realtime").and_then(|realtime| realtime.get("protocol")).and_then(Value::as_str).map(str::to_owned));
-                let is_supported = info.is_some_and(|info| info.available && supported(&info.engine, &info.transports));
+                let is_supported = nova.is_some() || info.is_some_and(|info| info.available && supported(&info.engine, &info.transports));
                 let name = item.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id);
-                let session_model = info.map(|info| info.model.clone()).unwrap_or_else(|| id.to_owned());
+                let session_model = info.filter(|_| nova.is_none()).map(|info| info.model.clone()).unwrap_or_else(|| id.to_owned());
                 if seen.insert((provider.to_owned(), id.to_owned())) {
                     out.push(ProviderModel {
                         provider: provider.to_owned(),
@@ -134,10 +145,11 @@ pub fn parse_provider_models(
 
     if let Some(voice) = voice {
         for info in &voice.models {
-            if !info.available { continue; }
             let provider = info.provider.trim();
             if provider.is_empty() { continue; }
             let id = voice_model_id(provider, &info.model);
+            let nova = voice_bedrock::model(Some(provider), id);
+            if nova.is_none() && !info.available { continue; }
             if id.is_empty() || !seen.insert((provider.to_owned(), id.to_owned())) { continue; }
             let name = info.name.trim();
             out.push(ProviderModel {
@@ -145,9 +157,9 @@ pub fn parse_provider_models(
                 provider_name: names.get(provider).cloned().unwrap_or_else(|| provider.to_owned()),
                 id: id.to_owned(),
                 name: if name.is_empty() { id.to_owned() } else { name.to_owned() },
-                engine: Some(info.engine.trim().to_owned()).filter(|engine| !engine.is_empty()),
-                session_model: info.model.clone(),
-                supported: supported(&info.engine, &info.transports),
+                engine: nova.map(voice_bedrock::Model::detail).or_else(|| Some(info.engine.trim().to_owned())).filter(|engine| !engine.is_empty()),
+                session_model: if nova.is_some() { id.to_owned() } else { info.model.clone() },
+                supported: nova.is_some() || supported(&info.engine, &info.transports),
             });
         }
     }
@@ -223,12 +235,61 @@ pub fn model_select_with(key: &str, current: &str, provider: Option<&str>, provi
         .current(Some(current_id.as_str()))
 }
 
-pub fn voice_select(key: &str, current: &str) -> Select {
-    let current = resolve_voice(Some(current));
-    Select::options(key, voice_options(Some(&current)))
+fn nova_voice_options(nova: &voice_bedrock::Model, current: &str) -> Vec<SelectOption> {
+    let mut options: Vec<SelectOption> = nova.voices.iter().map(|(id, language)| SelectOption::new(*id, *id).detail(*language)).collect();
+    if !nova.voices.iter().any(|(id, _)| *id == current) {
+        options.push(SelectOption::new(current, format!("{current} (custom)")));
+    }
+    options
+}
+
+pub fn voice_select(key: &str, current: &str, nova: Option<&voice_bedrock::Model>) -> Select {
+    let current = resolve_voice_for(nova, Some(current));
+    let options = nova.map_or_else(|| voice_options(Some(&current)), |nova| nova_voice_options(nova, &current));
+    Select::options(key, options)
         .label("Voice")
         .placeholder("Voice")
         .current(Some(current.as_str()))
+}
+
+const PROFILE_PREFIX: &str = "profile:";
+const AUTOMATIC: &str = "automatic";
+
+pub fn aws_profile_choice(id: &str) -> Option<String> { id.strip_prefix(PROFILE_PREFIX).map(str::to_owned) }
+
+pub fn aws_region_choice(id: &str) -> Option<String> { (id != AUTOMATIC).then(|| id.to_owned()) }
+
+fn aws_profile_options(profiles: &[String], current: Option<&str>) -> Vec<SelectOption> {
+    let mut options = vec![SelectOption::new(AUTOMATIC, "Automatic").detail("Environment, then the default AWS profile")];
+    options.extend(profiles.iter().map(|name| SelectOption::new(format!("{PROFILE_PREFIX}{name}"), name.clone())));
+    if let Some(current) = current && !profiles.iter().any(|name| name == current) {
+        options.push(SelectOption::new(format!("{PROFILE_PREFIX}{current}"), format!("{current} (saved)")));
+    }
+    options
+}
+
+fn aws_region_options(current: Option<&str>) -> Vec<SelectOption> {
+    let mut options = vec![SelectOption::new(AUTOMATIC, "Automatic").detail("AWS_REGION or the AWS profile's region")];
+    options.extend(voice_bedrock::REGIONS.iter().map(|(id, name)| SelectOption::new(*id, *id).detail(*name)));
+    if let Some(current) = current && !voice_bedrock::REGIONS.iter().any(|(id, _)| *id == current) {
+        options.push(SelectOption::new(current, format!("{current} (saved)")));
+    }
+    options
+}
+
+pub fn aws_profile_select(key: &str, profiles: &[String], current: Option<&str>) -> Select {
+    let id = current.map_or_else(|| AUTOMATIC.to_owned(), |name| format!("{PROFILE_PREFIX}{name}"));
+    Select::options(key, aws_profile_options(profiles, current))
+        .label("AWS profile")
+        .placeholder("AWS profile")
+        .current(Some(id.as_str()))
+}
+
+pub fn aws_region_select(key: &str, current: Option<&str>) -> Select {
+    Select::options(key, aws_region_options(current))
+        .label("AWS region")
+        .placeholder("AWS region")
+        .current(Some(current.unwrap_or(AUTOMATIC)))
 }
 
 #[cfg(test)]
@@ -330,7 +391,9 @@ mod tests {
         assert!(!ids.iter().any(|(_, id)| id == "gpt-realtime-2"));
         let bedrock = parsed.iter().find(|model| model.provider == "amazon-bedrock").unwrap();
         assert_eq!(bedrock.provider_name, "Amazon Bedrock");
-        assert!(!bedrock.supported);
+        assert!(bedrock.supported);
+        assert_eq!(bedrock.engine.as_deref(), Some("bedrock-nova-sonic"));
+        assert_eq!(bedrock.session_model, "amazon.nova-2-sonic-v1:0");
         let openai = parsed.iter().find(|model| model.provider == "openai").unwrap();
         assert!(openai.supported);
         let google = parsed.iter().find(|model| model.provider == "google").unwrap();
@@ -354,8 +417,17 @@ mod tests {
                 provider_name: "Amazon Bedrock".into(),
                 id: "amazon.nova-2-sonic-v1:0".into(),
                 name: "Nova 2 Sonic".into(),
-                engine: None,
+                engine: Some("bedrock-nova-sonic".into()),
                 session_model: "amazon.nova-2-sonic-v1:0".into(),
+                supported: true,
+            },
+            ProviderModel {
+                provider: "google".into(),
+                provider_name: "Google".into(),
+                id: "gemini-4-live".into(),
+                name: "Gemini 4 Live".into(),
+                engine: Some("gemini-live".into()),
+                session_model: "gemini-4-live".into(),
                 supported: false,
             },
         ];
@@ -365,7 +437,64 @@ mod tests {
         assert!(!provider.is_disabled());
         let bedrock = options.iter().find(|option| option.id() == "amazon-bedrock:amazon.nova-2-sonic-v1:0").unwrap();
         assert_eq!(bedrock.group_label(), Some("Amazon Bedrock"));
-        assert!(bedrock.is_disabled());
+        assert_eq!(bedrock.detail_text(), Some("bedrock-nova-sonic"));
+        assert!(!bedrock.is_disabled());
+        let google = options.iter().find(|option| option.id() == "google:gemini-4-live").unwrap();
+        assert_eq!(google.detail_text(), Some("gemini-live · not supported in Cubby yet"));
+        assert!(google.is_disabled());
         let _ = model_select_with("voice-model", "gpt-realtime-2.1", Some("openai"), &models);
+    }
+
+    #[test]
+    fn bedrock_models_are_enabled_without_an_opencode_voice_engine() {
+        let audio = json!({"tools": true, "input": ["audio/lpcm"], "output": ["audio/lpcm"]});
+        let models = json!([
+            {"providerID": "amazon-bedrock", "id": "amazon.nova-sonic-v1:0", "name": "Nova Sonic", "capabilities": audio},
+            {"providerID": "amazon-bedrock", "id": "amazon.nova-2-5-sonic", "name": "Nova 2.5 Sonic", "capabilities": audio},
+            {"providerID": "amazon-bedrock", "id": "amazon.nova-9-sonic", "name": "Nova 9 Sonic", "capabilities": audio},
+        ]);
+        let voice = VoiceModels {
+            models: vec![voice_model("amazon-bedrock/amazon.nova-2-5-sonic", "Nova 2.5 Sonic", "", "amazon-bedrock", false)],
+            default: None,
+        };
+        let parsed = parse_provider_models(Some(&voice), Some(&models), None);
+        let find = |id: &str| parsed.iter().find(|model| model.id == id).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert!(find("amazon.nova-2-5-sonic").supported);
+        assert_eq!(find("amazon.nova-2-5-sonic").session_model, "amazon.nova-2-5-sonic");
+        assert!(find("amazon.nova-sonic-v1:0").supported);
+        assert_eq!(find("amazon.nova-sonic-v1:0").engine.as_deref(), Some("bedrock-nova-sonic · retired by AWS"));
+        assert!(!find("amazon.nova-9-sonic").supported);
+    }
+
+    #[test]
+    fn bedrock_voices_replace_voices_the_model_lacks() {
+        let nova = voice_bedrock::model(Some("amazon-bedrock"), "amazon.nova-2-sonic-v1:0");
+        let first = voice_bedrock::model(Some("amazon-bedrock"), "amazon.nova-sonic-v1:0");
+        assert_eq!(resolve_voice_for(nova, None), "tiffany");
+        assert_eq!(resolve_voice_for(nova, Some("alloy")), "tiffany");
+        assert_eq!(resolve_voice_for(nova, Some("greta")), "tiffany");
+        assert_eq!(resolve_voice_for(first, Some("greta")), "greta");
+        assert_eq!(resolve_voice_for(nova, Some(" Matthew ")), "matthew");
+        assert_eq!(resolve_voice_for(nova, Some("future-voice")), "future-voice");
+        assert_eq!(resolve_voice_for(None, Some("leo")), "leo");
+        let options = nova_voice_options(nova.unwrap(), "future-voice");
+        assert!(options.iter().any(|option| option.id() == "olivia" && option.detail_text() == Some("English (Australia)")));
+        assert!(!options.iter().any(|option| option.id() == "alloy"));
+        assert_eq!(options.last().unwrap().label(), "future-voice (custom)");
+    }
+
+    #[test]
+    fn aws_choices_keep_saved_values_and_map_back() {
+        let profiles = vec!["default".to_owned(), "automatic".to_owned()];
+        let options = aws_profile_options(&profiles, Some("gone"));
+        let ids: Vec<_> = options.iter().map(SelectOption::id).collect();
+        assert_eq!(ids, ["automatic", "profile:default", "profile:automatic", "profile:gone"]);
+        assert_eq!(aws_profile_choice("automatic"), None);
+        assert_eq!(aws_profile_choice("profile:automatic").as_deref(), Some("automatic"));
+        assert_eq!(aws_region_options(Some("us-west-2")).len(), voice_bedrock::REGIONS.len() + 1);
+        assert_eq!(aws_region_options(Some("us-gov-west-1")).last().unwrap().id(), "us-gov-west-1");
+        assert_eq!(aws_region_choice("automatic"), None);
+        assert_eq!(aws_region_choice("us-west-2").as_deref(), Some("us-west-2"));
     }
 }

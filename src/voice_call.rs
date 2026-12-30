@@ -17,6 +17,7 @@ use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
 use crate::voice_audio::{AudioEngine, AudioEvent};
+use crate::voice_bedrock;
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL, ProviderModel};
 use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEndpoint, RealtimeEvent as Event, ToolDef};
@@ -27,11 +28,29 @@ const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
 pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
 pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
+pub(crate) const PROFILE_PICKER_KEY: &str = "voice-aws-profile";
+pub(crate) const REGION_PICKER_KEY: &str = "voice-aws-region";
 pub(crate) const MODEL_TRIGGER: &str = "voice-model-trigger";
 pub(crate) const VOICE_TRIGGER: &str = "voice-voice-trigger";
+pub(crate) const PROFILE_TRIGGER: &str = "voice-aws-profile-trigger";
+pub(crate) const REGION_TRIGGER: &str = "voice-aws-region-trigger";
+pub(crate) const PICKER_TRIGGERS: &[&str] = &[MODEL_TRIGGER, VOICE_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER];
 pub(crate) const KEY_FIELD: &str = "voice-key";
+pub(crate) const AWS_HINT: &str = "Connects straight to Amazon Bedrock with your AWS credentials: environment, ~/.aws profile or SSO. Bedrock API keys don't support voice.";
 
 fn default_model() -> String { DEFAULT_MODEL.into() }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AwsSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) region: Option<String>,
+}
+
+impl AwsSettings {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -45,10 +64,12 @@ pub(crate) struct Settings {
     pub(crate) voice: Option<String>,
     #[serde(default)]
     pub(crate) wake_word: bool,
+    #[serde(default, skip_serializing_if = "AwsSettings::is_default")]
+    pub(crate) aws: AwsSettings,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false } }
+    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false, aws: AwsSettings::default() } }
 }
 
 impl Settings {
@@ -87,7 +108,9 @@ impl Settings {
 
     fn resolved_model(&self) -> String { voice_options::resolve_model(&self.model) }
 
-    pub(crate) fn resolved_voice(&self) -> String { voice_options::resolve_voice(self.voice.as_deref()) }
+    fn nova(&self) -> Option<&'static voice_bedrock::Model> { voice_bedrock::model(self.provider.as_deref(), &self.model) }
+
+    pub(crate) fn resolved_voice(&self) -> String { voice_options::resolve_voice_for(self.nova(), self.voice.as_deref()) }
 
     fn voice_or_default(&self) -> String { self.resolved_voice() }
 
@@ -112,52 +135,83 @@ pub(crate) struct Setup {
     pub(crate) voice: String,
     pub(crate) key: SecretInput,
     pub(crate) saved: Settings,
+    pub(crate) aws: AwsSettings,
+    pub(crate) aws_profiles: Vec<String>,
     pub(crate) error: Option<String>,
     pub(crate) model_picker: SelectState,
     pub(crate) voice_picker: SelectState,
+    pub(crate) profile_picker: SelectState,
+    pub(crate) region_picker: SelectState,
 }
 
 impl Setup {
     pub(crate) fn new(saved: Settings, mode: Mode) -> Self {
         let model = voice_options::resolve_model(&saved.model);
-        let voice = voice_options::resolve_voice(saved.voice.as_deref());
+        let voice = saved.resolved_voice();
         Self {
             mode,
             model,
             provider: saved.provider.clone(),
             voice,
             key: SecretInput::empty(),
+            aws: saved.aws.clone(),
+            aws_profiles: Vec::new(),
             saved,
             error: None,
             model_picker: SelectState::new(),
             voice_picker: SelectState::new(),
+            profile_picker: SelectState::new(),
+            region_picker: SelectState::new(),
+        }
+    }
+
+    pub(crate) fn nova(&self) -> Option<&'static voice_bedrock::Model> { voice_bedrock::model(self.provider.as_deref(), &self.model) }
+
+    pub(crate) fn fields(&self) -> &'static [&'static str] {
+        if self.nova().is_some() {
+            &[MODEL_TRIGGER, VOICE_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER]
+        } else if self.provider.is_some() {
+            &[MODEL_TRIGGER, VOICE_TRIGGER]
+        } else {
+            &[MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD]
         }
     }
 
     pub(crate) fn settings(&self) -> Result<Settings, String> {
         let model = voice_options::resolve_model(&self.model);
-        let voice = voice_options::resolve_voice(Some(&self.voice));
+        let voice = voice_options::resolve_voice_for(self.nova(), Some(&self.voice));
         let key = self.key.expose_secret(|v| v.trim().to_owned());
         let api_key = if key.is_empty() { self.saved.api_key.clone() } else { key };
         let provider = self.provider.clone().filter(|provider| !provider.trim().is_empty());
         if provider.is_none() && api_key.trim().is_empty() {
             return Err("Enter an OpenAI API key or choose a configured provider model.".into());
         }
-        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word })
+        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word, aws: self.aws.clone() })
     }
 
     pub(crate) fn choose_model(&mut self, model: &str) {
         let model = model.trim();
-        if !model.is_empty() {
-            self.model = model.to_owned();
-            self.provider = None;
-        }
+        if !model.is_empty() { self.select(model.to_owned(), None); }
+    }
+
+    fn select(&mut self, model: String, provider: Option<String>) {
+        let was_nova = self.nova().is_some();
+        self.model = model;
+        self.provider = provider;
+        let nova = self.nova();
+        let voice = if was_nova == nova.is_some() {
+            Some(self.voice.clone())
+        } else if self.saved.nova().is_some() == nova.is_some() {
+            self.saved.voice.clone()
+        } else {
+            None
+        };
+        self.voice = voice_options::resolve_voice_for(nova, voice.as_deref());
     }
 
     pub(crate) fn choose_option(&mut self, id: &str, models: &[ProviderModel]) {
         if let Some(model) = models.iter().find(|model| model.option_id() == id) {
-            self.model = model.id.clone();
-            self.provider = Some(model.provider.clone());
+            self.select(model.id.clone(), Some(model.provider.clone()));
         } else {
             self.choose_model(id);
         }
@@ -168,7 +222,9 @@ impl Setup {
         if !voice.is_empty() { self.voice = voice.to_owned(); }
     }
 
-    pub(crate) fn picker_open(&self) -> bool { self.model_picker.is_open() || self.voice_picker.is_open() }
+    pub(crate) fn picker_open(&self) -> bool {
+        [&self.model_picker, &self.voice_picker, &self.profile_picker, &self.region_picker].into_iter().any(SelectState::is_open)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,7 +529,7 @@ fn poll_models(s: &mut App) -> bool {
 
 fn open_form(s: &mut App, settings: Settings, mode: Mode, tx: &mut Tx) {
     s.edit.focused = false;
-    s.voice_call.setup = Some(Setup::new(settings, mode));
+    s.voice_call.setup = Some(Setup { aws_profiles: voice_bedrock::profiles(), ..Setup::new(settings, mode) });
     refresh_models(s);
     focus_setup(s, MODEL_TRIGGER, tx);
     tx.animated();
@@ -483,12 +539,18 @@ fn open_setup(s: &mut App, settings: Settings, tx: &mut Tx) {
     open_form(s, settings, Mode::Setup, tx);
 }
 
+fn update_voice(s: &App, settings: &Settings) {
+    if let Some(client) = s.voice_call.call.as_ref().and_then(|call| call.client.as_ref())
+        && client.bedrock() == settings.nova().is_some()
+    {
+        client.send(Command::UpdateVoice(settings.resolved_voice()));
+    }
+}
+
 pub(crate) fn save_voice_settings(s: &App, setup: &Setup) -> Result<(), String> {
     let settings = setup.settings()?;
     settings.save()?;
-    if let Some(client) = s.voice_call.call.as_ref().and_then(|call| call.client.as_ref()) {
-        client.send(Command::UpdateVoice(settings.resolved_voice()));
-    }
+    update_voice(s, &settings);
     Ok(())
 }
 
@@ -505,9 +567,7 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
         return;
     }
     if mode == Mode::Settings {
-        if let Some(client) = s.voice_call.call.as_ref().and_then(|call| call.client.as_ref()) {
-            client.send(Command::UpdateVoice(settings.resolved_voice()));
-        }
+        update_voice(s, &settings);
         close_setup(s, tx);
         return;
     }
@@ -574,11 +634,24 @@ fn poll_wake(s: &mut App, tx: &mut Tx, start: impl FnOnce(&mut App, &mut Tx)) ->
 }
 
 fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
-    if settings.provider.as_deref().is_some_and(|provider| !provider.trim().is_empty()) {
+    if settings.nova().is_some() {
+        start_bedrock_call(s, settings, tx, AudioEngine::start);
+    } else if settings.provider.as_deref().is_some_and(|provider| !provider.trim().is_empty()) {
         start_server_call(s, settings, tx);
     } else {
         start_with_audio(s, settings, tx, AudioEngine::start);
     }
+}
+
+fn start_bedrock_call(
+    s: &mut App,
+    settings: Settings,
+    tx: &mut Tx,
+    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+) {
+    let voice = settings.resolved_voice();
+    let target = voice_bedrock::Target { model: settings.model, region: settings.aws.region, profile: settings.aws.profile };
+    start_with_endpoint(s, RealtimeEndpoint::Bedrock(target), voice, tx, start_audio);
 }
 
 fn start_server_call(s: &mut App, settings: Settings, tx: &mut Tx) {
@@ -848,21 +921,10 @@ fn overlay_open(s: &App) -> bool {
         || s.dictation.active()
 }
 
-fn setup_tab_target(current: Option<&str>, shift: bool, has_key: bool) -> &'static str {
-    if shift {
-        match current {
-            Some(MODEL_TRIGGER) if has_key => KEY_FIELD,
-            Some(MODEL_TRIGGER) => VOICE_TRIGGER,
-            Some(KEY_FIELD) => VOICE_TRIGGER,
-            _ => MODEL_TRIGGER,
-        }
-    } else {
-        match current {
-            Some(MODEL_TRIGGER) => VOICE_TRIGGER,
-            Some(VOICE_TRIGGER) if has_key => KEY_FIELD,
-            _ => MODEL_TRIGGER,
-        }
-    }
+fn setup_tab_target(current: Option<&str>, shift: bool, fields: &[&'static str]) -> &'static str {
+    let Some(at) = current.and_then(|key| fields.iter().position(|field| *field == key)) else { return MODEL_TRIGGER };
+    let step = if shift { fields.len() - 1 } else { 1 };
+    fields[(at + step) % fields.len()]
 }
 
 pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -871,12 +933,12 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
             Key::Escape => close_setup(s, tx),
             Key::Enter => {
-                let on_picker = matches!(tx.focused(), Some(key) if key == MODEL_TRIGGER || key == VOICE_TRIGGER);
+                let on_picker = tx.focused().is_some_and(|key| PICKER_TRIGGERS.contains(&key));
                 if on_picker { return false; }
                 submit_setup(s, tx);
             }
             Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => {
-                let next = setup_tab_target(tx.focused(), ev.mods.shift, setup.provider.is_none());
+                let next = setup_tab_target(tx.focused(), ev.mods.shift, setup.fields());
                 focus_setup(s, next, tx);
             }
             _ => return false,
@@ -1451,7 +1513,7 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
         .focus_highlight(true)
         .build(&k, layer)
         .grow(1.0).shrink().min_w(0.0);
-    let voice = voice_options::voice_select(VOICE_PICKER_KEY, &setup.voice)
+    let voice = voice_options::voice_select(VOICE_PICKER_KEY, &setup.voice, setup.nova())
         .open_state(&setup.voice_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").voice_picker)
         .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
             if let Some(setup) = &mut s.voice_call.setup { setup.choose_voice(id); }
@@ -1467,7 +1529,32 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(model))
         .child(text("Voice").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice));
-    if setup.provider.is_some() {
+    if setup.nova().is_some() {
+        let profile = voice_options::aws_profile_select(PROFILE_PICKER_KEY, &setup.aws_profiles, setup.aws.profile.as_deref())
+            .open_state(&setup.profile_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").profile_picker)
+            .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+                if let Some(setup) = &mut s.voice_call.setup { setup.aws.profile = voice_options::aws_profile_choice(id); }
+                tx.instant();
+            })
+            .focus_highlight(true)
+            .build(&k, layer)
+            .grow(1.0).shrink().min_w(0.0);
+        let region = voice_options::aws_region_select(REGION_PICKER_KEY, setup.aws.region.as_deref())
+            .open_state(&setup.region_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").region_picker)
+            .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+                if let Some(setup) = &mut s.voice_call.setup { setup.aws.region = voice_options::aws_region_choice(id); }
+                tx.instant();
+            })
+            .focus_highlight(true)
+            .build(&k, layer)
+            .grow(1.0).shrink().min_w(0.0);
+        card = card
+            .child(text("AWS profile").font(LABEL).color(p.text))
+            .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(profile))
+            .child(text("AWS region").font(LABEL).color(p.text))
+            .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(region))
+            .child(text(AWS_HINT).font(LABEL).color(p.faint).wrap());
+    } else if setup.provider.is_some() {
         card = card.child(text("Uses the configured provider's credentials from OpenCode.").font(LABEL).color(p.faint).wrap());
     } else {
         let placeholder = if setup.saved.api_key.is_empty() { "OpenAI API key" } else { "Saved key — leave blank to keep" };
@@ -1799,6 +1886,7 @@ mod tests {
             api_key: String::new(),
             voice: Some("verse".into()),
             wake_word: false,
+            aws: AwsSettings::default(),
         };
         assert!(settings.configured());
         let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
@@ -1848,10 +1936,11 @@ mod tests {
 
     #[test]
     fn provider_model_tab_cycle_skips_the_hidden_api_key() {
-        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), false, false), VOICE_TRIGGER);
-        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, false), MODEL_TRIGGER);
-        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), true, false), VOICE_TRIGGER);
-        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, true), KEY_FIELD);
+        let provider = &[MODEL_TRIGGER, VOICE_TRIGGER];
+        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), false, provider), VOICE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, provider), MODEL_TRIGGER);
+        assert_eq!(setup_tab_target(Some(MODEL_TRIGGER), true, provider), VOICE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, &[MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD]), KEY_FIELD);
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
         open_form(&mut s, Settings { provider: Some("xai".into()), model: "grok-voice-3.0".into(), ..Settings::default() }, Mode::Settings, &mut tx);
@@ -1862,17 +1951,80 @@ mod tests {
     fn unsupported_provider_model_does_not_start_a_call() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        let settings = Settings { provider: Some("amazon-bedrock".into()), model: "amazon.nova-2-sonic-v1:0".into(), ..Settings::default() };
+        let settings = Settings { provider: Some("google".into()), model: "gemini-4-live".into(), ..Settings::default() };
         start_server_call(&mut s, settings, &mut tx);
         assert!(s.voice_call.call.is_none());
         assert!(s.voice_call.pending_start.is_none());
+    }
+
+    fn nova_settings() -> Settings {
+        Settings { provider: Some("amazon-bedrock".into()), model: "amazon.nova-2-sonic-v1:0".into(), ..Settings::default() }
+    }
+
+    #[test]
+    fn bedrock_calls_start_without_opencode() {
+        let mut s = crate::testing::app();
+        assert!(nova_settings().configured());
+        start_bedrock_call(&mut s, nova_settings(), &mut Tx::default(), || Err("No microphone was found".into()));
+        assert!(s.voice_call.pending_start.is_none());
+        assert_eq!(s.voice_call.call.as_ref().unwrap().error.as_deref(), Some("No microphone was found"));
+    }
+
+    #[test]
+    fn bedrock_settings_round_trip_and_older_files_still_load() {
+        let mut settings = nova_settings();
+        let body = toml::to_string_pretty(&settings).unwrap();
+        assert!(!body.contains("aws]"));
+        settings.aws = AwsSettings { profile: Some("work".into()), region: Some("us-west-2".into()) };
+        let loaded: Settings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.aws, settings.aws);
+        assert_eq!(loaded.resolved_voice(), voice_bedrock::DEFAULT_VOICE);
+        let saved = form(loaded).settings().unwrap();
+        assert_eq!(saved.aws, settings.aws);
+        assert_eq!(toml::from_str::<Settings>("api_key = 'secret'").unwrap().aws, AwsSettings::default());
+    }
+
+    #[test]
+    fn switching_engines_swaps_voices_and_restores_the_saved_one() {
+        let models = vec![ProviderModel {
+            provider: "amazon-bedrock".into(),
+            provider_name: "Amazon Bedrock".into(),
+            id: "amazon.nova-2-sonic-v1:0".into(),
+            name: "Nova 2 Sonic".into(),
+            engine: None,
+            session_model: "amazon.nova-2-sonic-v1:0".into(),
+            supported: true,
+        }];
+        let mut setup = form(Settings { api_key: "key".into(), voice: Some("marin".into()), ..Settings::default() });
+        setup.choose_option("amazon-bedrock:amazon.nova-2-sonic-v1:0", &models);
+        assert_eq!(setup.voice, "tiffany");
+        setup.choose_voice("matthew");
+        assert_eq!(setup.settings().unwrap().voice.as_deref(), Some("matthew"));
+        setup.choose_model("gpt-realtime-mini");
+        assert_eq!(setup.voice, "marin");
+        let mut setup = form(Settings { voice: Some("amy".into()), ..nova_settings() });
+        setup.choose_model(DEFAULT_MODEL);
+        assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
+        setup.choose_option("amazon-bedrock:amazon.nova-2-sonic-v1:0", &models);
+        assert_eq!(setup.voice, "amy");
+    }
+
+    #[test]
+    fn bedrock_card_offers_aws_pickers_instead_of_an_api_key() {
+        let p = session_view::palette::pal(true);
+        let setup = form(nova_settings());
+        let card = setup_card(&p, &setup, false, &[], &mut Vec::new());
+        for key in setup.fields() { assert!(has_key(&card, key), "missing {key}"); }
+        assert!(!has_key(&card, KEY_FIELD));
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, setup.fields()), PROFILE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(REGION_TRIGGER), false, setup.fields()), MODEL_TRIGGER);
     }
 
     #[test]
     fn settings_file_is_private_and_preserves_voice() {
         let dir = crate::testing::temp_dir("voice-settings");
         let path = dir.join("voice.toml");
-        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false };
+        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false, aws: AwsSettings::default() };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "model");
@@ -1974,7 +2126,7 @@ mod tests {
 
     #[test]
     fn picker_choices_update_setup_and_persist_model_and_voice() {
-        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
         assert_eq!(setup.model, DEFAULT_MODEL);
         assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
         setup.choose_model("gpt-realtime-mini");
@@ -1997,7 +2149,7 @@ mod tests {
 
     #[test]
     fn saving_setup_persists_an_explicit_default_voice() {
-        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup);
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
         let settings = setup.settings().unwrap();
         assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         assert!(settings.configured());
@@ -2005,7 +2157,7 @@ mod tests {
 
     #[test]
     fn setup_preserves_saved_custom_model_and_voice() {
-        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false }, Mode::Setup);
+        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false, aws: AwsSettings::default() }, Mode::Setup);
         assert_eq!(setup.model, "custom-model");
         assert_eq!(setup.voice, "custom-voice");
         let settings = setup.settings().unwrap();
@@ -2017,12 +2169,12 @@ mod tests {
 
     #[test]
     fn realtime_args_use_selected_model_and_voice_with_defaults() {
-        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false };
+        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false, aws: AwsSettings::default() };
         let args = selected.realtime_args();
         assert_eq!(args.api_key, "key");
         assert_eq!(args.model, "gpt-realtime-2");
         assert_eq!(args.voice, "coral");
-        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false };
+        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() };
         let args = defaults.realtime_args();
         assert_eq!(args.model, DEFAULT_MODEL);
         assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
@@ -2032,7 +2184,7 @@ mod tests {
     fn open_voice_picker_keeps_keys_for_the_select() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false }, Mode::Setup));
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default() }, Mode::Setup));
         s.voice_call.setup.as_mut().unwrap().voice_picker.open();
         let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
         assert!(!key_capture(&mut s, &ev, &mut tx));

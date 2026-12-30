@@ -149,7 +149,7 @@ impl State {
 
 pub fn open(s: &mut App, tx: &mut Tx) {
     let voice = match voice_call::Settings::load() {
-        Ok(settings) => VoiceForm::new(settings, Mode::Settings),
+        Ok(settings) => VoiceForm { aws_profiles: crate::voice_bedrock::profiles(), ..VoiceForm::new(settings, Mode::Settings) },
         Err(error) => {
             s.fail("Settings unavailable", error);
             tx.instant();
@@ -233,11 +233,7 @@ fn focus_order(page: &Page) -> Vec<&'static str> {
     let mut keys = vec![SECTION_VOICE_KEY, SECTION_TAGGING_KEY];
     match page.section {
         Section::Voice => {
-            keys.push(voice_call::MODEL_TRIGGER);
-            keys.push(voice_call::VOICE_TRIGGER);
-            if page.voice.provider.is_none() {
-                keys.push(voice_call::KEY_FIELD);
-            }
+            keys.extend_from_slice(page.voice.fields());
         }
         Section::Tagging => {
             keys.push(PROVIDER_TRIGGER);
@@ -285,13 +281,7 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn is_picker_trigger(key: &str) -> bool {
-    matches!(
-        key,
-        voice_call::MODEL_TRIGGER
-            | voice_call::VOICE_TRIGGER
-            | PROVIDER_TRIGGER
-            | MODEL_TRIGGER
-    )
+    voice_call::PICKER_TRIGGERS.contains(&key) || matches!(key, PROVIDER_TRIGGER | MODEL_TRIGGER)
 }
 
 pub fn poll(s: &mut App) -> bool {
@@ -410,7 +400,7 @@ fn voice_section(s: &App, p: &Pal, page: &Page, layers: &mut Vec<El>) -> El {
     .grow(1.0)
     .shrink()
     .min_w(0.0);
-    let voice = voice_options::voice_select(voice_call::VOICE_PICKER_KEY, &form.voice)
+    let voice = voice_options::voice_select(voice_call::VOICE_PICKER_KEY, &form.voice, form.nova())
         .open_state(&form.voice_picker, |s: &mut App| &mut s.settings.page.as_mut().expect("settings").voice.voice_picker)
         .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
             if let Some(page) = &mut s.settings.page {
@@ -438,7 +428,40 @@ fn voice_section(s: &App, p: &Pal, page: &Page, layers: &mut Vec<El>) -> El {
         .child(field(p, model))
         .child(field_label(p, "Voice"))
         .child(field(p, voice));
-    if form.provider.is_some() {
+    if form.nova().is_some() {
+        let profile = voice_options::aws_profile_select(voice_call::PROFILE_PICKER_KEY, &form.aws_profiles, form.aws.profile.as_deref())
+            .open_state(&form.profile_picker, |s: &mut App| &mut s.settings.page.as_mut().expect("settings").voice.profile_picker)
+            .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+                if let Some(page) = &mut s.settings.page {
+                    page.voice.aws.profile = voice_options::aws_profile_choice(id);
+                }
+                tx.instant();
+            })
+            .focus_highlight(true)
+            .build(&k, layers)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0);
+        let region = voice_options::aws_region_select(voice_call::REGION_PICKER_KEY, form.aws.region.as_deref())
+            .open_state(&form.region_picker, |s: &mut App| &mut s.settings.page.as_mut().expect("settings").voice.region_picker)
+            .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+                if let Some(page) = &mut s.settings.page {
+                    page.voice.aws.region = voice_options::aws_region_choice(id);
+                }
+                tx.instant();
+            })
+            .focus_highlight(true)
+            .build(&k, layers)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0);
+        body = body
+            .child(field_label(p, "AWS profile"))
+            .child(field(p, profile))
+            .child(field_label(p, "AWS region"))
+            .child(field(p, region))
+            .child(text(voice_call::AWS_HINT).font(LABEL).color(p.faint).wrap());
+    } else if form.provider.is_some() {
         body = body.child(
             text("Uses the configured provider's credentials from OpenCode.")
                 .font(LABEL)
@@ -768,6 +791,25 @@ mod tests {
         assert!(key_capture(&mut s, &KeyEvent { key: Key::Enter, mods: rune::Mods::NONE }, &mut tx));
         assert!(!s.settings.page_open());
         assert_eq!(s.cfg.auto_tags.model.as_deref(), Some("openrouter/decision"));
+    }
+
+    #[test]
+    fn bedrock_voice_page_shows_aws_fields_in_tab_order() {
+        let mut s = crate::testing::app();
+        open_page(&mut s, &mut Tx::default());
+        let settings = voice_call::Settings { provider: Some("amazon-bedrock".into()), model: "amazon.nova-2-5-sonic".into(), ..Default::default() };
+        s.settings.page.as_mut().unwrap().voice = VoiceForm::new(settings, Mode::Settings);
+        let expected = [
+            SECTION_VOICE_KEY, SECTION_TAGGING_KEY, voice_call::MODEL_TRIGGER, voice_call::VOICE_TRIGGER,
+            voice_call::PROFILE_TRIGGER, voice_call::REGION_TRIGGER,
+        ];
+        assert_eq!(focus_order(s.settings.page.as_ref().unwrap()), expected);
+        let layers = overlays(&s, &session_view::palette::pal(true), 0.0);
+        for key in expected {
+            assert!(has_key(layers.first().unwrap(), key), "missing {key}");
+            assert!(key.starts_with("settings-section") || is_picker_trigger(key));
+        }
+        assert!(!has_key(layers.first().unwrap(), voice_call::KEY_FIELD));
     }
 
     #[test]

@@ -194,7 +194,12 @@ patch when bumping the pinned revision.
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
   button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
-  tagging provider and model from the models the current OpenCode server offers.
+  tagging provider and model from the models the current OpenCode server offers. Amazon Bedrock's
+  Nova Sonic models skip OpenCode: `src/voice_bedrock.rs` opens Bedrock's bidirectional stream with
+  the AWS SDK and the usual AWS credentials (environment, `~/.aws` profile, SSO). Settings can pin a
+  profile and region, saved under `[aws]` in `voice.toml`. Bedrock API keys don't work for voice.
+  Bedrock ends a stream after eight minutes, so cubby moves the call to a new one with its history
+  during a pause from six minutes on; a changed voice applies the same way.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
