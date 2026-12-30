@@ -211,6 +211,11 @@ patch when bumping the pinned revision.
   keeps the microphone open and suits headphones, and `off` silences it while the assistant
   speaks. `auto` behaves like `off` if echo cancellation is unavailable. The wake word listener
   hears the microphone in every mode, and mute always wins.
+- **Audio device recovery**: Bluetooth headsets change profile and sample rate when their
+  microphone opens, so `src/voice_audio.rs` reopens a stream with a freshly read format when it is
+  interrupted or stops delivering audio, for both calls and wake-word listening. Retries back off.
+  A chosen microphone that keeps failing gives way to the system default for 30 seconds or until it
+  reconnects. A call or listener only reports an error after the audio stays unavailable.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
   default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the system default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
