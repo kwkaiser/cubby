@@ -18,8 +18,9 @@ use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WebSocketError, HandshakeError, Message, WebSocket};
 
+use crate::voice_options::DEFAULT_VOICE;
+
 const HOST: &str = "api.openai.com";
-pub const DEFAULT_VOICE: &str = "alloy";
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -545,6 +546,29 @@ mod tests {
             ),
             Some(session_update("gpt-realtime", "Old instructions", &tools, "cedar"))
         );
+    }
+
+    #[test]
+    fn session_config_uses_selected_model_and_voice_with_default_fallback() {
+        let selected = session_update("gpt-realtime-mini", "Say hello", &[], "verse");
+        assert_eq!(selected["session"]["model"], "gpt-realtime-mini");
+        assert_eq!(selected["session"]["audio"]["output"]["voice"], "verse");
+
+        let updated = command_json(
+            RealtimeCommand::UpdateInstructions("New instructions".into()),
+            "gpt-realtime-mini",
+            "Old instructions",
+            &[],
+            "verse",
+        )
+        .unwrap();
+        assert_eq!(updated["session"]["model"], "gpt-realtime-mini");
+        assert_eq!(updated["session"]["audio"]["output"]["voice"], "verse");
+
+        for voice in ["", "   "] {
+            let fallback = session_update("gpt-realtime-2.1", "Say hello", &[], voice);
+            assert_eq!(fallback["session"]["audio"]["output"]["voice"], "alloy");
+        }
     }
 
     #[test]

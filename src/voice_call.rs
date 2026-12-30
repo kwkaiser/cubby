@@ -6,7 +6,8 @@ use opencode_kit::client::{Prompt, Write};
 use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
-use rune::{Align, Cursor, El, Key, KeyEvent, SecretInput, Side, TextEdit, Tx, col, el, icon, row, secret_input, text};
+use rune::{Cursor, El, Key, KeyEvent, SecretInput, Tx, col, el, icon, row, secret_input, text};
+use rune_kit::SelectState;
 use rune_theme_opencode::icons::SETTINGS_GEAR;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,11 +15,14 @@ use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
 use crate::voice_audio::{AudioEngine, AudioEvent};
-use crate::voice_realtime::{DEFAULT_VOICE, RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
-
-const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
-const VOICES: &[&str] = &["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"];
+use crate::voice_options::{self, DEFAULT_MODEL};
+use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
 const TICK: Duration = Duration::from_millis(25);
+const MODEL_PICKER_KEY: &str = "voice-model";
+const VOICE_PICKER_KEY: &str = "voice-voice";
+const MODEL_TRIGGER: &str = "voice-model-trigger";
+const VOICE_TRIGGER: &str = "voice-voice-trigger";
+const KEY_FIELD: &str = "voice-key";
 
 fn default_model() -> String { DEFAULT_MODEL.into() }
 
@@ -62,48 +66,73 @@ impl Settings {
 
     fn configured(&self) -> bool { !self.model.trim().is_empty() && !self.api_key.trim().is_empty() }
 
-    fn voice_or_default(&self) -> &str {
-        self.voice.as_deref().map(str::trim).filter(|voice| !voice.is_empty()).unwrap_or(DEFAULT_VOICE)
+    fn resolved_model(&self) -> String { voice_options::resolve_model(&self.model) }
+
+    fn resolved_voice(&self) -> String { voice_options::resolve_voice(self.voice.as_deref()) }
+
+    fn voice_or_default(&self) -> String { self.resolved_voice() }
+
+    fn realtime_args(&self) -> RealtimeArgs {
+        RealtimeArgs { api_key: self.api_key.clone(), model: self.resolved_model(), voice: self.resolved_voice() }
     }
+}
+
+struct RealtimeArgs {
+    api_key: String,
+    model: String,
+    voice: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { Setup, Settings }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field { Model, Voice, Key }
-
-impl Field {
-    fn next(self) -> Self {
-        match self { Self::Model => Self::Voice, Self::Voice => Self::Key, Self::Key => Self::Model }
-    }
-
-    fn key(self) -> &'static str {
-        match self { Self::Model => "voice-model", Self::Voice => "voice-name", Self::Key => "voice-key" }
-    }
-}
-
 struct Setup {
     mode: Mode,
-    model: TextEdit,
-    voice: TextEdit,
+    model: String,
+    voice: String,
     key: SecretInput,
-    focus: Field,
     saved: Settings,
     error: Option<String>,
+    model_picker: SelectState,
+    voice_picker: SelectState,
 }
 
 impl Setup {
+    fn new(saved: Settings, mode: Mode) -> Self {
+        let model = voice_options::resolve_model(&saved.model);
+        let voice = voice_options::resolve_voice(saved.voice.as_deref());
+        Self {
+            mode,
+            model,
+            voice,
+            key: SecretInput::empty(),
+            saved,
+            error: None,
+            model_picker: SelectState::new(),
+            voice_picker: SelectState::new(),
+        }
+    }
+
     fn settings(&self) -> Result<Settings, String> {
-        let model = self.model.text.trim().to_owned();
-        if model.is_empty() { return Err("Enter a model.".into()); }
+        let model = voice_options::resolve_model(&self.model);
+        let voice = voice_options::resolve_voice(Some(&self.voice));
         let key = self.key.expose_secret(|v| v.trim().to_owned());
         let api_key = if key.is_empty() { self.saved.api_key.clone() } else { key };
         if api_key.trim().is_empty() { return Err("Enter an OpenAI API key.".into()); }
-        let voice = self.voice.text.trim();
-        let voice = if voice.is_empty() { self.saved.voice.clone() } else { Some(voice.to_owned()) };
-        Ok(Settings { model, api_key, voice })
+        Ok(Settings { model, api_key, voice: Some(voice) })
     }
+
+    fn choose_model(&mut self, model: &str) {
+        let model = model.trim();
+        if !model.is_empty() { self.model = model.to_owned(); }
+    }
+
+    fn choose_voice(&mut self, voice: &str) {
+        let voice = voice.trim();
+        if !voice.is_empty() { self.voice = voice.to_owned(); }
+    }
+
+    fn picker_open(&self) -> bool { self.model_picker.is_open() || self.voice_picker.is_open() }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,13 +179,10 @@ impl State {
     pub fn active(&self) -> bool { self.call.as_ref().is_some_and(|call| active_status(call.status)) }
 }
 
-fn focus_setup(s: &mut App, field: Field, tx: &mut Tx) {
+fn focus_setup(s: &mut App, target: &str, tx: &mut Tx) {
     if let Some(setup) = &mut s.voice_call.setup {
-        setup.focus = field;
-        setup.model.focused = field == Field::Model;
-        setup.voice.focused = field == Field::Voice;
-        setup.key.set_focused(field == Field::Key);
-        tx.focus(field.key(), tx.focus_visible());
+        setup.key.set_focused(target == KEY_FIELD);
+        tx.focus(target, tx.focus_visible());
         tx.instant();
     }
 }
@@ -168,16 +194,9 @@ fn close_setup(s: &mut App, tx: &mut Tx) {
 }
 
 fn open_form(s: &mut App, settings: Settings, mode: Mode, tx: &mut Tx) {
-    let model = if settings.model.trim().is_empty() { DEFAULT_MODEL } else { &settings.model };
-    let mut model_edit = TextEdit::new(model);
-    model_edit.focused = true;
-    model_edit.set_caret(model.len());
-    let voice = settings.voice.clone().unwrap_or_default();
-    let mut voice_edit = TextEdit::new(&voice);
-    voice_edit.set_caret(voice.len());
     s.edit.focused = false;
-    s.voice_call.setup = Some(Setup { mode, model: model_edit, voice: voice_edit, key: SecretInput::empty(), focus: Field::Model, saved: settings, error: None });
-    tx.focus("voice-model", tx.focus_visible());
+    s.voice_call.setup = Some(Setup::new(settings, mode));
+    focus_setup(s, MODEL_TRIGGER, tx);
     tx.animated();
 }
 
@@ -206,7 +225,7 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
     }
     if mode == Mode::Settings {
         if let Some(client) = s.voice_call.call.as_ref().and_then(|call| call.client.as_ref()) {
-            client.send(Command::UpdateVoice(settings.voice.clone().unwrap_or_default()));
+            client.send(Command::UpdateVoice(settings.resolved_voice()));
         }
         close_setup(s, tx);
         return;
@@ -230,16 +249,6 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
     }
 }
 
-fn select_voice(s: &mut App, voice: &str, tx: &mut Tx) {
-    if let Some(setup) = &mut s.voice_call.setup {
-        let value = voice.to_owned();
-        setup.voice = TextEdit::new(&value);
-        setup.voice.focused = setup.focus == Field::Voice;
-        setup.voice.set_caret(value.len());
-        tx.instant();
-    }
-}
-
 fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
     crate::dictation::cancel(s);
     let (audio, audio_rx) = match AudioEngine::start() {
@@ -258,9 +267,9 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
         }
     };
     let instructions = instructions(s);
-    let voice = settings.voice_or_default().to_owned();
     let (event_tx, events) = channel();
-    let client = RealtimeClient::connect(settings.api_key, settings.model, voice, instructions.clone(), tools(), event_tx);
+    let args = settings.realtime_args();
+    let client = RealtimeClient::connect(args.api_key, args.model, args.voice, instructions.clone(), tools(), event_tx);
     begin(s, Call {
         status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
@@ -337,15 +346,31 @@ fn overlay_open(s: &App) -> bool {
 }
 
 pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if let Some((focus, composing)) = s.voice_call.setup.as_ref().map(|setup| (setup.focus, match setup.focus {
-        Field::Model => setup.model.is_composing(),
-        Field::Voice => setup.voice.is_composing(),
-        Field::Key => false,
-    })) {
+    if let Some(setup) = &s.voice_call.setup {
+        if setup.picker_open() { return false; }
         match ev.key {
-            Key::Escape if !composing => close_setup(s, tx),
-            Key::Enter if !composing => submit_setup(s, tx),
-            Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => focus_setup(s, focus.next(), tx),
+            Key::Escape => close_setup(s, tx),
+            Key::Enter => {
+                let on_picker = matches!(tx.focused(), Some(key) if key == MODEL_TRIGGER || key == VOICE_TRIGGER);
+                if on_picker { return false; }
+                submit_setup(s, tx);
+            }
+            Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => {
+                let next = if ev.mods.shift {
+                    match tx.focused() {
+                        Some(MODEL_TRIGGER) => KEY_FIELD,
+                        Some(KEY_FIELD) => VOICE_TRIGGER,
+                        _ => MODEL_TRIGGER,
+                    }
+                } else {
+                    match tx.focused() {
+                        Some(MODEL_TRIGGER) => VOICE_TRIGGER,
+                        Some(VOICE_TRIGGER) => KEY_FIELD,
+                        _ => MODEL_TRIGGER,
+                    }
+                };
+                focus_setup(s, next, tx);
+            }
             _ => return false,
         }
         return true;
@@ -741,40 +766,28 @@ pub fn sidebar_button(p: &Pal) -> El {
         .child(text("Settings").font(LABEL).color(p.muted))
 }
 
-fn voice_options(p: &Pal, setup: &Setup) -> El {
-    let typed = setup.voice.text.trim();
-    let current = if typed.is_empty() { DEFAULT_VOICE } else { typed };
-    let options: Vec<El> = VOICES
-        .iter()
-        .map(|voice| {
-            let on = current.eq_ignore_ascii_case(voice);
-            let label = *voice;
-            row()
-                .key(format!("voice-choice-{label}"))
-                .role("option")
-                .label(format!("Voice {label}"))
-                .checked(on)
-                .px(8.0)
-                .h(24.0)
-                .center_y()
-                .radius(12.0)
-                .fill(if on { p.row_active } else { p.bg_base })
-                .hover_fill(p.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, tx: &mut Tx| select_voice(s, label, tx))
-                .child(text(label.to_owned()).font(LABEL).color(if on { p.text } else { p.muted }))
+fn setup_card(p: &Pal, setup: &Setup, active_call: bool, layer: &mut Vec<El>) -> El {
+    let k = opencode_ui::palette::kit(p);
+    let model = voice_options::model_select(MODEL_PICKER_KEY, &setup.model)
+        .open_state(&setup.model_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").model_picker)
+        .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+            if let Some(setup) = &mut s.voice_call.setup { setup.choose_model(id); }
+            tx.instant();
         })
-        .collect();
-    row().key("voice-choices").w_full().flex_wrap().items_start().gap(6.0).children(options)
-}
-
-fn setup_card(p: &Pal, setup: &Setup, active_call: bool) -> El {
-    let model = opencode_ui::popover::search_field(p, "voice-model", &setup.model, "Realtime model")
-        .on_edit(|s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").model);
-    let voice = opencode_ui::popover::search_field(p, "voice-name", &setup.voice, "alloy (default)")
-        .on_edit(|s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").voice);
+        .focus_highlight(true)
+        .build(&k, layer)
+        .grow(1.0).shrink().min_w(0.0);
+    let voice = voice_options::voice_select(VOICE_PICKER_KEY, &setup.voice)
+        .open_state(&setup.voice_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").voice_picker)
+        .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+            if let Some(setup) = &mut s.voice_call.setup { setup.choose_voice(id); }
+            tx.instant();
+        })
+        .focus_highlight(true)
+        .build(&k, layer)
+        .grow(1.0).shrink().min_w(0.0);
     let placeholder = if setup.saved.api_key.is_empty() { "OpenAI API key" } else { "Saved key — leave blank to keep" };
-    let key = secret_input(&setup.key, BODY).key("voice-key").single_line().grow(1.0).shrink().min_w(0.0)
+    let key = secret_input(&setup.key, BODY).key(KEY_FIELD).single_line().grow(1.0).shrink().min_w(0.0)
         .label("OpenAI API key").placeholder(placeholder, p.faint).color(p.text).caret(p.text, p.selection)
         .selection_style(p.field_selection).on_secret_edit(|s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").key);
     let title = if setup.mode == Mode::Settings { "Voice call settings" } else { "Voice call" };
@@ -784,7 +797,6 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool) -> El {
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(model))
         .child(text("Voice").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice))
-        .child(voice_options(p, setup))
         .child(text("OpenAI API key").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(key));
     if setup.mode == Mode::Settings {
@@ -806,13 +818,18 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool) -> El {
 pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
     if let Some(setup) = &s.voice_call.setup {
-        out.extend(crate::ui::dialog("voice-setup", p, setup_card(p, setup, s.voice_call.active()), Some(120.0), close_setup));
+        let mut picker_layers = Vec::new();
+        let card = setup_card(p, setup, s.voice_call.active(), &mut picker_layers);
+        out.extend(crate::ui::dialog("voice-setup", p, card, Some(120.0), close_setup));
+        out.extend(picker_layers);
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use rune::TextEdit;
+
     use super::*;
     use rune::Mods;
 
@@ -834,7 +851,7 @@ mod tests {
     fn settings_defaults_and_round_trip() {
         let settings: Settings = toml::from_str("api_key = 'secret'").unwrap();
         assert_eq!(settings.model, DEFAULT_MODEL);
-        assert_eq!(settings.voice_or_default(), DEFAULT_VOICE);
+        assert_eq!(settings.voice_or_default(), voice_options::DEFAULT_VOICE);
         let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert_eq!(loaded.api_key, "secret");
         assert!(loaded.configured());
@@ -871,8 +888,7 @@ mod tests {
     }
 
     fn form(saved: Settings) -> Setup {
-        Setup { mode: Mode::Settings, model: TextEdit::new(DEFAULT_MODEL), voice: TextEdit::new(""),
-            key: SecretInput::empty(), focus: Field::Model, saved, error: None }
+        Setup::new(saved, Mode::Settings)
     }
 
     #[test]
@@ -905,28 +921,28 @@ mod tests {
         open_form(&mut s, saved, Mode::Settings, &mut Tx::default());
         let setup = s.voice_call.setup.as_ref().unwrap();
         assert_eq!(setup.mode, Mode::Settings);
-        assert_eq!(setup.voice.text, "marin");
+        assert_eq!(setup.voice, "marin");
         assert_eq!(setup.settings().unwrap().voice.as_deref(), Some("marin"));
-        select_voice(&mut s, "cedar", &mut Tx::default());
+        if let Some(setup) = &mut s.voice_call.setup { setup.choose_voice("cedar"); }
         let setup = s.voice_call.setup.as_ref().unwrap();
-        assert_eq!(setup.voice.text, "cedar");
+        assert_eq!(setup.voice, "cedar");
         assert_eq!(setup.settings().unwrap().voice.as_deref(), Some("cedar"));
-        s.voice_call.setup.as_mut().unwrap().voice = TextEdit::new("");
-        assert_eq!(s.voice_call.setup.as_ref().unwrap().settings().unwrap().voice.as_deref(), Some("marin"));
+        s.voice_call.setup.as_mut().unwrap().voice.clear();
+        assert_eq!(s.voice_call.setup.as_ref().unwrap().settings().unwrap().voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         s.voice_call.setup.as_mut().unwrap().saved.voice = None;
-        assert_eq!(s.voice_call.setup.as_ref().unwrap().settings().unwrap().voice, None);
+        assert_eq!(s.voice_call.setup.as_ref().unwrap().settings().unwrap().voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
     }
 
     #[test]
-    fn settings_card_exposes_voice_choices_and_fields() {
+    fn settings_card_exposes_voice_pickers_and_fields() {
         fn has_key(el: &El, key: &str) -> bool {
             el.key_ref() == Some(key) || el.children.iter().any(|child| has_key(child, key))
         }
         let p = session_view::palette::pal(true);
-        let mut setup = form(Settings { api_key: "saved".into(), voice: Some("marin".into()), ..Settings::default() });
-        setup.voice = TextEdit::new("marin");
-        let card = setup_card(&p, &setup, true);
-        for key in ["voice-model", "voice-name", "voice-key", "voice-choices", "voice-choice-alloy", "voice-choice-marin", "voice-choice-cedar", "voice-save"] {
+        let setup = form(Settings { api_key: "saved".into(), voice: Some("marin".into()), ..Settings::default() });
+        let mut layers = Vec::new();
+        let card = setup_card(&p, &setup, true, &mut layers);
+        for key in [MODEL_TRIGGER, VOICE_TRIGGER, KEY_FIELD, "voice-save"] {
             assert!(has_key(&card, key), "missing {key}");
         }
         assert!(!has_key(&card, "voice-start"));
@@ -936,15 +952,82 @@ mod tests {
     #[test]
     fn settings_dialog_tab_cycles_fields_and_escape_closes() {
         let mut s = crate::testing::app();
-        open_form(&mut s, Settings::default(), Mode::Settings, &mut Tx::default());
         let mut tx = Tx::default();
+        open_form(&mut s, Settings::default(), Mode::Settings, &mut tx);
         assert!(key_capture(&mut s, &KeyEvent { key: Key::Tab, mods: rune::Mods::NONE }, &mut tx));
-        assert_eq!(s.voice_call.setup.as_ref().unwrap().focus, Field::Voice);
         assert!(key_capture(&mut s, &KeyEvent { key: Key::Tab, mods: rune::Mods::NONE }, &mut tx));
-        assert_eq!(s.voice_call.setup.as_ref().unwrap().focus, Field::Key);
         assert!(key_capture(&mut s, &KeyEvent { key: Key::Tab, mods: rune::Mods::NONE }, &mut tx));
-        assert_eq!(s.voice_call.setup.as_ref().unwrap().focus, Field::Model);
         assert!(key_capture(&mut s, &KeyEvent { key: Key::Escape, mods: rune::Mods::NONE }, &mut tx));
+        assert!(s.voice_call.setup.is_none());
+    }
+
+    #[test]
+    fn picker_choices_update_setup_and_persist_model_and_voice() {
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup);
+        assert_eq!(setup.model, DEFAULT_MODEL);
+        assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
+        setup.choose_model("gpt-realtime-mini");
+        setup.choose_voice("verse");
+        setup.choose_model("  ");
+        setup.choose_voice("  ");
+        assert_eq!(setup.model, "gpt-realtime-mini");
+        assert_eq!(setup.voice, "verse");
+        let dir = crate::testing::temp_dir("voice-picker-settings");
+        let path = dir.join("voice.toml");
+        let settings = setup.settings().unwrap();
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.model, "gpt-realtime-mini");
+        assert_eq!(loaded.voice.as_deref(), Some("verse"));
+        assert!(loaded.configured());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_setup_persists_an_explicit_default_voice() {
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup);
+        let settings = setup.settings().unwrap();
+        assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
+        assert!(settings.configured());
+    }
+
+    #[test]
+    fn setup_preserves_saved_custom_model_and_voice() {
+        let setup = Setup::new(Settings { model: "custom-model".into(), api_key: "key".into(), voice: Some("custom-voice".into()) }, Mode::Setup);
+        assert_eq!(setup.model, "custom-model");
+        assert_eq!(setup.voice, "custom-voice");
+        let settings = setup.settings().unwrap();
+        assert_eq!(settings.model, "custom-model");
+        assert_eq!(settings.voice.as_deref(), Some("custom-voice"));
+        assert!(voice_options::model_options(&setup.model).iter().any(|option| option.id() == "custom-model"));
+        assert!(voice_options::voice_options(Some(&setup.voice)).iter().any(|option| option.id() == "custom-voice"));
+    }
+
+    #[test]
+    fn realtime_args_use_selected_model_and_voice_with_defaults() {
+        let selected = Settings { model: "gpt-realtime-2".into(), api_key: "key".into(), voice: Some("coral".into()) };
+        let args = selected.realtime_args();
+        assert_eq!(args.api_key, "key");
+        assert_eq!(args.model, "gpt-realtime-2");
+        assert_eq!(args.voice, "coral");
+        let defaults = Settings { model: String::new(), api_key: "key".into(), voice: None };
+        let args = defaults.realtime_args();
+        assert_eq!(args.model, DEFAULT_MODEL);
+        assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
+    }
+
+    #[test]
+    fn open_voice_picker_keeps_keys_for_the_select() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), api_key: "key".into(), voice: None }, Mode::Setup));
+        s.voice_call.setup.as_mut().unwrap().voice_picker.open();
+        let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
+        assert!(!key_capture(&mut s, &ev, &mut tx));
+        assert!(s.voice_call.setup.is_some());
+        s.voice_call.setup.as_mut().unwrap().voice_picker.close();
+        assert!(key_capture(&mut s, &ev, &mut tx));
         assert!(s.voice_call.setup.is_none());
     }
 
@@ -1007,8 +1090,6 @@ mod tests {
         s.active = Some("ses_a".into());
         s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
         s.edit = TextEdit::new("keep my draft");
-        let (_, audio_rx) = channel();
-        let (_, events) = channel();
         let mut call = live_call();
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
@@ -1025,8 +1106,6 @@ mod tests {
         let mut s = crate::testing::app_with(&[]);
         crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
         s.edit = TextEdit::new("keep my draft");
-        let (_, audio_rx) = channel();
-        let (_, events) = channel();
         let mut call = live_call();
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let id = s.active.as_deref().unwrap();
