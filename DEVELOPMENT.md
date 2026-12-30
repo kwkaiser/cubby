@@ -144,7 +144,8 @@ patch when bumping the pinned revision.
   The old built-in Review panel is gone.
 - **Panel toggles**: `C-a d r` (`review`), `C-a d s` (`steps`, also `C-a s`) and `C-a d c`
   (`context`) open a panel for the active session; the same keys close it and return focus to the
-  session. `C-a d d` cycles timeline detail. Closing review mid-comment keeps the draft.
+  session. `C-a d v` (`voice`) opens or switches to the voice transcript panel in the tool drawer.
+  `C-a d d` cycles timeline detail. Closing review mid-comment keeps the draft.
 - **Theme**: reads stylix / opencode theme files; dark or light follows the theme.
 - **Find in session**: OpenCode's `opencode-feature-find`, with its match highlighting, previews
   and count bar, bound like Neovim search (`/` when not typing in the composer, `n`/`N` for next
