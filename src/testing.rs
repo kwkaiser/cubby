@@ -1,10 +1,13 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 
 use opencode_kit::async_task::async_queue;
 use opencode_kit::client::{Request, Server, Write};
 use opencode_kit::model::{SessionInfo, parse_session};
+use rune::Waker;
 use serde_json::json;
 
 use crate::app::App;
@@ -41,7 +44,7 @@ pub fn session(id: &str, title: &str, directory: &str, updated: i64) -> SessionI
 pub fn connect(s: &mut App, server: Server) {
     let reads = async_queue("test-reads", |_: Request| async { ControlFlow::Continue(()) });
     let writes = async_queue("test-writes", |_: Write| async { ControlFlow::Continue(()) });
-    let (_tx, inbox) = std::sync::mpsc::channel();
+    let (_tx, inbox) = channel();
     s.conn = Conn::Live(Link { server, reads, writes, inbox });
 }
 
@@ -50,4 +53,12 @@ pub fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+pub fn wake_channel() -> (Waker, Receiver<()>) {
+    let (tx, rx) = channel();
+    let waker: Waker = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    (waker, rx)
 }

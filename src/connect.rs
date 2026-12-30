@@ -1,6 +1,8 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use opencode_feature_connect::{self as connect, Catalogs, Connect, ConnectHost, ConnectJob, ConnectReply, PickerReads};
+use opencode_kit::async_task::BoxFuture;
 use opencode_kit::model::{Model, ModelRef};
 use opencode_pickers::{ModelAction, PickerHost};
 use rune::{Cx, El, KeyEvent, Tx};
@@ -154,30 +156,15 @@ impl ConnectHost for App {
         tx.open_url_redacted(url).is_ok()
     }
     fn spawn_job(&mut self, job: ConnectJob) {
-        let send = self.providers.replies.0.clone();
-        let waker = self.waker.clone();
-        let (delay, request, reply) = match job {
-            ConnectJob::Server { delay, request } => (delay, Some(request), None),
-            ConnectJob::Timer { delay, reply } => (delay, None, Some(reply)),
-            ConnectJob::Defer { reply } => (std::time::Duration::ZERO, None, Some(reply)),
+        let (delay, work): (Duration, BoxFuture<'static, ConnectReply>) = match job {
+            ConnectJob::Server { delay, request } => {
+                let Some(server) = self.server() else { return };
+                (delay, Box::pin(async move { connect::execute_request(&server, request).await }))
+            }
+            ConnectJob::Timer { delay, reply } => (delay, Box::pin(async { reply })),
+            ConnectJob::Defer { reply } => (Duration::ZERO, Box::pin(async { reply })),
         };
-        let server = self.server();
-        if request.is_some() && server.is_none() {
-            return;
-        }
-        let _ = opencode_kit::async_task::spawn_async("cubby-connect", async move {
-            if !delay.is_zero() {
-                opencode_kit::async_task::sleep_async(delay).await;
-            }
-            let reply = match (request, server) {
-                (Some(request), Some(srv)) => connect::execute_request(&srv, request).await,
-                _ => reply.unwrap_or(ConnectReply::None),
-            };
-            let _ = send.send(reply);
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        crate::ui::deliver("cubby-connect", self.waker.clone(), self.providers.replies.0.clone(), delay, work);
     }
 }
 
@@ -211,4 +198,48 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     out.extend(connect::welcome::layer(s, p, cx));
     out.extend(connect::usage_limit::layer(s, p, cx));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{self, app, wake_channel};
+    use opencode_feature_connect::ConnectRequest;
+    use opencode_kit::client::Server;
+    use std::sync::Arc;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn server_jobs_are_dropped_without_a_server() {
+        let mut s = app();
+        let (waker, _woken) = wake_channel();
+        s.waker = Some(waker.clone());
+        let request = ConnectRequest::LoadIntegration { session: 1, provider: "acme".into(), dir: None, attempt: 1 };
+        ConnectHost::spawn_job(&mut s, ConnectJob::Server { delay: Duration::from_secs(1), request });
+        assert_eq!(Arc::strong_count(&waker), 2);
+        assert!(s.providers.replies.1.try_recv().is_err());
+    }
+
+    #[test]
+    fn server_jobs_deliver_the_request_result() {
+        let mut s = app();
+        testing::connect(&mut s, Server::new("http://127.0.0.1:1"));
+        let request = ConnectRequest::LoadIntegration { session: 1, provider: "acme".into(), dir: None, attempt: 1 };
+        ConnectHost::spawn_job(&mut s, ConnectJob::Server { delay: Duration::ZERO, request });
+        assert!(matches!(s.providers.replies.1.recv_timeout(WAIT), Ok(ConnectReply::DialogResult(_))));
+    }
+
+    #[test]
+    fn timer_and_deferred_replies_need_no_server() {
+        let mut s = app();
+        let (waker, woken) = wake_channel();
+        s.waker = Some(waker);
+        let timer = ConnectJob::Timer { delay: Duration::from_millis(1), reply: ConnectReply::None };
+        for job in [timer, ConnectJob::Defer { reply: ConnectReply::None }] {
+            ConnectHost::spawn_job(&mut s, job);
+            woken.recv_timeout(WAIT).unwrap();
+            assert!(matches!(s.providers.replies.1.try_recv(), Ok(ConnectReply::None)));
+        }
+    }
 }

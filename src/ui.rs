@@ -1,6 +1,8 @@
 use std::future::Future;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
+use opencode_kit::async_task;
 use opencode_ui::widgets::{DialogKind, dialog_card, modal};
 use rune::{El, KeyEvent, Tx, Waker};
 use serde_json::Value;
@@ -18,14 +20,19 @@ pub fn data(v: &Value) -> &Value {
 }
 
 pub fn background<T: Send + 'static>(name: &'static str, waker: Option<Waker>, work: impl Future<Output = T> + Send + 'static) -> Receiver<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = opencode_kit::async_task::spawn_async(name, async move {
-        let _ = tx.send(work.await);
+    let (tx, rx) = channel();
+    deliver(name, waker, tx, Duration::ZERO, work);
+    rx
+}
+
+pub fn deliver<T: Send + 'static>(name: &'static str, waker: Option<Waker>, replies: Sender<T>, delay: Duration, work: impl Future<Output = T> + Send + 'static) {
+    let _ = async_task::spawn_async(name, async move {
+        async_task::sleep_async(delay).await;
+        let _ = replies.send(work.await);
         if let Some(w) = waker {
             w();
         }
     });
-    rx
 }
 
 pub fn list_key(keys: &Keymap, ev: &KeyEvent, active: &mut usize, len: usize) -> bool {
@@ -57,4 +64,32 @@ pub fn take<T>(slot: &mut Option<Receiver<Result<T, String>>>) -> Option<Result<
     };
     *slot = None;
     Some(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::wake_channel;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn delivers_the_reply_after_the_delay_then_wakes() {
+        let (waker, woken) = wake_channel();
+        let (tx, rx) = channel();
+        let delay = Duration::from_millis(50);
+        let start = Instant::now();
+        deliver("test-deliver", Some(waker), tx, delay, async { 7 });
+        woken.recv_timeout(WAIT).unwrap();
+        assert!(start.elapsed() >= delay);
+        assert_eq!(rx.try_recv(), Ok(7));
+    }
+
+    #[test]
+    fn delivers_without_a_waker() {
+        let (tx, rx) = channel();
+        deliver("test-deliver", None, tx, Duration::ZERO, async { 7 });
+        assert_eq!(rx.recv_timeout(WAIT), Ok(7));
+    }
 }
