@@ -25,7 +25,7 @@ const ROOM: usize = STREAM_RATE as usize;
 
 const PUSH_EVERY: Duration = Duration::from_millis(100);
 const HEARTBEAT: Duration = Duration::from_secs(3);
-const MIC_TIMEOUT: Duration = Duration::from_secs(5);
+const MIC_TIMEOUT: Duration = Duration::from_secs(45);
 const RENEW_AFTER: Duration = Duration::from_secs(600);
 const SETTLED_AFTER: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_millis(200);
