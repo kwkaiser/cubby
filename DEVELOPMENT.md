@@ -216,9 +216,12 @@ patch when bumping the pinned revision.
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
   voice call for the active session and "anvil" ends any call. Both wake-word listening and call
   audio follow the system default input device, switching streams when it changes, such as when
-  Bluetooth earbuds connect. During a call Hex hears the call's echo-cancelled audio, so muting also
-  mutes "anvil". Turning it off releases the microphone and Hex. Hex runs one such stream at a time,
-  so only one cubby can listen.
+  Bluetooth earbuds connect. The Microphone setting in Voice settings can pick a specific input
+  device instead; it is saved as `microphone` (and `microphone_name` for display) in `voice.toml`,
+  applies to both wake-word listening and call audio, and falls back to the system default while
+  the chosen device is unavailable. During a call Hex hears the call's echo-cancelled audio, so
+  muting also mutes "anvil". Turning it off releases the microphone and Hex. Hex runs one such
+  stream at a time, so only one cubby can listen.
 
 ## Configuration
 

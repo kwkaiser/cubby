@@ -242,23 +242,26 @@ pub struct AudioEngine {
     playback: Arc<Mutex<Playback>>,
     running: Arc<AtomicBool>,
     mute: Arc<AtomicU64>,
+    microphone: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AudioEngine {
-    pub fn start() -> Result<(Self, Receiver<AudioEvent>), String> {
+    pub fn start(microphone: Option<String>) -> Result<(Self, Receiver<AudioEvent>), String> {
         let (events, receiver) = mpsc::channel();
         let (ready, started) = mpsc::sync_channel(1);
         let running = Arc::new(AtomicBool::new(true));
         let mute = Arc::new(AtomicU64::new(0));
+        let microphone = Arc::new(Mutex::new(microphone));
         let worker_running = running.clone();
         let worker_mute = mute.clone();
+        let worker_microphone = microphone.clone();
         let failure = events.clone();
         let worker = thread::Builder::new()
             .name("voice-audio".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_audio(ready.clone(), events, worker_running.clone(), worker_mute)
+                    run_audio(ready.clone(), events, worker_running.clone(), worker_mute, worker_microphone)
                 }));
                 worker_running.store(false, Ordering::Release);
                 match result {
@@ -280,6 +283,7 @@ impl AudioEngine {
                     playback,
                     running,
                     mute,
+                    microphone,
                     worker: Mutex::new(Some(worker)),
                 },
                 receiver,
@@ -301,6 +305,7 @@ impl AudioEngine {
             playback: Arc::new(Mutex::new(Playback::new(SAMPLE_RATE))),
             running: Arc::new(AtomicBool::new(true)),
             mute: Arc::new(AtomicU64::new(0)),
+            microphone: Arc::new(Mutex::new(None)),
             worker: Mutex::new(None),
         }
     }
@@ -335,6 +340,15 @@ impl AudioEngine {
             playback: self.playback.clone(),
             running: self.running.clone(),
         }
+    }
+
+    pub fn set_microphone(&self, microphone: Option<String>) {
+        *lock(&self.microphone) = microphone;
+    }
+
+    #[cfg(test)]
+    pub fn microphone(&self) -> Option<String> {
+        lock(&self.microphone).clone()
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -382,14 +396,14 @@ pub struct MicCapture {
 }
 
 impl MicCapture {
-    pub fn start(running: Arc<AtomicBool>, events: mpsc::Sender<AudioEvent>) -> Result<Self, String> {
+    pub fn start(running: Arc<AtomicBool>, events: mpsc::Sender<AudioEvent>, microphone: Option<String>) -> Result<Self, String> {
         let (ready, started) = mpsc::sync_channel(1);
         let open = Arc::new(AtomicBool::new(true));
         let worker_open = open.clone();
         let worker = thread::Builder::new()
             .name("voice-wake-mic".into())
             .spawn(move || {
-                if let Err(error) = run_capture(&ready, events, &running, &worker_open) {
+                if let Err(error) = run_capture(&ready, events, &running, &worker_open, microphone.as_deref()) {
                     let _ = ready.try_send(Err(error));
                 }
             })
@@ -412,11 +426,73 @@ impl Drop for MicCapture {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputDevices {
+    pub devices: Vec<InputDevice>,
+    pub default_id: Option<String>,
+}
+
 fn device_key(device: &cpal::Device) -> String {
     device.id().map(|id| id.to_string()).unwrap_or_else(|_| device.to_string())
 }
 
-fn default_input(host: &cpal::Host) -> Result<(cpal::Device, String, cpal::SupportedStreamConfig), String> {
+fn device_name(device: &cpal::Device) -> String {
+    device.description().map(|description| description.name().to_owned()).unwrap_or_else(|_| device_key(device))
+}
+
+pub fn input_devices() -> InputDevices {
+    let host = cpal::default_host();
+    let default_id = host.default_input_device().map(|device| device_key(&device));
+    let mut devices = Vec::new();
+    if let Ok(list) = host.input_devices() {
+        for device in list {
+            let id = device_key(&device);
+            if devices.iter().any(|device: &InputDevice| device.id == id) {
+                continue;
+            }
+            let name = device_name(&device);
+            devices.push(InputDevice { id, name });
+        }
+    }
+    devices.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    InputDevices { devices, default_id }
+}
+
+fn find_input(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
+    host.input_devices().ok()?.find(|device| device_key(device) == id)
+}
+
+fn selected_input(host: &cpal::Host, microphone: Option<&str>) -> Option<cpal::Device> {
+    microphone.filter(|id| !id.is_empty()).and_then(|id| find_input(host, id))
+}
+
+fn desired_input_key(host: &cpal::Host, microphone: Option<&str>) -> Option<String> {
+    selected_input(host, microphone)
+        .or_else(|| host.default_input_device())
+        .map(|device| device_key(&device))
+}
+
+fn open_input_device(
+    host: &cpal::Host,
+    microphone: Option<&str>,
+) -> Result<(cpal::Device, String, cpal::SupportedStreamConfig), String> {
+    if let Some(device) = selected_input(host, microphone)
+        && let Ok(config) = device.default_input_config()
+    {
+        let key = device_key(&device);
+        return Ok((device, key, config));
+    }
     let device = host.default_input_device().ok_or("No microphone was found")?;
     let key = device_key(&device);
     let config = device
@@ -434,11 +510,12 @@ fn run_capture(
     events: mpsc::Sender<AudioEvent>,
     running: &AtomicBool,
     open: &AtomicBool,
+    microphone: Option<&str>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
     let mut announced = false;
     while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
-        let (input, key, config) = match default_input(&host) {
+        let (input, key, config) = match open_input_device(&host, microphone) {
             Ok(input) => input,
             Err(error) => {
                 if announced {
@@ -491,7 +568,7 @@ fn run_capture(
             }
             if checked.elapsed() >= DEVICE_POLL {
                 checked = Instant::now();
-                let next = host.default_input_device().map(|device| device_key(&device));
+                let next = desired_input_key(&host, microphone);
                 if input_device_changed(&key, next.as_deref()) {
                     rebuild = true;
                     break;
@@ -552,7 +629,7 @@ fn emit_stream_error(
     let recoverable = matches!(
         error.kind(),
         cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
-    );
+    ) || (what == "Microphone" && error.kind() == cpal::ErrorKind::DeviceNotAvailable);
     if recoverable {
         if !warned.swap(true, Ordering::Relaxed) {
             let _ = events.send(AudioEvent::Warning(format!("{what} error: {error}")));
@@ -568,9 +645,11 @@ fn run_audio(
     events: mpsc::Sender<AudioEvent>,
     running: Arc<AtomicBool>,
     mute: Arc<AtomicU64>,
+    microphone: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let (input, mut input_key, input_config) = default_input(&host)?;
+    let initial_microphone = lock(&microphone).clone();
+    let (input, mut input_key, input_config) = open_input_device(&host, initial_microphone.as_deref())?;
     let output = host
         .default_output_device()
         .ok_or("No output audio device was found")?;
@@ -615,11 +694,12 @@ fn run_audio(
             continue;
         }
         checked = Instant::now();
-        let next = host.default_input_device().map(|device| device_key(&device));
+        let selected = lock(&microphone).clone();
+        let next = desired_input_key(&host, selected.as_deref());
         if !input_device_changed(&input_key, next.as_deref()) {
             continue;
         }
-        let opened = default_input(&host).and_then(|(device, key, config)| {
+        let opened = open_input_device(&host, selected.as_deref()).and_then(|(device, key, config)| {
             let stream = open_input(&device, &config, mic_tx.clone(), mute.clone(), rerouted.clone(), events.clone())?;
             stream
                 .play()
@@ -1333,10 +1413,12 @@ mod tests {
     }
 
     #[test]
-    fn fatal_stream_errors_still_report_errors() {
+    fn disconnected_microphone_warns_while_fatal_stream_errors_still_report_errors() {
         let (events, receiver) = mpsc::channel();
         let warned = AtomicBool::new(false);
         emit_stream_error(&events, "Microphone", cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), &warned);
+        assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Warning(_))));
+        emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), &warned);
         emit_stream_error(&events, "Output", cpal::Error::new(cpal::ErrorKind::PermissionDenied), &warned);
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));
         assert!(matches!(receiver.try_recv(), Ok(AudioEvent::Error(_))));

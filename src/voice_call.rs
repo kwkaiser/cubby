@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
-use crate::voice_audio::{AudioEngine, AudioEvent, CHUNK_MS, SAMPLE_RATE};
+use crate::voice_audio::{AudioEngine, AudioEvent, CHUNK_MS, InputDevice, SAMPLE_RATE};
 use crate::voice_bedrock;
 use crate::voice_cues::{CONNECTING_DURATION, CONNECTING_REPEAT, DISCONNECTED_DURATION, CueSink, VoiceCue};
 use crate::voice_options::{self, DEFAULT_MODEL, ProviderModel};
@@ -32,15 +32,19 @@ const DELEGATE_WAIT: Duration = Duration::from_millis(1000);
 const PREROLL_CHUNKS: usize = (300 / CHUNK_MS) as usize;
 pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
 pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
+pub(crate) const MICROPHONE_PICKER_KEY: &str = "voice-microphone";
 pub(crate) const PROFILE_PICKER_KEY: &str = "voice-aws-profile";
 pub(crate) const REGION_PICKER_KEY: &str = "voice-aws-region";
 pub(crate) const BARGE_IN_PICKER_KEY: &str = "voice-barge-in";
 pub(crate) const MODEL_TRIGGER: &str = "voice-model-trigger";
 pub(crate) const VOICE_TRIGGER: &str = "voice-voice-trigger";
+pub(crate) const MICROPHONE_TRIGGER: &str = "voice-microphone-trigger";
 pub(crate) const PROFILE_TRIGGER: &str = "voice-aws-profile-trigger";
 pub(crate) const REGION_TRIGGER: &str = "voice-aws-region-trigger";
 pub(crate) const BARGE_IN_TRIGGER: &str = "voice-barge-in-trigger";
-pub(crate) const PICKER_TRIGGERS: &[&str] = &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER];
+pub(crate) const PICKER_TRIGGERS: &[&str] = &[
+    MODEL_TRIGGER, VOICE_TRIGGER, MICROPHONE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER,
+];
 pub(crate) const KEY_FIELD: &str = "voice-key";
 pub(crate) const AWS_HINT: &str = "Connects straight to Amazon Bedrock with your AWS credentials: environment, ~/.aws profile or SSO. Bedrock API keys don't support voice.";
 
@@ -88,10 +92,26 @@ pub(crate) struct Settings {
     pub(crate) barge_in: BargeIn,
     #[serde(default, skip_serializing_if = "AwsSettings::is_default")]
     pub(crate) aws: AwsSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) microphone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) microphone_name: Option<String>,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { model: default_model(), provider: None, api_key: String::new(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto } }
+    fn default() -> Self {
+        Self {
+            model: default_model(),
+            provider: None,
+            api_key: String::new(),
+            voice: None,
+            wake_word: false,
+            aws: AwsSettings::default(),
+            barge_in: BargeIn::Auto,
+            microphone: None,
+            microphone_name: None,
+        }
+    }
 }
 
 impl Settings {
@@ -160,9 +180,14 @@ pub(crate) struct Setup {
     pub(crate) aws: AwsSettings,
     pub(crate) barge_in: BargeIn,
     pub(crate) aws_profiles: Vec<String>,
+    pub(crate) microphone: Option<String>,
+    pub(crate) microphone_name: Option<String>,
+    pub(crate) input_devices: Vec<InputDevice>,
+    pub(crate) input_default: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) model_picker: SelectState,
     pub(crate) voice_picker: SelectState,
+    pub(crate) microphone_picker: SelectState,
     pub(crate) profile_picker: SelectState,
     pub(crate) region_picker: SelectState,
     pub(crate) barge_in_picker: SelectState,
@@ -181,10 +206,15 @@ impl Setup {
             aws: saved.aws.clone(),
             barge_in: saved.barge_in,
             aws_profiles: Vec::new(),
+            microphone: saved.microphone.clone(),
+            microphone_name: saved.microphone_name.clone(),
+            input_devices: Vec::new(),
+            input_default: None,
             saved,
             error: None,
             model_picker: SelectState::new(),
             voice_picker: SelectState::new(),
+            microphone_picker: SelectState::new(),
             profile_picker: SelectState::new(),
             region_picker: SelectState::new(),
             barge_in_picker: SelectState::new(),
@@ -195,11 +225,11 @@ impl Setup {
 
     pub(crate) fn fields(&self) -> &'static [&'static str] {
         if self.nova().is_some() {
-            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, MICROPHONE_TRIGGER, BARGE_IN_TRIGGER, PROFILE_TRIGGER, REGION_TRIGGER]
         } else if self.provider.is_some() {
-            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, MICROPHONE_TRIGGER, BARGE_IN_TRIGGER]
         } else {
-            &[MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD]
+            &[MODEL_TRIGGER, VOICE_TRIGGER, MICROPHONE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD]
         }
     }
 
@@ -212,7 +242,17 @@ impl Setup {
         if provider.is_none() && api_key.trim().is_empty() {
             return Err("Enter an OpenAI API key or choose a configured provider model.".into());
         }
-        Ok(Settings { model, provider, api_key, voice: Some(voice), wake_word: self.saved.wake_word, aws: self.aws.clone(), barge_in: self.barge_in })
+        Ok(Settings {
+            model,
+            provider,
+            api_key,
+            voice: Some(voice),
+            wake_word: self.saved.wake_word,
+            aws: self.aws.clone(),
+            barge_in: self.barge_in,
+            microphone: self.microphone.clone(),
+            microphone_name: self.microphone_name.clone(),
+        })
     }
 
     pub(crate) fn choose_model(&mut self, model: &str) {
@@ -248,8 +288,31 @@ impl Setup {
         if !voice.is_empty() { self.voice = voice.to_owned(); }
     }
 
+    pub(crate) fn refresh_input_devices(&mut self) -> bool {
+        let inputs = crate::voice_audio::input_devices();
+        let changed = self.input_devices != inputs.devices || self.input_default != inputs.default_id;
+        self.input_devices = inputs.devices;
+        self.input_default = inputs.default_id;
+        changed
+    }
+
+    pub(crate) fn choose_microphone(&mut self, id: &str) {
+        let Some(id) = voice_options::microphone_choice(id) else {
+            self.microphone = None;
+            self.microphone_name = None;
+            return;
+        };
+        let name = self.input_devices.iter().find(|device| device.id == id).map(|device| device.name.clone()).or_else(|| {
+            (self.microphone.as_deref() == Some(id.as_str())).then(|| self.microphone_name.clone()).flatten()
+        });
+        self.microphone = Some(id);
+        self.microphone_name = name;
+    }
+
     pub(crate) fn picker_open(&self) -> bool {
-        [&self.model_picker, &self.voice_picker, &self.profile_picker, &self.region_picker, &self.barge_in_picker].into_iter().any(SelectState::is_open)
+        [&self.model_picker, &self.voice_picker, &self.microphone_picker, &self.profile_picker, &self.region_picker, &self.barge_in_picker]
+            .into_iter()
+            .any(SelectState::is_open)
     }
 }
 
@@ -554,7 +617,11 @@ pub struct State {
 
 impl State {
     pub fn load() -> Self {
-        let wake = voice_wake::State::new(Settings::load().is_ok_and(|settings| settings.wake_word));
+        let settings = Settings::load().ok();
+        let wake = voice_wake::State::new(
+            settings.as_ref().is_some_and(|settings| settings.wake_word),
+            settings.and_then(|settings| settings.microphone),
+        );
         Self { transcripts: Transcripts::load(), wake, ..Default::default() }
     }
 
@@ -628,7 +695,9 @@ fn poll_models(s: &mut App) -> bool {
 
 fn open_form(s: &mut App, settings: Settings, mode: Mode, tx: &mut Tx) {
     s.edit.focused = false;
-    s.voice_call.setup = Some(Setup { aws_profiles: voice_bedrock::profiles(), ..Setup::new(settings, mode) });
+    let mut setup = Setup { aws_profiles: voice_bedrock::profiles(), ..Setup::new(settings, mode) };
+    setup.refresh_input_devices();
+    s.voice_call.setup = Some(setup);
     refresh_models(s);
     focus_setup(s, MODEL_TRIGGER, tx);
     tx.animated();
@@ -648,7 +717,11 @@ fn update_voice(s: &App, settings: &Settings) {
 
 fn update_call(s: &mut App, settings: &Settings) {
     update_voice(s, settings);
-    if let Some(call) = &mut s.voice_call.call { call.set_barge_in(settings.barge_in); }
+    s.voice_call.wake.set_input_device(settings.microphone.clone());
+    if let Some(call) = &mut s.voice_call.call {
+        call.set_barge_in(settings.barge_in);
+        if let Some(audio) = &call.audio { audio.set_microphone(settings.microphone.clone()); }
+    }
 }
 
 pub(crate) fn save_voice_settings(s: &mut App, settings: &Settings) -> Result<(), String> {
@@ -669,8 +742,8 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
         tx.instant();
         return;
     }
+    update_call(s, &settings);
     if mode == Mode::Settings {
-        update_call(s, &settings);
         close_setup(s, tx);
         return;
     }
@@ -710,17 +783,18 @@ fn wanted_wake_mode(s: &App) -> Option<WakeMode> {
     (!s.voice_call.setup_open() && !s.settings.page_open() && !s.dictation.active()).then_some(WakeMode::Passive)
 }
 
-fn sync_wake(s: &mut App, launch: impl FnOnce(&App, WakeMode) -> Listener) -> bool {
+fn sync_wake(s: &mut App, launch: impl FnOnce(&App, WakeMode, Option<&str>) -> Listener) -> bool {
     let wanted = wanted_wake_mode(s);
     let mut wake = std::mem::take(&mut s.voice_call.wake);
-    let changed = wake.sync(wanted, |mode| launch(s, mode));
+    let input_device = wake.input_device().map(str::to_owned);
+    let changed = wake.sync(wanted, |mode| launch(s, mode, input_device.as_deref()));
     s.voice_call.wake = wake;
     changed
 }
 
-fn launch_wake(s: &App, mode: WakeMode) -> Listener {
+fn launch_wake(s: &App, mode: WakeMode, input_device: Option<&str>) -> Listener {
     let endpoint = s.hex_support_dir().map(|dir| hex_client::discovery(&dir));
-    Listener::start(mode, endpoint, s.waker.clone())
+    Listener::start(mode, endpoint, s.waker.clone(), input_device.map(str::to_owned))
 }
 
 fn poll_wake(s: &mut App, tx: &mut Tx, start: impl FnOnce(&mut App, &mut Tx)) -> bool {
@@ -750,12 +824,13 @@ fn start_bedrock_call(
     s: &mut App,
     settings: Settings,
     tx: &mut Tx,
-    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+    start_audio: impl FnOnce(Option<String>) -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
     let voice = settings.resolved_voice();
     let barge_in = settings.barge_in;
+    let microphone = settings.microphone;
     let target = voice_bedrock::Target { model: settings.model, region: settings.aws.region, profile: settings.aws.profile };
-    start_with_endpoint(s, RealtimeEndpoint::Bedrock(target), voice, barge_in, tx, start_audio);
+    start_with_endpoint(s, RealtimeEndpoint::Bedrock(target), voice, barge_in, microphone, tx, start_audio);
 }
 
 fn start_server_call(s: &mut App, settings: Settings, tx: &mut Tx) {
@@ -796,7 +871,7 @@ fn start_with_transport(s: &mut App, settings: Settings, transport: VoiceTranspo
         VoiceTransport::WebSocket { url, token, .. } => {
             let endpoint = RealtimeEndpoint::WebSocket { url, token, model: settings.resolved_model() };
             let voice = settings.resolved_voice();
-            start_with_endpoint(s, endpoint, voice, settings.barge_in, tx, AudioEngine::start);
+            start_with_endpoint(s, endpoint, voice, settings.barge_in, settings.microphone, tx, AudioEngine::start);
         }
         VoiceTransport::WebRtc { .. } => {
             s.fail("Voice call failed", "This voice model only offers a WebRTC transport.");
@@ -833,11 +908,11 @@ fn start_with_audio(
     s: &mut App,
     settings: Settings,
     tx: &mut Tx,
-    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+    start_audio: impl FnOnce(Option<String>) -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
     let args = settings.realtime_args();
     let endpoint = RealtimeEndpoint::OpenAi { api_key: args.api_key, model: args.model };
-    start_with_endpoint(s, endpoint, args.voice, settings.barge_in, tx, start_audio);
+    start_with_endpoint(s, endpoint, args.voice, settings.barge_in, settings.microphone, tx, start_audio);
 }
 
 fn start_with_endpoint(
@@ -845,11 +920,12 @@ fn start_with_endpoint(
     endpoint: RealtimeEndpoint,
     voice: String,
     barge_in: BargeIn,
+    microphone: Option<String>,
     tx: &mut Tx,
-    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+    start_audio: impl FnOnce(Option<String>) -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
 ) {
     crate::dictation::cancel(s);
-    let (audio, audio_rx) = match start_audio() {
+    let (audio, audio_rx) = match start_audio(microphone) {
         Ok(result) => result,
         Err(e) => {
             let (_, audio_rx) = channel();
@@ -1361,9 +1437,18 @@ fn asleep(call: &mut Call) -> (Status, String) {
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = poll_wake(s, tx, toggle);
     changed |= poll_models(s);
+    changed |= poll_input_devices(s, tx);
     changed |= poll_pending_start(s, tx);
     changed |= poll_call(s, tx);
     if !s.headless { changed |= sync_wake(s, launch_wake); }
+    changed
+}
+
+fn poll_input_devices(s: &mut App, tx: &mut Tx) -> bool {
+    let Some(setup) = &mut s.voice_call.setup else { return false };
+    let changed = setup.refresh_input_devices();
+    tx.wake_after(Duration::from_millis(500));
+    if changed { tx.instant(); }
     changed
 }
 
@@ -1689,6 +1774,34 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
         .focus_highlight(true)
         .build(&k, layer)
         .grow(1.0).shrink().min_w(0.0);
+    let microphone = voice_options::microphone_select(
+        MICROPHONE_PICKER_KEY,
+        &setup.input_devices,
+        setup.input_default.as_deref(),
+        setup.microphone.as_deref(),
+        setup.microphone_name.as_deref(),
+    )
+    .open_state(&setup.microphone_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").microphone_picker)
+    .on_toggle_tx(|s: &mut App, tx: &mut Tx| {
+        if let Some(setup) = &mut s.voice_call.setup
+            && setup.refresh_input_devices()
+        {
+            tx.instant();
+        }
+    })
+    .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
+        if let Some(setup) = &mut s.voice_call.setup { setup.choose_microphone(id); }
+        tx.instant();
+    })
+    .focus_highlight(true)
+    .build(&k, layer)
+    .grow(1.0).shrink().min_w(0.0);
+    let microphone_status = voice_options::microphone_status(
+        &setup.input_devices,
+        setup.input_default.as_deref(),
+        setup.microphone.as_deref(),
+        setup.microphone_name.as_deref(),
+    );
     let barge_in = voice_options::barge_in_select(BARGE_IN_PICKER_KEY, setup.barge_in)
         .open_state(&setup.barge_in_picker, |s: &mut App| &mut s.voice_call.setup.as_mut().expect("voice setup").barge_in_picker)
         .on_choose(|s: &mut App, id: &str, tx: &mut Tx| {
@@ -1705,6 +1818,9 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(model))
         .child(text("Voice").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(voice))
+        .child(text("Microphone").font(LABEL).color(p.text))
+        .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(microphone))
+        .child(text(microphone_status).key("voice-microphone-status").font(LABEL).color(p.faint).wrap())
         .child(text("Interruptions").font(LABEL).color(p.text))
         .child(row().w_full().h(32.0).px(8.0).center_y().radius(8.0).fill(p.search_bg).child(barge_in));
     if setup.nova().is_some() {
@@ -1745,7 +1861,7 @@ fn setup_card(p: &Pal, setup: &Setup, active_call: bool, models: &[ProviderModel
     }
     if setup.mode == Mode::Settings {
         let note = if active_call {
-            "Voice and interruption changes apply to the active call. Model and API key changes apply to the next call."
+            "Voice, microphone and interruption changes apply to the active call. Model and API key changes apply to the next call."
         } else {
             "Voice call settings are saved for new calls."
         };
@@ -2023,7 +2139,7 @@ mod tests {
     #[test]
     fn audio_failure_plays_no_cues() {
         let mut s = crate::testing::app_with(&[]);
-        start_with_audio(&mut s, Settings::default(), &mut Tx::default(), || Err("No output audio device was found".into()));
+        start_with_audio(&mut s, Settings::default(), &mut Tx::default(), |_| Err("No output audio device was found".into()));
         let call = s.voice_call.call.as_ref().unwrap();
         assert_eq!(call.status, Status::Error);
         assert!(call.cues.is_none());
@@ -2066,6 +2182,7 @@ mod tests {
             wake_word: false,
             aws: AwsSettings::default(),
             barge_in: BargeIn::Auto,
+            ..Settings::default()
         };
         assert!(settings.configured());
         let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
@@ -2144,7 +2261,7 @@ mod tests {
     fn bedrock_calls_start_without_opencode() {
         let mut s = crate::testing::app();
         assert!(nova_settings().configured());
-        start_bedrock_call(&mut s, nova_settings(), &mut Tx::default(), || Err("No microphone was found".into()));
+        start_bedrock_call(&mut s, nova_settings(), &mut Tx::default(), |_| Err("No microphone was found".into()));
         assert!(s.voice_call.pending_start.is_none());
         assert_eq!(s.voice_call.call.as_ref().unwrap().error.as_deref(), Some("No microphone was found"));
     }
@@ -2195,7 +2312,8 @@ mod tests {
         let card = setup_card(&p, &setup, false, &[], &mut Vec::new());
         for key in setup.fields() { assert!(has_key(&card, key), "missing {key}"); }
         assert!(!has_key(&card, KEY_FIELD));
-        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, setup.fields()), BARGE_IN_TRIGGER);
+        assert_eq!(setup_tab_target(Some(VOICE_TRIGGER), false, setup.fields()), MICROPHONE_TRIGGER);
+        assert_eq!(setup_tab_target(Some(MICROPHONE_TRIGGER), false, setup.fields()), BARGE_IN_TRIGGER);
         assert_eq!(setup_tab_target(Some(REGION_TRIGGER), false, setup.fields()), MODEL_TRIGGER);
     }
 
@@ -2203,7 +2321,7 @@ mod tests {
     fn settings_file_is_private_and_preserves_voice() {
         let dir = crate::testing::temp_dir("voice-settings");
         let path = dir.join("voice.toml");
-        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
+        let settings = Settings { model: "model".into(), provider: None, api_key: "key".into(), voice: Some("voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "model");
@@ -2284,7 +2402,7 @@ mod tests {
         let setup = form(Settings { api_key: "saved".into(), voice: Some("marin".into()), ..Settings::default() });
         let mut layers = Vec::new();
         let card = setup_card(&p, &setup, true, &[], &mut layers);
-        for key in [MODEL_TRIGGER, VOICE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD, "voice-save"] {
+        for key in [MODEL_TRIGGER, VOICE_TRIGGER, MICROPHONE_TRIGGER, BARGE_IN_TRIGGER, KEY_FIELD, "voice-save"] {
             assert!(has_key(&card, key), "missing {key}");
         }
         assert!(!has_key(&card, "voice-start"));
@@ -2305,7 +2423,7 @@ mod tests {
 
     #[test]
     fn picker_choices_update_setup_and_persist_model_and_voice() {
-        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
+        let mut setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() }, Mode::Setup);
         assert_eq!(setup.model, DEFAULT_MODEL);
         assert_eq!(setup.voice, voice_options::DEFAULT_VOICE);
         setup.choose_model("gpt-realtime-mini");
@@ -2328,7 +2446,7 @@ mod tests {
 
     #[test]
     fn saving_setup_persists_an_explicit_default_voice() {
-        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
+        let setup = Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() }, Mode::Setup);
         let settings = setup.settings().unwrap();
         assert_eq!(settings.voice.as_deref(), Some(voice_options::DEFAULT_VOICE));
         assert!(settings.configured());
@@ -2336,7 +2454,7 @@ mod tests {
 
     #[test]
     fn setup_preserves_saved_custom_model_and_voice() {
-        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup);
+        let setup = Setup::new(Settings { model: "custom-model".into(), provider: None, api_key: "key".into(), voice: Some("custom-voice".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() }, Mode::Setup);
         assert_eq!(setup.model, "custom-model");
         assert_eq!(setup.voice, "custom-voice");
         let settings = setup.settings().unwrap();
@@ -2348,22 +2466,90 @@ mod tests {
 
     #[test]
     fn realtime_args_use_selected_model_and_voice_with_defaults() {
-        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
+        let selected = Settings { model: "gpt-realtime-2".into(), provider: None, api_key: "key".into(), voice: Some("coral".into()), wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() };
         let args = selected.realtime_args();
         assert_eq!(args.api_key, "key");
         assert_eq!(args.model, "gpt-realtime-2");
         assert_eq!(args.voice, "coral");
-        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto };
+        let defaults = Settings { model: String::new(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() };
         let args = defaults.realtime_args();
         assert_eq!(args.model, DEFAULT_MODEL);
         assert_eq!(args.voice, voice_options::DEFAULT_VOICE);
     }
 
     #[test]
+    fn microphone_setting_persists_and_handles_unavailable_devices() {
+        let mut setup = form(Settings { api_key: "key".into(), ..Settings::default() });
+        setup.input_devices = vec![
+            InputDevice { id: "builtin".into(), name: "Built-in Microphone".into() },
+            InputDevice { id: "airpods".into(), name: "AirPods Pro".into() },
+        ];
+        setup.input_default = Some("builtin".into());
+        setup.choose_microphone("airpods");
+        let settings = setup.settings().unwrap();
+        assert_eq!(settings.microphone.as_deref(), Some("airpods"));
+        assert_eq!(settings.microphone_name.as_deref(), Some("AirPods Pro"));
+        let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.microphone.as_deref(), Some("airpods"));
+        assert_eq!(loaded.microphone_name.as_deref(), Some("AirPods Pro"));
+        let mut setup = form(loaded);
+        setup.input_devices = vec![InputDevice { id: "builtin".into(), name: "Built-in Microphone".into() }];
+        setup.input_default = Some("builtin".into());
+        assert_eq!(
+            voice_options::microphone_status(
+                &setup.input_devices,
+                setup.input_default.as_deref(),
+                setup.microphone.as_deref(),
+                setup.microphone_name.as_deref(),
+            ),
+            "Microphone in use: Built-in Microphone (system default) · AirPods Pro is unavailable"
+        );
+        setup.choose_microphone("airpods");
+        assert_eq!(setup.microphone_name.as_deref(), Some("AirPods Pro"));
+        setup.choose_microphone("automatic");
+        assert_eq!(setup.microphone, None);
+        assert_eq!(setup.microphone_name, None);
+        assert!(!toml::to_string_pretty(&Settings::default()).unwrap().contains("microphone"));
+    }
+
+    #[test]
+    fn microphone_changes_apply_to_the_active_call_and_wake_listener() {
+        let mut s = crate::testing::app();
+        s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
+        s.voice_call.call.as_mut().unwrap().audio = Some(AudioEngine::stub());
+        update_call(&mut s, &Settings { microphone: Some("airpods".into()), ..Settings::default() });
+        assert_eq!(s.voice_call.wake.input_device(), Some("airpods"));
+        assert_eq!(s.voice_call.call.as_ref().unwrap().audio.as_ref().unwrap().microphone().as_deref(), Some("airpods"));
+        update_call(&mut s, &Settings::default());
+        assert_eq!(s.voice_call.wake.input_device(), None);
+        assert_eq!(s.voice_call.call.as_ref().unwrap().audio.as_ref().unwrap().microphone(), None);
+    }
+
+    #[test]
+    fn starting_a_call_passes_the_selected_microphone() {
+        let mut s = crate::testing::app();
+        let mut seen = None;
+        start_with_endpoint(
+            &mut s,
+            RealtimeEndpoint::OpenAi { api_key: "key".into(), model: DEFAULT_MODEL.into() },
+            voice_options::DEFAULT_VOICE.into(),
+            BargeIn::Auto,
+            Some("airpods".into()),
+            &mut Tx::default(),
+            |microphone| {
+                seen = microphone;
+                Err("No microphone was found".into())
+            },
+        );
+        assert_eq!(seen.as_deref(), Some("airpods"));
+        assert_eq!(s.voice_call.call.as_ref().unwrap().status, Status::Error);
+    }
+
+    #[test]
     fn open_voice_picker_keeps_keys_for_the_select() {
         let mut s = crate::testing::app();
         let mut tx = Tx::default();
-        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto }, Mode::Setup));
+        s.voice_call.setup = Some(Setup::new(Settings { model: DEFAULT_MODEL.into(), provider: None, api_key: "key".into(), voice: None, wake_word: false, aws: AwsSettings::default(), barge_in: BargeIn::Auto, ..Settings::default() }, Mode::Setup));
         s.voice_call.setup.as_mut().unwrap().voice_picker.open();
         let ev = KeyEvent { key: Key::Escape, mods: rune::Mods::NONE };
         assert!(!key_capture(&mut s, &ev, &mut tx));
@@ -3123,7 +3309,7 @@ mod tests {
 
     fn listen(s: &mut App) -> Option<voice_wake::Stub> {
         let mut stub = None;
-        sync_wake(s, |_, mode| {
+        sync_wake(s, |_, mode, _| {
             let (listener, handle) = Listener::stub(mode);
             stub = Some(handle);
             listener
