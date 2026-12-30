@@ -148,7 +148,8 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   (`C-a f s`).
 - **Session search**: `C-a f f` opens a palette for searching across sessions by
   title, tags, folder and message text; recent sessions are listed while the field is empty,
-  content matches show a snippet, and archived matches restore before opening. The action is
+  content matches show a snippet, and archived matches restore before opening. `ctrl+h` toggles
+  whether archived sessions are searched (`toggle-archived` under `[keys.dialog]`). The action is
   `session-search` under `[keys.leader]`.
 - **MCPs**: OpenCode's MCPs dialog (`C-a m`, `mod+;` or `/mcp`) lists the MCP servers for the
   active session's folder with their connection status, toggles them, signs in to OAuth servers,

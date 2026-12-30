@@ -86,6 +86,7 @@ struct MatchKey {
     epoch: u64,
     sessions: usize,
     archived: usize,
+    include_archived: bool,
     loaded: bool,
     tags: u64,
 }
@@ -95,7 +96,6 @@ struct MatchesCache {
     hits: Vec<Hit>,
 }
 
-#[derive(Default)]
 pub struct SessionSearch {
     open: bool,
     edit: TextEdit,
@@ -109,6 +109,27 @@ pub struct SessionSearch {
     failed: HashMap<String, i64>,
     rev: u64,
     matches: RefCell<Option<MatchesCache>>,
+    include_archived: bool,
+}
+
+impl Default for SessionSearch {
+    fn default() -> Self {
+        Self {
+            open: false,
+            edit: TextEdit::default(),
+            active: 0,
+            seen: String::new(),
+            back: None,
+            cache: HashMap::new(),
+            pending: HashMap::new(),
+            queue: VecDeque::new(),
+            fetches: Vec::new(),
+            failed: HashMap::new(),
+            rev: 0,
+            matches: RefCell::new(None),
+            include_archived: true,
+        }
+    }
 }
 
 impl SessionSearch {
@@ -129,7 +150,7 @@ impl SessionSearch {
     }
 
     fn progress(&self, s: &App) -> (usize, usize) {
-        let cands = candidates(s);
+        let cands = candidates(s, self.include_archived);
         let ready = cands
             .iter()
             .filter(|c| {
@@ -149,6 +170,7 @@ impl SessionSearch {
             epoch: s.sessions_epoch,
             sessions: s.sessions.len(),
             archived: s.archive.sessions.len(),
+            include_archived: self.include_archived,
             loaded: s.archive.loaded,
             tags: s.tags.rev,
         };
@@ -163,7 +185,7 @@ impl SessionSearch {
     }
 
     fn compute(&self, s: &App, query: &str) -> Vec<Hit> {
-        let cands = candidates(s);
+        let cands = candidates(s, self.include_archived);
         if query.is_empty() {
             let mut active: Vec<&SessionInfo> = cands.into_iter().filter(|i| !i.is_archived()).collect();
             active.sort_by_key(|i| std::cmp::Reverse(crate::workspace::activity(i)));
@@ -266,11 +288,12 @@ fn folder_label(dir: &str) -> String {
     opencode_kit::path::basename(trimmed).to_owned()
 }
 
-fn candidates(s: &App) -> Vec<&SessionInfo> {
+fn candidates(s: &App, include_archived: bool) -> Vec<&SessionInfo> {
     let mut seen: HashSet<&str> = HashSet::new();
+    let archived = s.archive.sessions.iter().filter(|_| include_archived);
     s.sessions
         .iter()
-        .chain(s.archive.sessions.iter())
+        .chain(archived)
         .filter(|i| i.parent.is_none())
         .filter(|i| seen.insert(i.id.as_str()))
         .collect()
@@ -460,6 +483,7 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     s.search.edit.focused = true;
     s.search.seen.clear();
     s.search.active = 0;
+    s.search.include_archived = true;
     s.search.queue.clear();
     s.search.failed.clear();
     s.search.matches.replace(None);
@@ -516,6 +540,13 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.keys.hit(Scope::Dialog, "close", ev) {
         close(s, tx);
+        return true;
+    }
+    if s.keys.hit(Scope::Dialog, "toggle-archived", ev) {
+        s.search.include_archived = !s.search.include_archived;
+        s.search.active = 0;
+        s.search.seen = s.search.edit.text.clone();
+        tx.instant();
         return true;
     }
     let n = s.search.results(s).len();
@@ -580,14 +611,9 @@ pub fn poll(s: &mut App, _tx: &mut Tx) -> bool {
     s.search.fetches = keep;
     if s.search.is_open() {
         if let Some(server) = s.server() {
-            let mut seen: HashSet<String> = HashSet::new();
-            let cands: Vec<(String, i64)> = s
-                .sessions
-                .iter()
-                .chain(s.archive.sessions.iter())
-                .filter(|i| i.parent.is_none())
+            let cands: Vec<(String, i64)> = candidates(s, s.search.include_archived)
+                .into_iter()
                 .map(|i| (i.id.to_string(), i.updated))
-                .filter(|(id, _)| seen.insert(id.clone()))
                 .collect();
             for (id, stamp) in cands {
                 let cached = s.search.cache.get(&id).is_some_and(|c| c.stamp == stamp);
@@ -766,7 +792,9 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let confirm_key = s.keys.label(Scope::Dialog, "confirm");
     let up = s.keys.label(Scope::Dialog, "up");
     let down = s.keys.label(Scope::Dialog, "down");
-    let hints = format!("{up} {down} navigate · {confirm_key} open · {close_key} close");
+    let archived_key = s.keys.label(Scope::Dialog, "toggle-archived");
+    let archived = if s.search.include_archived { "on" } else { "off" };
+    let hints = format!("{up} {down} navigate · {confirm_key} open · {archived_key} archived: {archived} · {close_key} close");
     let card = col()
         .key("session-search-body")
         .w(640.0)
@@ -878,6 +906,28 @@ mod tests {
         let hits = s.search.results(&s);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].archived);
+    }
+
+    #[test]
+    fn ctrl_h_toggles_archived_sessions_in_search() {
+        let mut s = app();
+        push(&mut s, "ses_a", "Current walrus", 100);
+        let archived = archived_session("ses_old", "Old walrus thread", 50);
+        s.archive.sessions.push(archived);
+        let mut tx = Tx::default();
+        open(&mut s, &mut tx);
+        s.search.edit = TextEdit::new("walrus");
+        s.search.seen = "walrus".into();
+        assert_eq!(s.search.results(&s).len(), 2);
+        let toggle = KeyEvent { key: Key::Text("h".into()), mods: Mods { ctrl: true, ..Mods::NONE } };
+        assert!(capture(&mut s, &toggle, &mut tx));
+        assert!(!s.search.include_archived);
+        let hits = s.search.results(&s);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "ses_a");
+        assert!(capture(&mut s, &toggle, &mut tx));
+        assert!(s.search.include_archived);
+        assert_eq!(s.search.results(&s).len(), 2);
     }
 
     #[test]
