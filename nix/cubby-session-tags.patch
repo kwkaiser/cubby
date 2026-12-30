@@ -1,0 +1,295 @@
+diff --git a/packages/core/src/tool/plugin/cross-session.ts b/packages/core/src/tool/plugin/cross-session.ts
+index 5ace447..3f6b746 100644
+--- a/packages/core/src/tool/plugin/cross-session.ts
++++ b/packages/core/src/tool/plugin/cross-session.ts
+@@ -15,6 +15,7 @@ import { Model } from "../../model.js"
+ import { Session } from "../../session.js"
+ import { SubagentDepth } from "../../session/subagent-depth.js"
+ import { toolFailure } from "../runtime.js"
++import { SessionTags } from "./session-tags.js"
+ 
+ /** Message metadata key naming the session a prompt was sent from. */
+ export const originKey = "sessionOrigin"
+@@ -118,6 +119,9 @@ export const Plugin = {
+                 ...(model === undefined ? {} : { model }),
+                 // A session with restricted permissions can't create an unrestricted one.
+                 ...(from.permissions === undefined ? {} : { permissions: from.permissions }),
++                ...((yield* SessionTags.voiceDriven(sessions, from, originKey))
++                  ? { metadata: { [SessionTags.metadataKey]: [SessionTags.voice] } }
++                  : {}),
+               })
+               if (input.prompt !== undefined)
+                 yield* sessions.prompt({ sessionID: session.id, text: input.prompt, metadata: metadata(from.id) })
+@@ -147,6 +151,23 @@ export const Plugin = {
+               return { output: { delivered: true }, content: `Prompt delivered to session ${target.id}.` }
+             }).pipe(Effect.mapError(toolFailure(`Unable to prompt session ${input.sessionID}`))),
+         })
++        editor.add({
++          name: "tag",
++          description: SessionTags.description,
++          input: SessionTags.Input,
++          output: SessionTags.Output,
++          options: { namespace: "opencode.session", codemode: { pinned: true } },
++          execute: (input, context) =>
++            Effect.gen(function* () {
++              const sessionID = input.sessionID ?? context.sessionID
++              if (sessionID !== context.sessionID) yield* caller(context.sessionID)
++              const tags = yield* SessionTags.update(sessions, sessionID, input)
++              return {
++                output: { sessionID, tags },
++                content: `Tags on session ${sessionID}: ${tags.length === 0 ? "none" : tags.join(", ")}.`,
++              }
++            }).pipe(Effect.mapError(toolFailure("Unable to update session tags"))),
++        })
+       })
+       .pipe(Effect.orDie)
+   }),
+diff --git a/packages/core/src/tool/plugin/session-tags.ts b/packages/core/src/tool/plugin/session-tags.ts
+new file mode 100644
+index 0000000..4ba2cd8
+--- /dev/null
++++ b/packages/core/src/tool/plugin/session-tags.ts
+@@ -0,0 +1,90 @@
++export * as SessionTags from "./session-tags.js"
++
++import { ToolFailure } from "@opencode/ai/effect"
++import { Effect, Schema, Semaphore } from "effect"
++import { Session } from "../../session.js"
++
++export const metadataKey = "cubby.tags"
++export const voice = "voice"
++
++const reserved = new Set(["archived", "workspace", "parent", "swept"])
++const lock = Semaphore.makeUnsafe(1)
++
++const TagList = Schema.Array(Schema.String)
++
++export const Input = Schema.Struct({
++  sessionID: Schema.optionalKey(Session.ID).annotate({ description: "Session to tag. Defaults to this session." }),
++  add: Schema.optionalKey(TagList).annotate({
++    description: 'Tags to add, such as "spike" or "prio=high". Adding key=value replaces the tag with the same key.',
++  }),
++  remove: Schema.optionalKey(TagList).annotate({ description: "Exact tags to remove." }),
++})
++
++export const Output = Schema.Struct({ sessionID: Session.ID, tags: TagList })
++
++export const description =
++  "Add or remove tags on this session or any other, and return its tags. Omit add and remove to only read them. Tags can't contain whitespace. `archived` is reserved. `voice` marks sessions started by voice: Cubby puts it back on a session that received a voice request."
++
++const keyOf = (tag: string) => tag.split("=", 1)[0]
++
++const parse = (raw: string) => {
++  const tag = raw.trim()
++  const key = keyOf(tag)
++  if (tag === "") return Effect.fail(new ToolFailure({ message: "A tag can't be empty." }))
++  if (/\s/.test(tag)) return Effect.fail(new ToolFailure({ message: `Tags can't contain whitespace: ${tag}` }))
++  if (key === "") return Effect.fail(new ToolFailure({ message: `A tag needs a name before =: ${tag}` }))
++  if (reserved.has(key) || (key === voice && tag !== voice))
++    return Effect.fail(new ToolFailure({ message: `${tag} is reserved.` }))
++  return Effect.succeed(tag)
++}
++
++export const read = (session: Pick<Session.Info, "metadata">): ReadonlyArray<string> => {
++  const tags = session.metadata?.[metadataKey]
++  return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === "string") : []
++}
++
++export const apply = (tags: ReadonlyArray<string>, add: ReadonlyArray<string>, remove: ReadonlyArray<string>) =>
++  add.reduce<ReadonlyArray<string>>(
++    (list, tag) => {
++      if (list.includes(tag)) return list
++      return [...(tag.includes("=") ? list.filter((item) => keyOf(item) !== keyOf(tag)) : list), tag]
++    },
++    tags.filter((tag) => !remove.includes(tag)),
++  )
++
++export const update = Effect.fn("SessionTags.update")(function* (
++  sessions: Session.Interface,
++  sessionID: Session.ID,
++  input: Pick<typeof Input.Type, "add" | "remove">,
++) {
++  const add = yield* Effect.forEach(input.add ?? [], parse)
++  const remove = yield* Effect.forEach(input.remove ?? [], parse)
++  return yield* lock.withPermits(1)(
++    Effect.gen(function* () {
++      const session = yield* sessions.get(sessionID)
++      const current = read(session)
++      const tags = apply(current, add, remove)
++      if (tags.length !== current.length || tags.some((tag, index) => tag !== current[index]))
++        yield* sessions.setMetadata({ sessionID, metadata: { ...session.metadata, [metadataKey]: [...tags] } })
++      return tags
++    }),
++  )
++})
++
++const delegated = (text: string) =>
++  text.startsWith("Voice delegation.") || text.startsWith("Voice delegation (continued).")
++
++export const voiceDriven = (
++  sessions: Session.Interface,
++  session: Session.Info,
++  originKey: string,
++): Effect.Effect<boolean> =>
++  Effect.gen(function* () {
++    const [latest] = yield* sessions.messages({ sessionID: session.id, type: "user", order: "desc", limit: 1 })
++    if (latest?.type === "user") {
++      if (delegated(latest.text)) return true
++      if (latest.metadata?.[originKey] !== undefined) return read(session).includes(voice)
++    }
++    if (session.parentID === undefined) return false
++    return yield* voiceDriven(sessions, yield* sessions.get(session.parentID), originKey)
++  }).pipe(Effect.orElseSucceed(() => false))
+diff --git a/packages/core/test/tool-cross-session.test.ts b/packages/core/test/tool-cross-session.test.ts
+index aa1d67f..49f9e99 100644
+--- a/packages/core/test/tool-cross-session.test.ts
++++ b/packages/core/test/tool-cross-session.test.ts
+@@ -1,6 +1,7 @@
+ import { describe, expect } from "bun:test"
+ import { Message } from "@opencode/ai/effect"
+ import { Agent } from "@opencode/core/agent"
++import { Bus } from "@opencode/core/bus"
+ import { Config } from "@opencode/core/config"
+ import { Database } from "@opencode/core/database/database"
+ import { Location } from "@opencode/core/location"
+@@ -14,6 +15,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
+ import { SessionInbox } from "@opencode/core/session/inbox"
+ import { Tool } from "@opencode/core/tool"
+ import { CrossSessionTools } from "@opencode/core/tool/plugin/cross-session"
++import { SessionTags } from "@opencode/core/tool/plugin/session-tags"
+ import { Document, Info } from "@opencode/schema/config"
+ import { ConfigExperimental } from "@opencode/schema/config/experimental"
+ import { Model } from "@opencode/schema/model"
+@@ -64,6 +66,20 @@ const setup = Effect.gen(function* () {
+   return { root, child, run }
+ })
+ 
++const deliver = Effect.fn(function* (sessionID: Session.ID, text: string, from?: Session.ID) {
++  const sessions = yield* Session.Service
++  const db = (yield* Database.Service).db
++  yield* sessions.prompt({
++    sessionID,
++    text,
++    resume: false,
++    ...(from === undefined ? {} : { metadata: { [CrossSessionTools.originKey]: { sessionID: from } } }),
++  })
++  yield* SessionInbox.promote(db, yield* Bus.Service, sessionID, "steer")
++})
++
++const delegation = 'Voice delegation. Header.\n{"instruction":"start a session"}'
++
+ describe("cross-session tools", () => {
+   it.effect("create delivers its prompt with the calling session as the origin", () =>
+     Effect.gen(function* () {
+@@ -167,4 +183,111 @@ describe("cross-session tools", () => {
+       ])
+     }),
+   )
++
++  const createdTags = (run: (id: Session.ID, code: string) => Effect.Effect<string, any, any>, caller: Session.ID) =>
++    Effect.gen(function* () {
++      const sessions = yield* Session.Service
++      const { sessionID } = JSON.parse(yield* run(caller, `tools.opencode.session.create({ prompt: "hi" })`))
++      return { sessionID: Session.ID.make(sessionID), metadata: (yield* sessions.get(sessionID)).metadata }
++    })
++
++  it.effect("create tags a session made for a voice delegation", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const caller = yield* root()
++      yield* deliver(caller.id, delegation)
++      expect((yield* createdTags(run, caller.id)).metadata).toEqual({ "cubby.tags": ["voice"] })
++      yield* deliver(caller.id, 'Voice delegation (continued). Same fields.\n{"instruction":"another"}')
++      expect((yield* createdTags(run, caller.id)).metadata).toEqual({ "cubby.tags": ["voice"] })
++    }),
++  )
++
++  it.effect("create passes the voice tag on when a voice session was prompted by another session", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const caller = yield* root()
++      yield* deliver(caller.id, delegation)
++      const middle = yield* createdTags(run, caller.id)
++      yield* SessionInbox.promote((yield* Database.Service).db, yield* Bus.Service, middle.sessionID, "steer")
++      expect((yield* createdTags(run, middle.sessionID)).metadata).toEqual({ "cubby.tags": ["voice"] })
++      const untagged = yield* root()
++      yield* deliver(untagged.id, "do it", caller.id)
++      expect((yield* createdTags(run, untagged.id)).metadata).toBeUndefined()
++    }),
++  )
++
++  it.effect("create tags a session made by a voice session's subagent", () =>
++    Effect.gen(function* () {
++      const { root, child, run } = yield* setup
++      const caller = yield* root()
++      yield* deliver(caller.id, delegation)
++      const subagent = yield* child(caller.id)
++      yield* deliver(subagent.id, "You are a subagent spawned by another session.")
++      expect((yield* createdTags(run, subagent.id)).metadata).toEqual({ "cubby.tags": ["voice"] })
++    }),
++  )
++
++  it.effect("create leaves the voice tag off after a typed prompt in a voice session", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const caller = yield* root()
++      yield* deliver(caller.id, delegation)
++      yield* run(caller.id, `tools.opencode.session.tag({ add: ["voice", "spike"] })`)
++      yield* deliver(caller.id, "What is a Voice delegation. prompt?")
++      expect((yield* createdTags(run, caller.id)).metadata).toBeUndefined()
++    }),
++  )
++
++  it.effect("tag edits the calling session by default and keeps other metadata", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const sessions = yield* Session.Service
++      const caller = yield* root()
++      yield* sessions.setMetadata({ sessionID: caller.id, metadata: { other: { keep: true } } })
++      const tag = (input: string) => run(caller.id, `tools.opencode.session.tag(${input})`)
++      expect(JSON.parse(yield* tag(`{}`))).toEqual({ sessionID: caller.id, tags: [] })
++      expect(JSON.parse(yield* tag(`{ add: ["spike", "prio=low"] }`)).tags).toEqual(["spike", "prio=low"])
++      expect(JSON.parse(yield* tag(`{ add: ["prio=high", "spike"] }`)).tags).toEqual(["spike", "prio=high"])
++      expect((yield* sessions.get(caller.id)).metadata).toEqual({
++        other: { keep: true },
++        [SessionTags.metadataKey]: ["spike", "prio=high"],
++      })
++      expect(JSON.parse(yield* tag(`{ remove: ["spike", "prio=high"] }`)).tags).toEqual([])
++      expect((yield* sessions.get(caller.id)).metadata).toEqual({
++        other: { keep: true },
++        [SessionTags.metadataKey]: [],
++      })
++    }),
++  )
++
++  it.effect("tag edits another session and keeps every concurrent edit", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const caller = yield* root()
++      const other = yield* root()
++      const tags = JSON.parse(
++        yield* run(
++          caller.id,
++          `Promise.all(["a", "b", "voice"].map((tag) => tools.opencode.session.tag({ sessionID: "${other.id}", add: [tag] }))).then(() => tools.opencode.session.tag({ sessionID: "${other.id}" }))`,
++        ),
++      ).tags
++      expect(tags.toSorted()).toEqual(["a", "b", "voice"])
++      expect(JSON.parse(yield* run(caller.id, `tools.opencode.session.tag({})`)).tags).toEqual([])
++    }),
++  )
++
++  it.effect("tag refuses invalid and reserved tags without changing anything", () =>
++    Effect.gen(function* () {
++      const { root, run } = yield* setup
++      const sessions = yield* Session.Service
++      const caller = yield* root()
++      const add = (tag: string) => run(caller.id, `tools.opencode.session.tag({ add: ["ok", ${JSON.stringify(tag)}] })`)
++      expect(yield* add("two words")).toContain("Tags can't contain whitespace")
++      expect(yield* add("=high")).toContain("A tag needs a name before =")
++      expect(yield* add(" ")).toContain("A tag can't be empty")
++      expect(yield* add("archived")).toContain("archived is reserved")
++      expect(yield* add("voice=on")).toContain("voice=on is reserved")
++      expect((yield* sessions.get(caller.id)).metadata).toBeUndefined()
++    }),
++  )
+ })

@@ -6,17 +6,24 @@ use opencode_kit::model::SessionInfo;
 use rune::{Tx, WakeKey};
 
 use crate::app::App;
+use crate::tag_sync::{self, Listing};
 use crate::ui;
 
 const REFRESH_EVERY: f64 = 5.0;
 const WAKE_KEY: WakeKey = WakeKey::new(0x6375_6262_7973_706c);
 
-type Reply = Result<(u64, Vec<SessionInfo>), String>;
+type Reply<T> = Result<(u64, T), String>;
 
 #[derive(Default)]
 pub struct State {
-    rx: Option<Receiver<Reply>>,
+    rx: Option<Receiver<Reply<Listing>>>,
     due: Option<f64>,
+}
+
+impl State {
+    pub fn hurry(&mut self) {
+        self.due = Some(0.0);
+    }
 }
 
 fn same(a: &SessionInfo, b: &SessionInfo) -> bool {
@@ -49,7 +56,7 @@ pub fn apply(s: &mut App, sessions: Vec<SessionInfo>, tx: &mut Tx) -> bool {
     changed
 }
 
-fn receive(s: &mut App, reply: Reply, tx: &mut Tx) -> bool {
+fn receive(s: &mut App, reply: Reply<Vec<SessionInfo>>, tx: &mut Tx) -> bool {
     match reply {
         Ok((epoch, sessions)) if epoch == s.sessions_epoch => apply(s, sessions, tx),
         _ => false,
@@ -58,7 +65,11 @@ fn receive(s: &mut App, reply: Reply, tx: &mut Tx) -> bool {
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let changed = match ui::take(&mut s.session_poll.rx) {
-        Some(reply) => receive(s, reply, tx),
+        Some(Ok((epoch, listing))) => {
+            tag_sync::listed(s, &listing.tags);
+            receive(s, Ok((epoch, listing.sessions)), tx)
+        }
+        Some(Err(e)) => receive(s, Err(e), tx),
         None => false,
     };
     if s.session_poll.rx.is_some() {
@@ -73,7 +84,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.session_poll.due = Some(now + REFRESH_EVERY);
     let epoch = s.sessions_epoch;
     s.session_poll.rx = Some(ui::background("cubby-session-poll", s.waker.clone(), async move {
-        server.fetch_sessions(SESSION_INDEX_PATH).await.map(|sessions| (epoch, sessions)).map_err(|e| format!("{e:?}"))
+        tag_sync::fetch(&server, SESSION_INDEX_PATH).await.map(|listing| (epoch, listing)).map_err(|e| format!("{e:?}"))
     }));
     changed
 }

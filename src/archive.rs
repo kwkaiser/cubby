@@ -11,6 +11,7 @@ use session_view::palette::Pal;
 use crate::app::App;
 use crate::config::Remove;
 use crate::keymap::Scope;
+use crate::tag_sync::{self, Listing};
 use crate::ui;
 
 const LIMIT: usize = 200;
@@ -20,7 +21,7 @@ pub struct Archive {
     pub shown: bool,
     pub sessions: Vec<SessionInfo>,
     pub loaded: bool,
-    rx: Option<Receiver<Result<Vec<SessionInfo>, String>>>,
+    rx: Option<Receiver<Result<Listing, String>>>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -62,7 +63,7 @@ impl App {
         let Some(server) = self.server() else { return };
         let path = format!("/api/session?parentID=null&archived=true&order=desc&limit={LIMIT}");
         self.archive.rx = Some(ui::background("cubby-archived", self.waker.clone(), async move {
-            server.fetch_sessions(&path).await.map_err(|e| format!("{e:?}"))
+            tag_sync::fetch(&server, &path).await.map_err(|e| format!("{e:?}"))
         }));
     }
 
@@ -196,7 +197,8 @@ pub fn poll(s: &mut App) -> bool {
     let stale = s.drop_stale_confirm();
     let loaded = match ui::take(&mut s.archive.rx) {
         Some(Ok(list)) => {
-            s.archive.sessions = list.into_iter().filter(|i| i.parent.is_none()).collect();
+            tag_sync::listed(s, &list.tags);
+            s.archive.sessions = list.sessions.into_iter().filter(|i| i.parent.is_none()).collect();
             s.archive.loaded = true;
             s.want_children();
             true

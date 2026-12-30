@@ -28,6 +28,8 @@ pub struct Tags {
     #[serde(default)]
     pub sessions: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synced: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tasks: BTreeMap<String, String>,
     #[serde(skip)]
     pub rev: u64,
@@ -103,6 +105,13 @@ impl Tags {
     }
 
     pub fn set(&mut self, id: &str, tags: Vec<String>) {
+        if self.of(id).is_empty() {
+            self.synced.entry(id.to_owned()).or_default();
+        }
+        self.replace(id, tags);
+    }
+
+    pub fn replace(&mut self, id: &str, tags: Vec<String>) {
         if tags.is_empty() {
             self.sessions.remove(id);
         } else {
@@ -158,6 +167,7 @@ impl Tags {
 
     pub fn forget(&mut self, id: &str) {
         self.sessions.remove(id);
+        self.synced.remove(id);
         self.rank.remove(id);
         self.tasks.remove(id);
         self.rev = self.rev.wrapping_add(1);
@@ -167,6 +177,7 @@ impl Tags {
 pub struct Picker {
     pub list: FuzzyList<String>,
     target: Option<String>,
+    initial: Vec<String>,
     marked: Vec<String>,
     touched: bool,
     armed: Option<String>,
@@ -215,13 +226,13 @@ impl App {
     pub fn open_tag_picker(&mut self, start: &str, tx: &mut Tx) {
         let target = self.tag_target();
         let rows = self.picker_rows(target.as_deref());
-        let marked = match &target {
+        let marked: Vec<String> = match &target {
             Some(id) => self.tags.of(id).iter().filter(|t| selectable(t)).cloned().collect(),
             None => Vec::new(),
         };
         let mut list = FuzzyList::new(start);
         list.set_rows(rows, String::clone);
-        let picker = Picker { list, target, marked, touched: false, armed: None, error: None, back: self.nav.take() };
+        let picker = Picker { list, target, initial: marked.clone(), marked, touched: false, armed: None, error: None, back: self.nav.take() };
         self.tag_picker = Some(picker);
         tx.focus("tags-query", tx.focus_visible());
         tx.animated();
@@ -236,12 +247,11 @@ impl App {
     }
 
     fn apply_tags(&mut self, id: &str, marked: Vec<String>) {
-        let mut next: Vec<String> = self.tags.of(id).iter().filter(|t| !selectable(t)).cloned().collect();
-        next.extend(marked.iter().cloned());
+        let initial = self.tag_picker.as_ref().map(|p| p.initial.clone()).unwrap_or_default();
         for t in &marked {
             self.tags.define(t);
         }
-        self.tags.set(id, next);
+        self.tags.set(id, crate::tag_sync::merge(Some(&initial), &marked, Some(self.tags.of(id))));
         self.auto_tags.settle(id);
         self.save_tags();
     }
@@ -427,6 +437,20 @@ mod tests {
         next.extend(marked);
         tags.set("ses_voice", next);
         assert_eq!(tags.of("ses_voice"), &[VOICE.to_owned(), "spike".to_owned()]);
+    }
+
+    #[test]
+    fn applying_the_picker_keeps_tags_added_while_it_was_open() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        for tag in ["voice", "spike", "prio=low"] {
+            s.tags.put("ses_a", tag.into());
+        }
+        s.open_tag_picker("", &mut Tx::default());
+        s.tags.put("ses_a", "tool".into());
+        let marked = vec!["prio=high".to_owned()];
+        s.apply_tags("ses_a", marked);
+        assert_eq!(s.tags.of("ses_a"), ["voice", "tool", "prio=high"].map(str::to_owned));
     }
 
     #[test]

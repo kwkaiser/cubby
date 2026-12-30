@@ -122,6 +122,7 @@ pub struct App {
     pub tags: crate::tags::Tags,
     pub auto_tags: crate::autotag::State,
     pub default_model: crate::default_model::State,
+    pub tag_sync: crate::tag_sync::State,
     pub children: HashMap<String, Vec<SessionInfo>>,
     pub children_asked: HashSet<String>,
     pub nav: Option<String>,
@@ -247,6 +248,7 @@ impl App {
             tags,
             auto_tags: Default::default(),
             default_model: Default::default(),
+            tag_sync: Default::default(),
             children: HashMap::new(),
             children_asked: HashSet::new(),
             nav: None,
@@ -340,6 +342,7 @@ impl App {
 
     pub fn refresh_sessions(&mut self) {
         self.sessions_epoch += 1;
+        self.session_poll.hurry();
         self.read(Request::Sessions { epoch: self.sessions_epoch });
     }
 
@@ -483,6 +486,7 @@ impl App {
         }
         self.tags.forget(id);
         self.auto_tags.forget(id);
+        self.tag_sync.forget(id);
         self.save_tags();
         crate::voice_call::forget_session(self, id);
         self.transcripts.remove(id);

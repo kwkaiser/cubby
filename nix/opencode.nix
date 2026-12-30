@@ -20,5 +20,6 @@ package.overrideAttrs (old: {
     ./cubby-prompts.patch
     ./cubby-default-model.patch
     ./cubby-session-lookup.patch
+    ./cubby-session-tags.patch
   ];
 })

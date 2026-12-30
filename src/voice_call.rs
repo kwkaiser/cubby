@@ -1309,6 +1309,7 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
         }
         None => {
             s.write(Write::StartAs { session: target.clone(), directory: s.directory.clone(), prompt: prompt.clone() });
+            crate::events::mark_voice(s, &target);
             s.transcripts.insert(target.clone(), Transcript::new(target.clone(), Vec::new()));
             s.note_transcript_changed(&target);
             s.active = Some(target.clone());
@@ -2922,6 +2923,7 @@ mod tests {
         let draft_context = context_summary(&s, None);
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let session = s.active.clone().unwrap();
+        assert_eq!(s.tags.of(&session), &[crate::tags::VOICE.to_owned()]);
         let first = last_user_prompt(&s, &session);
         assert!(first.starts_with(&format!("{}\n{{", crate::voice::HEADER)));
         assert_eq!(handoff_body(&first)["context"], draft_context);

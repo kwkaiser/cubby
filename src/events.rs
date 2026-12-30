@@ -91,6 +91,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.release(crate::toasts::CONNECTION);
             s.release(crate::toasts::RECOVERY);
             crate::mcp_json::invalidate(s);
+            s.tag_sync.reconnected();
             s.refresh_sessions();
             if s.archive.shown {
                 s.fetch_archived();
@@ -224,7 +225,7 @@ fn transcript_voice(t: &Transcript) -> bool {
     })
 }
 
-fn mark_voice(s: &mut App, session: &str) -> bool {
+pub(crate) fn mark_voice(s: &mut App, session: &str) -> bool {
     if session.is_empty() || s.tags.get(session, crate::tags::VOICE).is_some() {
         return false;
     }
@@ -256,6 +257,11 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
     }
     changed |= s.pending_event(ty, data);
     match ty {
+        "session.metadata.updated" => crate::tag_sync::heard(s, &session, &data["metadata"]),
+        "session.created" if data["parentID"].is_null() => crate::tag_sync::heard(s, &session, &data["metadata"]),
+        _ => {}
+    }
+    match ty {
         "session.created" | "session.updated" | "session.deleted" | "session.archived" | "session.unarchived"
         | "session.moved" | "session.renamed" | "session.title.updated" => {
             if ty == "session.deleted" {
@@ -271,6 +277,7 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
                 s.view.ends.forget(&session);
                 s.tags.forget(&session);
                 s.auto_tags.forget(&session);
+                s.tag_sync.forget(&session);
                 s.save_tags();
                 crate::voice_call::forget_session(s, &session);
             }
