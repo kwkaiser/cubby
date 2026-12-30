@@ -40,6 +40,8 @@ mod toasts;
 mod ui;
 mod view;
 mod voice;
+mod voice_audio;
+mod voice_realtime;
 mod workspace;
 
 use rune::{App as Runtime, AppSpec, KeyEvent, Tx, Waker};
