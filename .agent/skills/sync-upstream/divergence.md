@@ -20,6 +20,7 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 | Plugin host | A subset of upstream's API plus composer key handling for vim mode | `src/plugins/`, `plugins/vim/` |
 | Context plugin | Tool-definition browser; markdown and highlighted code in the raw reader; only the `en` locale | `plugins/context/tool_defs.ts`, `plugins/context/raw_modal.js` |
 | Slash commands | cubby's own built-in list | `src/suggest.rs` |
+| System prompts | The opencode server built by cubby identifies the harness as Cubby, a soft fork of OpenCode that relies on the OpenCode API | `nix/cubby-prompts.patch`, `nix/opencode.nix` |
 
 ## Dropped
 
