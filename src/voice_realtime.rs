@@ -113,6 +113,12 @@ impl RealtimeClient {
         Self { commands, closed }
     }
 
+    #[cfg(test)]
+    pub fn stub() -> Self {
+        let (commands, _) = mpsc::channel();
+        Self { commands, closed: Arc::new(AtomicBool::new(false)) }
+    }
+
     pub fn send(&self, cmd: RealtimeCommand) {
         if matches!(cmd, RealtimeCommand::Close) {
             self.close();

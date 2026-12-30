@@ -1,5 +1,5 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opencode_kit::client::{Prompt, Write};
 use opencode_kit::model::{Message, Part, Transcript};
@@ -12,6 +12,7 @@ use session_view::palette::{Elevate, Pal};
 
 use crate::app::App;
 use crate::voice_audio::{AudioEngine, AudioEvent};
+use crate::voice_cues::{CONNECTING_REPEAT, CueSink, VoiceCue};
 use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
 
 const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
@@ -78,7 +79,7 @@ impl Setup {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status { Connecting, Live, Ended, Error }
 
 struct Pending {
@@ -95,6 +96,8 @@ struct Call {
     audio_rx: Receiver<AudioEvent>,
     client: Option<RealtimeClient>,
     events: Receiver<Event>,
+    cues: Option<Box<dyn CueSink>>,
+    cue_next: Option<Instant>,
     muted: bool,
     user: String,
     speaking: bool,
@@ -180,14 +183,24 @@ fn configure(s: &mut App, tx: &mut Tx) {
 }
 
 fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
+    start_with_audio(s, settings, tx, AudioEngine::start);
+}
+
+fn start_with_audio(
+    s: &mut App,
+    settings: Settings,
+    tx: &mut Tx,
+    start_audio: impl FnOnce() -> Result<(AudioEngine, Receiver<AudioEvent>), String>,
+) {
     crate::dictation::cancel(s);
-    let (audio, audio_rx) = match AudioEngine::start() {
+    let (audio, audio_rx) = match start_audio() {
         Ok(result) => result,
         Err(e) => {
             let (_, audio_rx) = channel();
             let (_, events) = channel();
             s.voice_call.call = Some(Call {
                 status: Status::Error, error: Some(e), audio: None, audio_rx, client: None, events,
+                cues: None, cue_next: None,
                 muted: false, user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(),
                 pending: Vec::new(), instructions: String::new(),
             });
@@ -198,16 +211,47 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
     let instructions = instructions(s);
     let (event_tx, events) = channel();
     let client = RealtimeClient::connect(settings.api_key, settings.model, instructions.clone(), tools(), event_tx);
-    s.voice_call.call = Some(Call {
+    let cues = audio.cue_sink();
+    let mut call = Call {
         status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
+        cues: Some(Box::new(cues)), cue_next: None,
         muted: false, user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(),
         pending: Vec::new(), instructions,
-    });
+    };
+    begin_connecting_cues(&mut call, Instant::now());
+    s.voice_call.call = Some(call);
     tx.request_poll();
     tx.instant();
 }
 
+fn begin_connecting_cues(call: &mut Call, now: Instant) {
+    let Some(cues) = &call.cues else { return };
+    cues.play(VoiceCue::Connecting);
+    call.cue_next = Some(now + CONNECTING_REPEAT);
+}
+
+fn poll_connecting_cue(call: &mut Call, now: Instant) {
+    if call.status != Status::Connecting { return; }
+    let Some(next) = call.cue_next else { return };
+    if now < next { return; }
+    let Some(cues) = &call.cues else { return };
+    cues.play(VoiceCue::Connecting);
+    call.cue_next = Some(now + CONNECTING_REPEAT);
+}
+
+fn mark_live(call: &mut Call) {
+    if call.status != Status::Connecting { return; }
+    call.status = Status::Live;
+    call.cue_next = None;
+    if let Some(cues) = &call.cues {
+        cues.clear();
+        cues.play(VoiceCue::Connected);
+    }
+}
+
 fn stop(call: &mut Call) {
+    call.cue_next = None;
+    if let Some(cues) = &call.cues { cues.clear(); }
     if let Some(client) = call.client.take() { client.close(); }
     if let Some(audio) = call.audio.take() { audio.stop(); }
 }
@@ -432,7 +476,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
-            Event::Connected => call.status = Status::Live,
+            Event::Connected => mark_live(&mut call),
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => { if let Some(audio) = &call.audio { audio.clear(); } call.user.clear(); call.speaking = true; }
@@ -455,6 +499,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         call.error = (!error.is_empty()).then_some(error);
         changed = true;
     } else {
+        poll_connecting_cue(&mut call, Instant::now());
         let current = instructions(s);
         if current != call.instructions {
             if let Some(client) = &call.client { client.send(Command::UpdateInstructions(current.clone())); }
@@ -530,7 +575,160 @@ pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum CueCall {
+        Play(VoiceCue),
+        Clear,
+    }
+
+    struct RecordingCues(Arc<Mutex<Vec<CueCall>>>);
+
+    impl CueSink for RecordingCues {
+        fn play(&self, cue: VoiceCue) {
+            self.0.lock().unwrap().push(CueCall::Play(cue));
+        }
+
+        fn clear(&self) {
+            self.0.lock().unwrap().push(CueCall::Clear);
+        }
+    }
+
+    struct Harness {
+        call: Call,
+        events: std::sync::mpsc::Sender<Event>,
+        audio: std::sync::mpsc::Sender<AudioEvent>,
+        log: Arc<Mutex<Vec<CueCall>>>,
+    }
+
+    impl Harness {
+        fn new(status: Status, client: Option<RealtimeClient>) -> Self {
+            let (event_tx, events) = channel();
+            let (audio_tx, audio_rx) = channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let cues: Box<dyn CueSink> = Box::new(RecordingCues(log.clone()));
+            Self {
+                call: Call {
+                    status, error: None, audio: None, audio_rx, client, events,
+                    cues: Some(cues), cue_next: None, muted: false,
+                    user: String::new(), speaking: false, assistant: String::new(), new_assistant: true,
+                    transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new(),
+                },
+                events: event_tx,
+                audio: audio_tx,
+                log,
+            }
+        }
+
+        fn log(&self) -> Vec<CueCall> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn install(self, s: &mut App) -> (std::sync::mpsc::Sender<Event>, std::sync::mpsc::Sender<AudioEvent>, Arc<Mutex<Vec<CueCall>>>) {
+            s.voice_call.call = Some(self.call);
+            (self.events, self.audio, self.log)
+        }
+    }
+
+    #[test]
+    fn connecting_cue_plays_and_repeats_until_live() {
+        let mut h = Harness::new(Status::Connecting, Some(RealtimeClient::stub()));
+        let start = Instant::now();
+        begin_connecting_cues(&mut h.call, start);
+        assert_eq!(h.log(), vec![CueCall::Play(VoiceCue::Connecting)]);
+        poll_connecting_cue(&mut h.call, start + CONNECTING_REPEAT - Duration::from_millis(1));
+        assert_eq!(h.log().len(), 1);
+        poll_connecting_cue(&mut h.call, start + CONNECTING_REPEAT);
+        assert_eq!(h.log(), vec![CueCall::Play(VoiceCue::Connecting), CueCall::Play(VoiceCue::Connecting)]);
+        let mut s = crate::testing::app_with(&[]);
+        let (events, _audio, log) = h.install(&mut s);
+        events.send(Event::Connected).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Live);
+        assert_eq!(call.cue_next, None);
+        assert_eq!(h_connected_count(&log.lock().unwrap()), 1);
+        assert_eq!(log.lock().unwrap().last(), Some(&CueCall::Play(VoiceCue::Connected)));
+        events.send(Event::Connected).unwrap();
+        poll(&mut s, &mut tx);
+        assert_eq!(h_connected_count(&log.lock().unwrap()), 1);
+        let before = log.lock().unwrap().len();
+        events.send(Event::SpeechStarted).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(!log.lock().unwrap()[before..].contains(&CueCall::Clear));
+        assert!(s.voice_call.call.as_ref().unwrap().speaking);
+        events.send(Event::Disconnected("bye".into())).unwrap();
+        poll(&mut s, &mut tx);
+        assert_eq!(h_connected_count(&log.lock().unwrap()), 1);
+        assert_eq!(log.lock().unwrap().last(), Some(&CueCall::Clear));
+        assert_eq!(s.voice_call.call.as_ref().unwrap().status, Status::Ended);
+    }
+
+    #[test]
+    fn failure_before_connect_never_plays_connected_cue() {
+        let h = Harness::new(Status::Connecting, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (events, _audio, log) = h.install(&mut s);
+        begin_connecting_cues(s.voice_call.call.as_mut().unwrap(), Instant::now());
+        events.send(Event::Error("boom".into())).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Error);
+        assert_eq!(call.error.as_deref(), Some("boom"));
+        assert!(call.client.is_none());
+        assert_eq!(call.cue_next, None);
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear]);
+        assert_eq!(h_connected_count(&entries), 0);
+    }
+
+    fn h_connected_count(entries: &[CueCall]) -> usize {
+        entries.iter().filter(|call| **call == CueCall::Play(VoiceCue::Connected)).count()
+    }
+
+    #[test]
+    fn ending_before_connect_stops_connecting_cue_without_connected_cue() {
+        let h = Harness::new(Status::Connecting, Some(RealtimeClient::stub()));
+        let mut s = crate::testing::app_with(&[]);
+        let (_events, _audio, log) = h.install(&mut s);
+        begin_connecting_cues(s.voice_call.call.as_mut().unwrap(), Instant::now());
+        end(&mut s, &mut Tx::default());
+        assert!(s.voice_call.call.is_none());
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![CueCall::Play(VoiceCue::Connecting), CueCall::Clear]);
+        assert_eq!(h_connected_count(&entries), 0);
+    }
+
+    #[test]
+    fn audio_failure_plays_no_cues() {
+        let mut s = crate::testing::app_with(&[]);
+        start_with_audio(&mut s, Settings::default(), &mut Tx::default(), || Err("No output audio device was found".into()));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.status, Status::Error);
+        assert!(call.cues.is_none());
+        assert!(call.cue_next.is_none());
+        assert_eq!(call.error.as_deref(), Some("No output audio device was found"));
+    }
+
+    #[test]
+    fn cues_without_audio_are_noops() {
+        let h = Harness::new(Status::Connecting, None);
+        let mut s = crate::testing::app_with(&[]);
+        let (_events, _audio, log) = h.install(&mut s);
+        let call = s.voice_call.call.as_mut().unwrap();
+        call.cues = None;
+        begin_connecting_cues(call, Instant::now());
+        assert_eq!(call.cue_next, None);
+        poll_connecting_cue(call, Instant::now() + CONNECTING_REPEAT);
+        mark_live(call);
+        assert_eq!(call.status, Status::Live);
+        assert!(log.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn settings_defaults_and_round_trip() {
@@ -643,7 +841,7 @@ mod tests {
         s.edit = TextEdit::new("keep my draft");
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
+        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, muted: false,
             user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new() };
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
@@ -662,7 +860,7 @@ mod tests {
         s.edit = TextEdit::new("keep my draft");
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
+        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, muted: false,
             user: String::new(), speaking: false, assistant: String::new(), new_assistant: true, transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new() };
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let id = s.active.as_deref().unwrap();
