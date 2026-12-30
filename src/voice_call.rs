@@ -157,7 +157,7 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
     start(s, settings, tx);
 }
 
-fn toggle(s: &mut App, tx: &mut Tx) {
+pub fn toggle(s: &mut App, tx: &mut Tx) {
     if s.voice_call.call.is_some() {
         end(s, tx);
         return;
@@ -569,6 +569,22 @@ mod tests {
         assert!(!error.contains("secret-value"));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn leader_shift_m_toggles_voice_call() {
+        let mut s = crate::testing::app();
+        let mut tx = Tx::default();
+        let (_, audio_rx) = channel();
+        let (_, events) = channel();
+        s.voice_call.call = Some(Call { status: Status::Ended, error: None, audio: None, audio_rx, client: None,
+            events, muted: false, user: String::new(), speaking: false, assistant: String::new(), new_assistant: true,
+            transcript_delta: Vec::new(), pending: Vec::new(), instructions: String::new() });
+        let leader = KeyEvent { key: Key::Text("a".into()), mods: rune::Mods { ctrl: true, cmd: rune::KeyPlatform::current() != rune::KeyPlatform::Mac, ..rune::Mods::NONE } };
+        assert!(crate::on_key_capture(&mut s, &leader, &mut tx));
+        let shift_m = KeyEvent { key: Key::Text("M".into()), mods: rune::Mods { shift: true, ..rune::Mods::NONE } };
+        assert!(crate::on_key_capture(&mut s, &shift_m, &mut tx));
+        assert!(s.voice_call.call.is_none());
     }
 
     #[test]

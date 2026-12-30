@@ -70,7 +70,8 @@ pub const ACTIONS: &[Action] = &[
     act(Global, "zoom-reset", &["mod+0"], "reset zoom"),
     act(Leader, "navigate", &["w"], "navigation mode"),
     act(Leader, "new-session", &["n"], "new session"),
-    act(Leader, "dictate", &["M"], "dictate (hold to talk)"),
+    act(Leader, "dictate", &["m"], "dictate (hold to talk)"),
+    act(Leader, "voice-call", &["M"], "toggle voice call"),
     act(Leader, "new-session-in-directory", &["C"], "new session in directory"),
     act(Leader, "tags", &["t"], "tags"),
     act(Leader, "task", &["G"], "select task"),
@@ -98,7 +99,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "sidebar", &["b b"], "toggle sidebar"),
     act(Leader, "tag-filter", &["b t"], "sidebar tag filter"),
     act(Leader, "connect", &["i"], "connect a provider"),
-    act(Leader, "mcp", &["m"], "MCP servers"),
+    act(Leader, "mcp", &["N"], "MCP servers"),
     act(Leader, "pair", &["p"], "pair a device"),
     act(Leader, "servers", &["o"], "servers"),
     act(Leader, "send-leader", &["ctrl+a"], "send the leader to the terminal"),
@@ -420,7 +421,10 @@ mod tests {
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("t", false)]), Walk::Done("tag-filter")));
         assert!(matches!(k.walk(Scope::Leader, &[text("b", false), text("z", false)]), Walk::Miss));
-        assert!(matches!(k.walk(Scope::Leader, &[text("M", true)]), Walk::Done("dictate")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("m", false)]), Walk::Done("dictate")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("M", true)]), Walk::Done("voice-call")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("n", false)]), Walk::Done("new-session")));
+        assert!(matches!(k.walk(Scope::Leader, &[text("N", true)]), Walk::Done("mcp")));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false)]), Walk::Prefix));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("r", false)]), Walk::Done("review")));
         assert!(matches!(k.walk(Scope::Leader, &[text("d", false), text("s", false)]), Walk::Done("steps")));

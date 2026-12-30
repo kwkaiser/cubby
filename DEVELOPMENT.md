@@ -156,7 +156,7 @@ patch when bumping the pinned revision.
   content matches show a snippet, and archived matches restore before opening. `ctrl+h` toggles
   whether archived sessions are searched (`toggle-archived` under `[keys.dialog]`). The action is
   `session-search` under `[keys.leader]`.
-- **MCPs**: OpenCode's MCPs dialog (`C-a m`, `mod+;` or `/mcp`) lists the MCP servers for the
+- **MCPs**: OpenCode's MCPs dialog (`C-a N`, `mod+;` or `/mcp`) lists the MCP servers for the
   active session's folder with their connection status, toggles them, signs in to OAuth servers,
   signs out stored credentials, and shows or copies connection errors. The shortcuts are the
   `mcp` action under `[keys.leader]` and `[keys.global]`. With a local OpenCode server, cubby loads
@@ -183,11 +183,12 @@ patch when bumping the pinned revision.
   warning indicator with its error as a tooltip; clicking the row or View error expands the error
   view without a pop-up toast.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
-- **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
+- **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a m`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
-- **Voice call**: the phone button starts a realtime voice conversation and delegates requests to
-  the current coding session. The first call prompts for an OpenAI API key and model; settings are
-  stored privately in `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls.
+- **Voice call**: the phone button or `C-a M` (`voice-call` under `[keys.leader]`) starts a realtime
+  voice conversation and delegates requests to the current coding session. The first call prompts
+  for an OpenAI API key and model; settings are stored privately in
+  `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls.
 
 ## Configuration
 

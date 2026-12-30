@@ -597,9 +597,22 @@ mod tests {
     #[test]
     fn shortcut_and_slash_command_are_registered() {
         let s = app();
-        assert_eq!(s.keys.label(Scope::Leader, "mcp"), "m");
+        assert_eq!(s.keys.label(Scope::Leader, "mcp"), "N");
         assert!(!s.keys.label(Scope::Global, "mcp").is_empty());
         assert!(s.builtin_slash_commands().iter().any(|c| c.id == "cubby.mcp" && c.name == "mcp"));
+    }
+
+    #[test]
+    fn leader_shift_n_opens_mcp_dialog() {
+        let mut s = app();
+        let mut tx = Tx::default();
+        testing::connect(&mut s, Server::new("http://127.0.0.1:1"));
+        let leader = KeyEvent { key: Key::Text("a".into()),
+            mods: Mods { ctrl: true, cmd: rune::KeyPlatform::current() != rune::KeyPlatform::Mac, ..Mods::NONE } };
+        let shift_n = KeyEvent { key: Key::Text("N".into()), mods: Mods { shift: true, ..Mods::NONE } };
+        assert!(press(&mut s, &leader, &mut tx));
+        assert!(press(&mut s, &shift_n, &mut tx));
+        assert!(s.mcp_modal_open());
     }
 
     #[test]
