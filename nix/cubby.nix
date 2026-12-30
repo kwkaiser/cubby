@@ -20,6 +20,7 @@
 , freetype
 , dbus
 , udev
+, alsa-lib
 , ghostty
 , opencode
 , gitHash ? "dev"
@@ -50,6 +51,7 @@ let
     freetype
     dbus
     udev
+    alsa-lib
   ];
 
   src = lib.fileset.toSource {

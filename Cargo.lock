@@ -307,8 +307,10 @@ dependencies = [
 name = "cubby"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "browser-policy",
  "cpal",
+ "net-trust",
  "opencode-feature-composer-input",
  "opencode-feature-connect",
  "opencode-feature-dictation",
@@ -333,6 +335,7 @@ dependencies = [
  "session-view",
  "sonora",
  "toml",
+ "tungstenite",
 ]
 
 [[package]]
@@ -3434,6 +3437,7 @@ dependencies = [
  "log",
  "rand",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",

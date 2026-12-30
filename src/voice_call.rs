@@ -340,6 +340,7 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
             let session = opencode_kit::client::session_id();
             s.write(Write::StartAs { session: session.clone(), directory: s.directory.clone(), prompt: prompt.clone() });
             s.transcripts.insert(session.clone(), Transcript::new(session.clone(), Vec::new()));
+            s.note_transcript_changed(&session);
             s.active = Some(session.clone());
             s.drafts.remove(crate::app::DRAFT_KEY);
             session

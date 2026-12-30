@@ -84,7 +84,7 @@ impl Playback {
     }
 
     fn push(&mut self, pcm: &[u8]) {
-        let mut input = Vec::with_capacity((pcm.len() + 1) / 2);
+        let mut input = Vec::with_capacity(pcm.len().div_ceil(2));
         let mut bytes = pcm.iter().copied();
         if let Some(first) = self.pending_byte.take() {
             if let Some(second) = bytes.next() {

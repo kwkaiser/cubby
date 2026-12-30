@@ -213,37 +213,38 @@ fn run_worker(
         close_socket(&mut socket);
         return Ok(CLOSED.into());
     }
-    ready(socket.write(Message::text(
-        session_update(model, instructions, tools).to_string(),
-    )))?;
+    let mut pending = Some(session_update(model, instructions, tools).to_string());
     let mut connected = false;
 
     while !closed.load(Ordering::Relaxed) {
         let writable = ready(socket.flush())?.is_some();
-        if !connected {
-            if !writable {
-                thread::sleep(POLL_INTERVAL);
-                continue;
-            }
-            if events.send(RealtimeEvent::Connected).is_err() {
-                break;
-            }
-            connected = true;
-        }
-
         let mut progressed = false;
-        if writable {
+        if writable && pending.is_none() {
             match commands.try_recv() {
                 Ok(command) => {
                     let Some(json) = command_json(command, model, tools) else {
                         break;
                     };
-                    ready(socket.write(Message::text(json.to_string())))?;
-                    progressed = true;
+                    pending = Some(json.to_string());
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => break,
             }
+        }
+        if let Some(text) = pending.take() {
+            match socket.write(Message::text(text.clone())) {
+                Ok(()) => progressed = true,
+                Err(WebSocketError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    pending = Some(text);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !connected && pending.is_none() {
+            if events.send(RealtimeEvent::Connected).is_err() {
+                break;
+            }
+            connected = true;
         }
 
         if let Some(message) = ready(socket.read())? {
