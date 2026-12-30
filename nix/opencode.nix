@@ -16,5 +16,5 @@ in
 assert lib.assertMsg (opencode.rev == rev)
   "the opencode flake input (${opencode.rev}) does not match the revision pinned in Cargo.toml (${rev})";
 package.overrideAttrs (old: {
-  patches = (old.patches or [ ]) ++ [ ./cubby-prompts.patch ];
+  patches = (old.patches or [ ]) ++ [ ./cubby-prompts.patch ./cubby-session-tags.patch ];
 })
