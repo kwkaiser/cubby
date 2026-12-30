@@ -531,6 +531,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "tag-filter" => s.toggle_filter(tx),
         "connect" => s.open_connect(None, tx),
         "mcp" => s.toggle_mcp_dialog(tx),
+        "voice-call" => crate::voice_call::toggle(s, tx),
         "rename-tab" => s.open_rename(tx),
         "help" => s.toggle_help(tx),
         tab => {
