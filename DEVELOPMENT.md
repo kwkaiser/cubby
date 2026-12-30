@@ -315,6 +315,33 @@ types when it loads a script, so there is no build step, but `cargo build` does 
 `tsc` as well. cubby's additions to the plugin contract are declared in `plugins/types/cubby.d.ts`.
 `enum`, `namespace` and constructor parameter properties are not supported.
 
+## Releasing
+
+1. Set `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and merge to `main`.
+2. Tag that commit `v<version>` (`v1.2.3` or `v1.2.3-rc.1`) and push the tag.
+3. Publish a release for the tag in Gitea, or run the `release` workflow from the Actions tab with the
+   tag as `version`, which creates the release if there is none.
+
+The workflow (`.gitea/workflows/release.yaml`) fails unless the tag matches `Cargo.toml`, then builds
+the x86_64 Linux package and attaches a tarball and its SHA-256 checksum. Running it again for the same
+tag replaces those two files and leaves the title and notes alone. Publishing a saved draft whose tag
+already exists does not start it; run it by hand for that.
+
+A Nix-built cubby only runs with its dependencies at their `/nix/store` paths, so the tarball holds
+the whole closure as a local binary cache, and installing it needs Nix with flakes enabled:
+
+```sh
+sha256sum -c cubby-v1.2.3-x86_64-linux.tar.sha256
+tar -xf cubby-v1.2.3-x86_64-linux.tar
+cd cubby-v1.2.3-x86_64-linux
+sudo nix copy --no-check-sigs --from "file://$PWD/store" "$(cat store-path)"
+nix profile install "$(cat store-path)"
+```
+
+The closure is unsigned, hence `--no-check-sigs`. There is no build for machines without Nix. Outside
+NixOS, Nix's graphics libraries usually cannot find the distribution's GPU drivers, so expect to need a
+wrapper such as nixGL; this has not been tried. On NixOS the flake is the simpler way to install.
+
 ## Open directions
 
 - Linux and Windows builds have not been run yet.
