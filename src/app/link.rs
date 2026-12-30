@@ -165,5 +165,8 @@ pub fn poll_catalog(s: &mut App) -> bool {
     if let Some(raw) = &c.agents {
         s.pickers.load_agents_str(data_slice(raw));
     }
+    if c.models.is_some() {
+        crate::default_model::catalog_landed(s);
+    }
     true
 }

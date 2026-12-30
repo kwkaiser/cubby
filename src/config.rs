@@ -57,6 +57,7 @@ pub struct Config {
     pub keys: crate::keymap::Overrides,
     pub auto_tags: AutoTags,
     pub mcp_profile: Option<String>,
+    pub default_model: Option<String>,
 }
 
 impl Default for Config {
@@ -82,6 +83,7 @@ impl Default for Config {
             keys: Default::default(),
             auto_tags: AutoTags::default(),
             mcp_profile: None,
+            default_model: None,
         }
     }
 }

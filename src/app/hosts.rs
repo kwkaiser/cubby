@@ -282,7 +282,10 @@ impl PickerHost for App {
         })
     }
     fn picker_fallback_model(&self) -> Option<opencode_kit::model::ModelRef> {
-        self.pickers.fallback_model()
+        crate::default_model::preferred(self).or_else(|| self.pickers.fallback_model())
+    }
+    fn with_inherited(&self, pick: Selection) -> Selection {
+        crate::default_model::with_variant(self, pick)
     }
     fn picker_model_actions(&self) -> Vec<opencode_pickers::ModelAction> {
         crate::connect::picker_actions()

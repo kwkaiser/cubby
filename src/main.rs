@@ -4,6 +4,7 @@ mod autotag;
 mod bridge;
 mod config;
 mod connect;
+mod default_model;
 mod diagrams;
 mod dictation;
 mod dock;
@@ -97,6 +98,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= dictation::poll(s, now, tx);
     changed |= voice_call::poll(s, tx);
     changed |= settings::poll(s);
+    changed |= default_model::poll(s);
     let held = session_view::jump::held(s);
     changed |= s.arrivals.poll(&s.knobs, now, tx, held.as_ref());
     changed |= s.view.media.poll();

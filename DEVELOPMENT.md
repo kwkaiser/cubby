@@ -94,8 +94,25 @@ The opencode server built by cubby's flake also patches the server's system prom
 Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Refresh the
 patch when bumping the pinned revision.
 
+`nix/cubby-default-model.patch`, applied after it, adds `experimental.cubby_default_model` to
+OpenCode's config and to `PATCH /api/experimental/config`, and makes the `session.create` tool use
+it (see Default model). It carries its own test in `packages/core/test/tool-cross-session.test.ts`.
+Refresh it with the other patch.
+
 ## What cubby adds
 
+- **Default model**: `default_model` in `config.toml`, or the Default model section in Settings,
+  sets the model new top-level sessions start on: composer drafts, voice requests that start a
+  session, and `session.create` calls that name no model. The Settings choice wins over
+  `config.toml` and is saved in `~/.local/state/cubby/default_model.toml`; "From cubby's config"
+  drops it, and "Automatic" means no default, even if `config.toml` has one. A model named
+  explicitly or picked in the composer wins, then the agent's own model, then this default, then
+  what would have happened without it. Existing sessions keep their model. A default the server
+  doesn't offer raises a notice and is skipped. So that `session.create` can use it, cubby writes
+  the value to `experimental.cubby_default_model` in the server's global OpenCode config
+  (`~/.config/opencode/opencode.jsonc`) on connect and on change. It never touches `model`, which
+  other OpenCode clients read, and does not write to paired remote servers. A server built without
+  the patch is left alone and cubby says so; restart it with cubby's build.
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
   forks as their own entries; subagents are not nested under a parent row. Server lineage
   (`parent` for subagents and `fork_source` for forks) appears above the transcript as clickable
@@ -195,7 +212,7 @@ patch when bumping the pinned revision.
   delegation it can't send another until you speak again. The first call prompts
   for an OpenAI API key and model; settings are stored privately in
   `~/.local/state/cubby/voice.toml`. The call card provides mute and end controls. The Settings
-  button opens a full-page settings view with Voice and Tagging sections; Tagging chooses the
+  button opens a full-page settings view with Voice, Tagging and Default model sections; Tagging chooses the
   tagging provider and model from the models the current OpenCode server offers. Amazon Bedrock's
   Nova Sonic models skip OpenCode: `src/voice_bedrock.rs` opens Bedrock's bidirectional stream with
   the AWS SDK and the usual AWS credentials (environment, `~/.aws` profile, SSO). Settings can pin a
@@ -278,6 +295,8 @@ its defaults. `nav` actions work on the flat session list; `picker` binds tag ed
 binds the sidebar tag filter, and `find` binds the in-session find bar.
 
 ```toml
+default_model = "amazon-bedrock/us.anthropic.claude-sonnet-5-5#high" # "#variant" is optional
+
 [keys.global]
 leader = "ctrl+b"
 
@@ -313,6 +332,7 @@ programs.cubby = {
     url = "https://mcp.notion.com/mcp";
   };
   mcpProfile = "work";
+  defaultModel = "amazon-bedrock/us.anthropic.claude-sonnet-5-5";
   dictation = {
     enable = true;
     model = "parakeet_unified_en";
