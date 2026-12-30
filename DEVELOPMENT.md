@@ -172,7 +172,10 @@ they can be compared with upstream; cubby's own scripts are TypeScript.
   records a persistent override in `~/.local/state/cubby/mcp.toml`; matching global, profile or
   `.mcp.json` servers stay disabled until toggled back on. Servers that need OAuth sign-in also
   have an off switch beside Sign in, so they can be disabled without authenticating; disabled
-  servers show the regular off switch without the sign-in prompt.
+  servers show the regular off switch without the sign-in prompt. While Cubby is still discovering
+  or syncing the server list, the dialog shows a spinner. A server that fails to connect shows a
+  warning indicator with its error as a tooltip; clicking the row or View error expands the error
+  view without a pop-up toast.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a M`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.

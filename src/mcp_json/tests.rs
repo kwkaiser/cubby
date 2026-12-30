@@ -399,6 +399,22 @@ fn active_profile_prefers_selected_then_declared_then_first() {
 }
 
 #[test]
+fn discovering_follows_initial_scan_and_in_flight_apply() {
+    let mut state = State { live: true, ..State::default() };
+    assert!(state.discovering("/tmp"));
+    state.discovered.insert("/tmp".into());
+    assert!(!state.discovering("/tmp"));
+    state.in_flight.insert("/tmp".into());
+    assert!(state.discovering("/tmp"));
+    state.in_flight.clear();
+    state.profile_due = Some(1.0);
+    assert!(state.discovering("/tmp"));
+    state.profile_due = None;
+    state.live = false;
+    assert!(!state.discovering("/tmp"));
+}
+
+#[test]
 fn loads_global_servers_with_repo_overrides() {
     let root = temp_dir("global");
     let repo = root.join("repo");
