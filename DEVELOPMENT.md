@@ -94,6 +94,15 @@ The opencode server built by cubby's flake also patches the server's system prom
 Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Refresh the
 patch when bumping the pinned revision.
 
+A second patch, `nix/cubby-session-lookup.patch`, gives every local session
+`opencode.session.list`, `search` and `read`, so an agent can find an earlier session the user
+refers to and prompt it instead of starting over. They cover all projects, read tags from
+`metadata["cubby.tags"]`, and include a test
+(`packages/core/test/tool-session-lookup.test.ts`, run with `bun test` there). `search` always
+matches titles, tags and directories, but scans only the newest 50,000 messages for text and says
+so with `partial`. They replace upstream's `search` and `read` when its `sqlite_fts` flag is on.
+`busy` covers only work run by the server answering the call.
+
 ## What cubby adds
 
 - **Shallow sidebar and lineage**: the sidebar is a flat list of top-level sessions, including
