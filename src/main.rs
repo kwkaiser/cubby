@@ -42,6 +42,7 @@ mod view;
 mod voice;
 mod voice_audio;
 mod voice_call;
+mod voice_options;
 mod voice_realtime;
 mod workspace;
 

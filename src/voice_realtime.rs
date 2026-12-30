@@ -18,6 +18,8 @@ use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WebSocketError, HandshakeError, Message, WebSocket};
 
+use crate::voice_options::DEFAULT_VOICE;
+
 const HOST: &str = "api.openai.com";
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -73,6 +75,7 @@ impl RealtimeClient {
     pub fn connect(
         api_key: String,
         model: String,
+        voice: String,
         instructions: String,
         tools: Vec<ToolDef>,
         events: Sender<RealtimeEvent>,
@@ -87,6 +90,7 @@ impl RealtimeClient {
                 let result = run_worker(
                     &api_key,
                     &model,
+                    &voice,
                     &instructions,
                     &tools,
                     receiver,
@@ -200,6 +204,7 @@ fn open_socket(
 fn run_worker(
     api_key: &str,
     model: &str,
+    voice: &str,
     instructions: &str,
     tools: &[ToolDef],
     commands: Receiver<RealtimeCommand>,
@@ -213,7 +218,7 @@ fn run_worker(
         close_socket(&mut socket);
         return Ok(CLOSED.into());
     }
-    let mut pending = Some(session_update(model, instructions, tools).to_string());
+    let mut pending = Some(session_update(model, voice, instructions, tools).to_string());
     let mut connected = false;
 
     while !closed.load(Ordering::Relaxed) {
@@ -222,7 +227,7 @@ fn run_worker(
         if writable && pending.is_none() {
             match commands.try_recv() {
                 Ok(command) => {
-                    let Some(json) = command_json(command, model, tools) else {
+                    let Some(json) = command_json(command, model, voice, tools) else {
                         break;
                     };
                     pending = Some(json.to_string());
@@ -326,7 +331,8 @@ fn encode_model(model: &str) -> String {
     encoded
 }
 
-fn session_update(model: &str, instructions: &str, tools: &[ToolDef]) -> Value {
+fn session_update(model: &str, voice: &str, instructions: &str, tools: &[ToolDef]) -> Value {
+    let voice = if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() };
     let tools: Vec<_> = tools
         .iter()
         .map(|tool| {
@@ -359,15 +365,15 @@ fn session_update(model: &str, instructions: &str, tools: &[ToolDef]) -> Value {
                         "interrupt_response": true,
                     },
                 },
-                "output": {"voice": "alloy", "format": format},
+                "output": {"voice": voice, "format": format},
             },
         },
     })
 }
 
-fn command_json(command: RealtimeCommand, model: &str, tools: &[ToolDef]) -> Option<Value> {
+fn command_json(command: RealtimeCommand, model: &str, voice: &str, tools: &[ToolDef]) -> Option<Value> {
     Some(match command {
-        RealtimeCommand::UpdateInstructions(text) => session_update(model, &text, tools),
+        RealtimeCommand::UpdateInstructions(text) => session_update(model, voice, &text, tools),
         RealtimeCommand::AppendAudio(bytes) => json!({
             "type": "input_audio_buffer.append",
             "audio": STANDARD.encode(bytes),
@@ -467,7 +473,7 @@ mod tests {
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}}),
         }];
         assert_eq!(
-            session_update("gpt-realtime", "Say hello", &tools),
+            session_update("gpt-realtime", "alloy", "Say hello", &tools),
             json!({
                 "type": "session.update",
                 "session": {
@@ -502,10 +508,38 @@ mod tests {
             command_json(
                 RealtimeCommand::UpdateInstructions("New instructions".into()),
                 "gpt-realtime",
+                "alloy",
                 &tools
             ),
-            Some(session_update("gpt-realtime", "New instructions", &tools))
+            Some(session_update(
+                "gpt-realtime",
+                "alloy",
+                "New instructions",
+                &tools
+            ))
         );
+    }
+
+    #[test]
+    fn session_config_uses_selected_model_and_voice_with_default_fallback() {
+        let selected = session_update("gpt-realtime-mini", "verse", "Say hello", &[]);
+        assert_eq!(selected["session"]["model"], "gpt-realtime-mini");
+        assert_eq!(selected["session"]["audio"]["output"]["voice"], "verse");
+
+        let updated = command_json(
+            RealtimeCommand::UpdateInstructions("New instructions".into()),
+            "gpt-realtime-mini",
+            "verse",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(updated["session"]["model"], "gpt-realtime-mini");
+        assert_eq!(updated["session"]["audio"]["output"]["voice"], "verse");
+
+        for voice in ["", "   "] {
+            let fallback = session_update("gpt-realtime-2.1", voice, "Say hello", &[]);
+            assert_eq!(fallback["session"]["audio"]["output"]["voice"], "alloy");
+        }
     }
 
     #[test]
@@ -543,7 +577,7 @@ mod tests {
             (RealtimeCommand::Close, None),
         ];
         for (command, wire) in cases {
-            assert_eq!(command_json(command, "gpt-realtime", &[]), wire);
+            assert_eq!(command_json(command, "gpt-realtime", "alloy", &[]), wire);
         }
     }
 
