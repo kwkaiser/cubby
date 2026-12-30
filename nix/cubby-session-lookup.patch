@@ -1,0 +1,842 @@
+diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
+index 4c77891e..2c485319 100644
+--- a/packages/core/src/plugin/internal.ts
++++ b/packages/core/src/plugin/internal.ts
+@@ -98,6 +98,7 @@ import { CrossSessionTools } from "../tool/plugin/cross-session.js"
+ import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
+ import { CancelTool } from "../tool/plugin/cancel.js"
+ import { SessionSearchTools } from "../tool/plugin/session-search.js"
++import { SessionLookupTools } from "../tool/plugin/session-lookup.js"
+ import { ShellTool } from "../tool/plugin/shell.js"
+ import { SkillTool } from "../tool/plugin/skill.js"
+ import { SubagentTool } from "../tool/plugin/subagent.js"
+@@ -266,6 +267,7 @@ const pre = [
+   CrossSessionTools.Plugin,
+   SessionInterruptTool.Plugin,
+   SessionSearchTools.Plugin,
++  SessionLookupTools.Plugin,
+   ShellTool.Plugin,
+   SkillTool.Plugin,
+   SubagentTool.Plugin,
+diff --git a/packages/core/src/tool/plugin/session-lookup.ts b/packages/core/src/tool/plugin/session-lookup.ts
+new file mode 100644
+index 00000000..a1de3333
+--- /dev/null
++++ b/packages/core/src/tool/plugin/session-lookup.ts
+@@ -0,0 +1,561 @@
++export * as SessionLookupTools from "./session-lookup.js"
++
++import { SystemPart, ToolFailure } from "@opencode/ai/effect"
++import type { Context } from "@opencode/plugin/effect/plugin"
++import type { SessionHooks } from "@opencode/plugin/effect/session"
++import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql, type SQL } from "drizzle-orm"
++import { DateTime, Effect, Schema } from "effect"
++import { Database } from "../../database/database.js"
++import { Environment } from "../../environment/index.js"
++import { FileAccess } from "../../file-access.js"
++import { Session } from "../../session.js"
++import { SessionHistory } from "../../session/history.js"
++import { SessionMessage } from "../../session/message.js"
++import { SessionMessageTable, SessionTable } from "../../session/sql.js"
++import { toolFailure } from "../runtime.js"
++
++export const tagsKey = "cubby.tags"
++export const scanLimit = 50_000
++
++const tagsPath = `$."${tagsKey}"`
++const maxTerms = 8
++const maxMessageText = 4_000
++const maxPageText = 20_000
++const maxToolCalls = 15
++const toolInputLength = 100
++const snippetContext = 120
++
++const stopwords = new Set([
++  ..."a an the and or of to in on for with about that this it one is was we i my our me".split(" "),
++  ..."session chat conversation thread where which what".split(" "),
++])
++
++const Limit = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
++const Offset = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
++
++const Filters = {
++  directory: Schema.optionalKey(Schema.String).annotate({
++    description: "Only sessions in this directory or below. Relative to this session's directory, supports ~.",
++  }),
++  tag: Schema.optionalKey(Schema.String).annotate({ description: "Only sessions with this tag." }),
++  offset: Schema.optionalKey(Offset),
++}
++
++const Archived = Schema.optionalKey(Schema.Literals(["exclude", "include", "only"]))
++
++export const ListInput = Schema.Struct({
++  ...Filters,
++  archived: Archived.annotate({ description: 'Default "exclude".' }),
++  busy: Schema.optionalKey(Schema.Boolean).annotate({ description: "Only sessions that are, or are not, working." }),
++  limit: Schema.optionalKey(Limit).annotate({ description: "Default 20, at most 50." }),
++})
++
++export const SearchInput = Schema.Struct({
++  query: Schema.String.annotate({
++    description: 'Words or "quoted phrases" describing the session. Any may match; more matches rank higher.',
++  }),
++  ...Filters,
++  archived: Archived.annotate({ description: 'Default "include".' }),
++  subagents: Schema.optionalKey(Schema.Boolean).annotate({ description: "Also search subagent sessions." }),
++  limit: Schema.optionalKey(Limit).annotate({ description: "Default 10, at most 25." }),
++})
++
++export const ReadInput = Schema.Struct({
++  sessionID: Session.ID,
++  before: Schema.optionalKey(SessionMessage.ID).annotate({ description: "Read older messages: pass `older`." }),
++  after: Schema.optionalKey(SessionMessage.ID).annotate({ description: "Read newer messages: pass `newer`." }),
++  limit: Schema.optionalKey(Limit).annotate({ description: "Messages per page. Default 10, at most 30." }),
++})
++
++const Entry = Schema.Struct({
++  sessionID: Session.ID,
++  title: Schema.String,
++  directory: Schema.String,
++  model: Schema.optionalKey(Schema.String),
++  created: Schema.String,
++  updated: Schema.String,
++  archived: Schema.Boolean,
++  busy: Schema.Boolean,
++  tags: Schema.Array(Schema.String),
++  current: Schema.Boolean.annotate({ description: "True for the session making this call." }),
++  parentID: Schema.optionalKey(Session.ID),
++})
++
++const Next = Schema.NullOr(Schema.Int).annotate({ description: "Offset of the next page, or null on the last page." })
++
++export const ListOutput = Schema.Struct({ next: Next, sessions: Schema.Array(Entry) })
++
++export const SearchOutput = Schema.Struct({
++  next: Next,
++  partial: Schema.Boolean.annotate({
++    description: "True when the oldest message text was not scanned. Titles, tags and directories always are.",
++  }),
++  sessions: Schema.Array(
++    Schema.Struct({
++      ...Entry.fields,
++      matched: Schema.Array(Schema.Literals(["title", "tag", "directory", "text"])),
++      snippet: Schema.optionalKey(Schema.String),
++    }),
++  ),
++})
++
++const Message = Schema.Struct({
++  messageID: SessionMessage.ID,
++  role: Schema.Literals(["user", "assistant"]),
++  time: Schema.String,
++  text: Schema.optionalKey(Schema.String),
++  tools: Schema.optionalKey(Schema.Array(Schema.String)),
++})
++type Message = typeof Message.Type
++
++export const ReadOutput = Schema.Struct({
++  session: Entry,
++  older: Schema.optionalKey(SessionMessage.ID),
++  newer: Schema.optionalKey(SessionMessage.ID),
++  messages: Schema.Array(Message).annotate({ description: "Oldest first." }),
++})
++
++type Row = typeof SessionTable.$inferSelect
++
++type Scope = {
++  readonly directory?: string
++  readonly tag?: string
++  readonly archived: "exclude" | "include" | "only"
++  readonly subagents: boolean
++}
++
++export const Plugin = {
++  id: "opencode.tool.session-lookup",
++  effect: Effect.fn("SessionLookupTools.Plugin")(function* (ctx: Context) {
++    const sessions = yield* Session.Service
++    const environment = yield* Environment.Service
++    const db = (yield* Database.Service).db
++
++    const guidance = (event: SessionHooks["context"]) =>
++      Effect.sync(() => {
++        if (!environment.local) return
++        const name =
++          "execute" in event.tools
++            ? (tool: string) => `tools.opencode.session.${tool}`
++            : "opencode_session_search" in event.tools
++              ? (tool: string) => `opencode_session_${tool}`
++              : undefined
++        if (!name) return
++        event.system.push(
++          SystemPart.make(
++            `When the user refers to an earlier or another session, even by a loose or spoken description, look it up with \`${name("search")}\` or \`${name("list")}\` and check it with \`${name("read")}\` instead of guessing. To continue its work, send that session the request with \`${name("prompt")}\` rather than starting a duplicate. The result marked current is this session.`,
++          ),
++        )
++      })
++    yield* ctx.session.hook("context", guidance)
++    yield* ctx.session.hook("compaction", guidance)
++    yield* ctx.session.hook("generate", guidance)
++
++    const entry = (row: Row, caller: Session.ID, active: ReadonlySet<Session.ID>) => ({
++      sessionID: row.id,
++      title: row.title || "(untitled)",
++      directory: row.directory,
++      ...(row.model
++        ? {
++            model: `${row.model.providerID}/${row.model.id}${row.model.variant && row.model.variant !== "default" ? `#${row.model.variant}` : ""}`,
++          }
++        : {}),
++      created: formatTime(row.time_created),
++      updated: formatTime(row.time_updated),
++      archived: row.time_archived !== null,
++      busy: active.has(row.id),
++      tags: tagsOf(row.metadata),
++      current: row.id === caller,
++      ...(row.parent_id ? { parentID: row.parent_id } : {}),
++    })
++
++    const directoryOf = (caller: Session.ID, directory: string | undefined) =>
++      Effect.gen(function* () {
++        if (!directory?.trim()) return undefined
++        const session = yield* sessions.get(caller)
++        const resolved = FileAccess.resolvePath(session.location.directory, directory.trim())
++        return resolved.replaceAll("\\", "/").replace(/\/+$/, "") || "/"
++      })
++
++    const list = Effect.fnUntraced(function* (caller: Session.ID, input: typeof ListInput.Type) {
++      const limit = Math.min(input.limit ?? 20, 50)
++      const offset = input.offset ?? 0
++      const active = yield* sessions.active
++      const conditions = scopeConditions({
++        directory: yield* directoryOf(caller, input.directory),
++        tag: input.tag,
++        archived: input.archived ?? "exclude",
++        subagents: false,
++      })
++      if (input.busy !== undefined) {
++        const running = sql`${SessionTable.id} IN (SELECT value FROM json_each(${JSON.stringify([...active])}))`
++        conditions.push(input.busy ? running : sql`NOT (${running})`)
++      }
++      const rows = yield* db
++        .select()
++        .from(SessionTable)
++        .where(and(...conditions))
++        .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
++        .limit(limit + 1)
++        .offset(offset)
++        .all()
++        .pipe(Effect.orDie)
++      return {
++        next: rows.length > limit ? offset + limit : null,
++        sessions: rows.slice(0, limit).map((row) => entry(row, caller, active)),
++      }
++    })
++
++    const snippet = Effect.fnUntraced(function* (messageID: string, terms: ReadonlyArray<string>) {
++      const texts = yield* db
++        .all<{ text: string | null }>(
++          sql`
++            SELECT json_extract(data, '$.text') AS text FROM session_message
++            WHERE id = ${messageID} AND type = 'user' AND json_valid(data)
++            UNION ALL
++            SELECT json_extract(p.data, '$.text') FROM session_part AS p
++            WHERE p.message_id = ${messageID} AND p.type = 'text' AND json_valid(p.data)
++            UNION ALL
++            SELECT json_extract(c.value, '$.text')
++            FROM session_message AS m, json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END, '$.content') AS c
++            WHERE m.id = ${messageID} AND m.type = 'assistant' AND json_extract(c.value, '$.type') = 'text'
++          `,
++        )
++        .pipe(Effect.orDie)
++      for (const { text } of texts) {
++        if (!text) continue
++        const lower = text.toLowerCase()
++        const found = terms.map((term) => lower.indexOf(term)).filter((at) => at >= 0)
++        if (found.length === 0) continue
++        const at = Math.min(...found)
++        const start = Math.max(0, at - snippetContext)
++        const end = Math.min(text.length, at + snippetContext)
++        const body = text.slice(start, end).replace(/\s+/g, " ").trim()
++        return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`
++      }
++      return undefined
++    })
++
++    const search = Effect.fnUntraced(function* (caller: Session.ID, input: typeof SearchInput.Type) {
++      const terms = parseTerms(input.query)
++      if (terms.length === 0)
++        return yield* new ToolFailure({ message: "Search needs at least one word. Use list for recent sessions." })
++      const limit = Math.min(input.limit ?? 10, 25)
++      const offset = input.offset ?? 0
++      const conditions = scopeConditions({
++        directory: yield* directoryOf(caller, input.directory),
++        tag: input.tag,
++        archived: input.archived ?? "include",
++        subagents: input.subagents ?? false,
++      })
++      const where = conditions.length > 0 ? sql`WHERE ${and(...conditions)}` : sql``
++      const eligible = sql`
++        SELECT m.id AS id FROM session_message AS m
++        WHERE m.type IN ('user', 'assistant')
++          AND EXISTS (SELECT 1 FROM session_v2 WHERE ${and(sql`session_v2.id = m.session_id`, ...conditions)})
++        ORDER BY m.time_created DESC, m.id DESC
++      `
++      const contains = (value: SQL, term: string) =>
++        sql`coalesce(${value} LIKE ${`%${term.replace(/[\\%_]/g, "\\$&")}%`} ESCAPE '\\', 0)`
++      const column = (name: string) => sql.raw(name)
++      const sum = (value: (term: string, index: number) => SQL) => sql.join(terms.map(value), sql` + `)
++      const inText = (index: number) => column(`coalesce(h.t${index}, 0)`)
++      const rows = yield* db
++        .all<{
++          id: Session.ID
++          hit: string | null
++          title_count: number
++          tag_count: number
++          directory_count: number
++          text_count: number
++        }>(
++          sql`
++            WITH recent AS MATERIALIZED (${eligible} LIMIT ${scanLimit}),
++            texts AS (
++              SELECT m.id AS message_id, m.session_id AS session_id, json_extract(m.data, '$.text') AS text
++              FROM recent CROSS JOIN session_message AS m ON m.id = recent.id
++              WHERE m.type = 'user' AND json_valid(m.data)
++              UNION ALL
++              SELECT m.id, m.session_id, json_extract(p.data, '$.text')
++              FROM recent CROSS JOIN session_message AS m ON m.id = recent.id
++              CROSS JOIN session_part AS p ON p.message_id = m.id
++              WHERE m.type = 'assistant' AND p.type = 'text' AND json_valid(p.data)
++              UNION ALL
++              SELECT m.id, m.session_id, json_extract(c.value, '$.text')
++              FROM recent CROSS JOIN session_message AS m ON m.id = recent.id
++              CROSS JOIN json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END, '$.content') AS c
++              WHERE m.type = 'assistant' AND json_extract(c.value, '$.type') = 'text'
++            ),
++            hits AS (
++              SELECT session_id,
++                max(CASE WHEN ${sql.join(
++                  terms.map((term) => contains(column("text"), term)),
++                  sql` OR `,
++                )} THEN message_id END) AS hit,
++                ${sql.join(
++                  terms.map((term, index) => sql`max(${contains(column("text"), term)}) AS ${column(`t${index}`)}`),
++                  sql`, `,
++                )}
++              FROM texts GROUP BY session_id
++            ),
++            candidate AS (
++              SELECT id, title, directory, time_updated,
++                (SELECT group_concat(value, char(10)) FROM json_each(${tagArray}) WHERE type = 'text') AS tags
++              FROM session_v2 ${where}
++            ),
++            scored AS (
++              SELECT c.id AS id, c.time_updated AS time_updated, h.hit AS hit,
++                ${sum((term) => contains(column("c.title"), term))} AS title_count,
++                ${sum((term) => contains(column("c.tags"), term))} AS tag_count,
++                ${sum((term) => contains(column("c.directory"), term))} AS directory_count,
++                ${sum((_, index) => inText(index))} AS text_count,
++                ${sum(
++                  (term, index) =>
++                    sql`max(${contains(column("c.title"), term)}, ${contains(column("c.tags"), term)}, ${contains(column("c.directory"), term)}, ${inText(index)})`,
++                )} AS coverage
++              FROM candidate AS c LEFT JOIN hits AS h ON h.session_id = c.id
++            )
++            SELECT id, hit, title_count, tag_count, directory_count, text_count FROM scored
++            WHERE coverage > 0
++            ORDER BY id = ${caller}, coverage DESC, title_count DESC, tag_count + directory_count DESC,
++              time_updated DESC, id DESC
++            LIMIT ${limit + 1} OFFSET ${offset}
++          `,
++        )
++        .pipe(Effect.orDie)
++      const page = rows.slice(0, limit)
++      const unscanned = yield* db.all(sql`${eligible} LIMIT 1 OFFSET ${scanLimit}`).pipe(Effect.orDie)
++      const found =
++        page.length === 0
++          ? []
++          : yield* db
++              .select()
++              .from(SessionTable)
++              .where(
++                inArray(
++                  SessionTable.id,
++                  page.map((row) => row.id),
++                ),
++              )
++              .all()
++              .pipe(Effect.orDie)
++      const byID = new Map(found.map((row) => [row.id, row]))
++      const active = yield* sessions.active
++      const results = yield* Effect.forEach(page, (match) =>
++        Effect.gen(function* () {
++          const row = byID.get(match.id)
++          if (!row) return []
++          const excerpt = match.hit ? yield* snippet(match.hit, terms) : undefined
++          return [
++            {
++              ...entry(row, caller, active),
++              matched: [
++                ...(match.title_count > 0 ? (["title"] as const) : []),
++                ...(match.tag_count > 0 ? (["tag"] as const) : []),
++                ...(match.directory_count > 0 ? (["directory"] as const) : []),
++                ...(match.text_count > 0 ? (["text"] as const) : []),
++              ],
++              ...(excerpt ? { snippet: excerpt } : {}),
++            },
++          ]
++        }),
++      )
++      return {
++        next: rows.length > limit ? offset + limit : null,
++        partial: unscanned.length > 0,
++        sessions: results.flat(),
++      }
++    })
++
++    const read = Effect.fnUntraced(function* (caller: Session.ID, input: typeof ReadInput.Type) {
++      if (input.before && input.after) return yield* new ToolFailure({ message: "Pass before or after, not both." })
++      const row = yield* db
++        .select()
++        .from(SessionTable)
++        .where(eq(SessionTable.id, input.sessionID))
++        .get()
++        .pipe(Effect.orDie)
++      if (!row) return yield* new ToolFailure({ message: `Session not found: ${input.sessionID}` })
++      const limit = Math.min(input.limit ?? 10, 30)
++      const cursor = input.before ?? input.after
++      const anchor = cursor
++        ? yield* db
++            .select({ seq: SessionMessageTable.seq })
++            .from(SessionMessageTable)
++            .where(and(eq(SessionMessageTable.session_id, row.id), eq(SessionMessageTable.id, cursor)))
++            .get()
++            .pipe(Effect.orDie)
++        : undefined
++      if (cursor && !anchor)
++        return yield* new ToolFailure({ message: `Message ${cursor} is not in session ${row.id}.` })
++      const forward = input.after !== undefined
++      const rows = yield* db
++        .select()
++        .from(SessionMessageTable)
++        .where(
++          and(
++            eq(SessionMessageTable.session_id, row.id),
++            inArray(SessionMessageTable.type, ["user", "assistant"]),
++            anchor ? (forward ? gt : lt)(SessionMessageTable.seq, anchor.seq) : undefined,
++          ),
++        )
++        .orderBy(forward ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
++        .limit(limit + 1)
++        .all()
++        .pipe(Effect.orDie)
++      const window = rows.slice(0, limit)
++      const decoded = yield* Effect.forEach(window, (message) =>
++        SessionHistory.decodeMessageRowsWithRefs(db, [message]).pipe(
++          Effect.map(([value]) => (value ? formatMessage(message, value) : undefined)),
++          Effect.orElseSucceed(() => undefined),
++        ),
++      )
++      const messages: Message[] = []
++      let size = 0
++      let consumed = 0
++      for (const message of decoded) {
++        const length = message ? JSON.stringify(message).length : 0
++        if (messages.length > 0 && size + length > maxPageText) break
++        consumed++
++        if (!message) continue
++        size += length
++        messages.push(message)
++      }
++      if (!forward) messages.reverse()
++      const taken = window.slice(0, consumed)
++      const first = forward ? taken[0] : taken.at(-1)
++      const last = forward ? taken.at(-1) : taken[0]
++      const more = rows.length > consumed
++      const older = forward || more ? first?.id : undefined
++      const newer = forward ? (more ? last?.id : undefined) : input.before ? last?.id : undefined
++      return {
++        session: entry(row, caller, yield* sessions.active),
++        ...(older ? { older } : {}),
++        ...(newer ? { newer } : {}),
++        messages,
++      }
++    })
++
++    yield* ctx.tool
++      .transform((editor) => {
++        if (!environment.local) return
++        const options = { namespace: "opencode.session", codemode: { pinned: true, idempotent: true } }
++        editor.add({
++          name: "list",
++          description: "List top-level sessions across all projects, most recently active first.",
++          input: ListInput,
++          output: ListOutput,
++          options,
++          execute: (input, context) =>
++            list(context.sessionID, input).pipe(
++              Effect.map((output) => ({ output })),
++              Effect.mapError(toolFailure("Unable to list sessions")),
++            ),
++        })
++        editor.add({
++          name: "search",
++          description:
++            "Find sessions in any project by title, tags, directory, or what was said in them, including archived ones. Best matches first.",
++          input: SearchInput,
++          output: SearchOutput,
++          options,
++          execute: (input, context) =>
++            search(context.sessionID, input).pipe(
++              Effect.map((output) => ({ output })),
++              Effect.mapError(toolFailure("Unable to search sessions")),
++            ),
++        })
++        editor.add({
++          name: "read",
++          description: "Read a session's details and a page of its transcript, newest messages by default.",
++          input: ReadInput,
++          output: ReadOutput,
++          options,
++          execute: (input, context) =>
++            read(context.sessionID, input).pipe(
++              Effect.map((output) => ({ output })),
++              Effect.mapError(toolFailure(`Unable to read session ${input.sessionID}`)),
++            ),
++        })
++      })
++      .pipe(Effect.orDie)
++  }),
++}
++
++const tagArray = sql.raw(
++  `CASE WHEN json_valid(session_v2.metadata) AND json_type(session_v2.metadata, '${tagsPath}') = 'array' THEN json_extract(session_v2.metadata, '${tagsPath}') ELSE '[]' END`,
++)
++
++function scopeConditions(scope: Scope) {
++  const conditions: SQL[] = []
++  if (!scope.subagents) conditions.push(isNull(SessionTable.parent_id))
++  if (scope.archived === "exclude") conditions.push(isNull(SessionTable.time_archived))
++  if (scope.archived === "only") conditions.push(isNotNull(SessionTable.time_archived))
++  if (scope.directory) {
++    const base = scope.directory === "/" ? "" : scope.directory
++    conditions.push(
++      sql`(${SessionTable.directory} = ${scope.directory} OR (${SessionTable.directory} >= ${`${base}/`} AND ${SessionTable.directory} < ${`${base}0`}))`,
++    )
++  }
++  const tag = scope.tag?.trim()
++  if (tag)
++    conditions.push(
++      sql`EXISTS (SELECT 1 FROM json_each(${tagArray}) WHERE type = 'text' AND lower(value) = lower(${tag}))`,
++    )
++  return conditions
++}
++
++function parseTerms(query: string) {
++  const terms = Array.from(query.replaceAll("\0", " ").matchAll(/"([^"]*)"?|([^\s"]+)/g), (match) =>
++    (match[1] ?? match[2]?.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "") ?? "").trim().toLowerCase(),
++  ).filter(Boolean)
++  const meaningful = terms.filter((term) => !stopwords.has(term))
++  return Array.from(new Set(meaningful.length > 0 ? meaningful : terms)).slice(0, maxTerms)
++}
++
++function tagsOf(metadata: unknown) {
++  if (typeof metadata !== "object" || metadata === null) return []
++  const tags: unknown = (metadata as Record<string, unknown>)[tagsKey]
++  return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === "string") : []
++}
++
++function formatTime(ms: number) {
++  return DateTime.formatIso(DateTime.makeUnsafe(ms))
++}
++
++function cap(text: string, length: number) {
++  if (text.length <= length) return text
++  return `${text.slice(0, length)}… [${text.length - length} more characters]`
++}
++
++function formatMessage(
++  row: typeof SessionMessageTable.$inferSelect,
++  message: SessionMessage.MediaInfo,
++): Message | undefined {
++  const base = { messageID: row.id, time: formatTime(row.time_created) }
++  if (message.type === "user") return { ...base, role: "user", text: cap(message.text, maxMessageText) }
++  if (message.type !== "assistant") return undefined
++  const text = message.content
++    .flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : []))
++    .join("\n\n")
++  const calls = message.content.flatMap((part) => {
++    if (part.type !== "tool") return []
++    const input = part.state.status === "streaming" ? part.state.input : JSON.stringify(part.state.input)
++    const args = input.length > toolInputLength ? `${input.slice(0, toolInputLength)}…` : input
++    return [`${part.name}(${args})${part.state.status === "error" ? " → error" : ""}`]
++  })
++  if (!text && calls.length === 0) return undefined
++  return {
++    ...base,
++    role: "assistant",
++    ...(text ? { text: cap(text, maxMessageText) } : {}),
++    ...(calls.length > 0
++      ? {
++          tools:
++            calls.length > maxToolCalls
++              ? [...calls.slice(0, maxToolCalls), `+${calls.length - maxToolCalls} more`]
++              : calls,
++        }
++      : {}),
++  }
++}
+diff --git a/packages/core/test/tool-session-lookup.test.ts b/packages/core/test/tool-session-lookup.test.ts
+new file mode 100644
+index 00000000..67683445
+--- /dev/null
++++ b/packages/core/test/tool-session-lookup.test.ts
+@@ -0,0 +1,249 @@
++import { describe, expect } from "bun:test"
++import { Agent } from "@opencode/core/agent"
++import { Database } from "@opencode/core/database/database"
++import { Location } from "@opencode/core/location"
++import { Plugin } from "@opencode/core/plugin"
++import { PluginHooks } from "@opencode/core/plugin/hooks"
++import { PluginHost } from "@opencode/core/plugin/host"
++import { Provider } from "@opencode/core/provider"
++import { AbsolutePath } from "@opencode/core/schema"
++import { Session } from "@opencode/core/session"
++import { SessionExecution } from "@opencode/core/session/execution"
++import { SessionMessage } from "@opencode/core/session/message"
++import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
++import { Tool } from "@opencode/core/tool"
++import { SessionLookupTools } from "@opencode/core/tool/plugin/session-lookup"
++import { Model } from "@opencode/schema/model"
++import { Effect } from "effect"
++import fs from "fs"
++import os from "os"
++import path from "path"
++import { testEffect } from "./lib/effect"
++import { executeTool, toolIdentity } from "./lib/tool"
++import { makePluginTestLayer } from "./plugin/fixture"
++
++const directory = (name: string) => {
++  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "session-lookup-")), name)
++  fs.mkdirSync(dir)
++  return Location.Ref.make({ directory: AbsolutePath.make(dir) })
++}
++const here = directory("here")
++const elsewhere = directory("elsewhere")
++
++const it = testEffect(
++  makePluginTestLayer(undefined, undefined, [SessionExecution.node.replace(SessionExecution.noopLayer)]),
++)
++
++const setup = Effect.gen(function* () {
++  const sessions = yield* Session.Service
++  const registry = yield* Tool.Service
++  const db = (yield* Database.Service).db
++  yield* SessionLookupTools.Plugin.effect(yield* PluginHost.make(yield* Plugin.Service, "test"))
++
++  let seq = 0
++  const message = (sessionID: Session.ID, type: "user" | "assistant", data: object) =>
++    Effect.gen(function* () {
++      const id = SessionMessage.ID.create()
++      seq++
++      yield* db
++        .insert(SessionMessageTable)
++        .values({ id, session_id: sessionID, type, seq, time_created: seq, data: data as never })
++        .run()
++        .pipe(Effect.orDie)
++      return id
++    })
++  const user = (sessionID: Session.ID, text: string) => message(sessionID, "user", { text, time: { created: 1 } })
++  const assistant = (sessionID: Session.ID, parts: object[]) =>
++    Effect.gen(function* () {
++      const id = yield* message(sessionID, "assistant", {
++        agent: "build",
++        model: { id: "test", providerID: "test" },
++        content: [],
++        time: { created: 1, completed: 2 },
++      })
++      yield* db
++        .insert(SessionPartTable)
++        .values(
++          parts.map((part, ordinal) => ({
++            message_id: id,
++            session_id: sessionID,
++            ordinal,
++            type: (part as { type: "text" }).type,
++            data: part as never,
++          })),
++        )
++        .run()
++        .pipe(Effect.orDie)
++      return id
++    })
++  const create = (title: string, location = here, metadata?: Record<string, unknown>) =>
++    sessions.create({ location, title, ...(metadata ? { metadata: metadata as never } : {}) })
++
++  const run = (sessionID: Session.ID, tool: string, input: object) =>
++    executeTool(registry, {
++      sessionID,
++      ...toolIdentity,
++      call: {
++        type: "tool-call",
++        id: "call-session-lookup",
++        name: "execute",
++        input: {
++          code: `try { return await tools.opencode.session.${tool}(${JSON.stringify(input)}) } catch (error) { return { error: error.message } }`,
++        },
++      },
++    }).pipe(
++      Effect.map((result) =>
++        JSON.parse(
++          (result.status === "completed" ? result.content : undefined)
++            ?.map((part) => (part.type === "text" ? part.text : ""))
++            .join("") || "null",
++        ),
++      ),
++    )
++  const ids = (output: { sessions: { sessionID: string }[] }) => output.sessions.map((item) => item.sessionID)
++  return { sessions, create, user, assistant, run, ids }
++})
++
++describe("session lookup tools", () => {
++  it.effect("lists top-level sessions across directories and marks the caller", () =>
++    Effect.gen(function* () {
++      const { sessions, create, run, ids } = yield* setup
++      const caller = yield* create("Secretary")
++      const other = yield* create("Crow icon", elsewhere, { "cubby.tags": ["spike", 3, "Design"] })
++      const archived = yield* create("Old work")
++      const malformed = yield* create("Malformed", here, { "cubby.tags": "spike" })
++      yield* sessions.create({ parentID: caller.id })
++      yield* sessions.archive(archived.id)
++
++      const all = yield* run(caller.id, "list", {})
++      expect(ids(all).toSorted()).toEqual([caller.id, other.id, malformed.id].toSorted())
++      expect(all.sessions.find((item: any) => item.sessionID === caller.id)).toMatchObject({ current: true })
++      expect(all.sessions.find((item: any) => item.sessionID === other.id)).toMatchObject({
++        current: false,
++        archived: false,
++        busy: false,
++        tags: ["spike", "Design"],
++        directory: elsewhere.directory,
++      })
++      expect(all.sessions.find((item: any) => item.sessionID === malformed.id).tags).toEqual([])
++
++      expect(ids(yield* run(caller.id, "list", { tag: "design" }))).toEqual([other.id])
++      expect(ids(yield* run(caller.id, "list", { directory: elsewhere.directory }))).toEqual([other.id])
++      expect(ids(yield* run(caller.id, "list", { archived: "only" }))).toEqual([archived.id])
++      expect(ids(yield* run(caller.id, "list", { busy: true }))).toEqual([])
++      expect(ids(yield* run(caller.id, "list", { busy: false }))).toHaveLength(3)
++      const page = yield* run(caller.id, "list", { limit: 2 })
++      expect(page.next).toBe(2)
++      expect((yield* run(caller.id, "list", { limit: 2, offset: 2 })).next).toBe(null)
++    }),
++  )
++
++  it.effect("searches titles, tags, directories and message text", () =>
++    Effect.gen(function* () {
++      const { sessions, create, user, assistant, run, ids } = yield* setup
++      const caller = yield* create("Secretary")
++      yield* user(caller.id, "continue the one about the crow icon")
++      const titled = yield* create("Crow icon")
++      const spoken = yield* create("Artwork", elsewhere)
++      yield* user(spoken.id, "Please redraw the CROW icon with a longer beak")
++      const answered = yield* create("Untitled thing")
++      yield* assistant(answered.id, [
++        { type: "reasoning", text: "secretbird" },
++        { type: "text", text: "The crow now perches on the icon." },
++      ])
++      const archived = yield* create("Crow icon export")
++      yield* sessions.archive(archived.id)
++      const tagged = yield* create("Misc", here, { "cubby.tags": ["crow"] })
++      const child = yield* sessions.create({ parentID: titled.id })
++      yield* user(child.id, "crow icon")
++      yield* create("Unrelated")
++
++      const found = yield* run(caller.id, "search", { query: "the crow icon" })
++      expect(found.partial).toBe(false)
++      expect(ids(found).slice(0, 2).toSorted()).toEqual([titled.id, archived.id].toSorted())
++      expect(ids(found).toSorted()).toEqual(
++        [titled.id, spoken.id, answered.id, archived.id, tagged.id, caller.id].toSorted(),
++      )
++      expect(ids(found).at(-1)).toBe(caller.id)
++      expect(found.sessions.find((item: any) => item.sessionID === archived.id)).toMatchObject({
++        archived: true,
++        matched: ["title"],
++      })
++      expect(found.sessions.find((item: any) => item.sessionID === spoken.id)).toMatchObject({
++        matched: ["text"],
++        snippet: "Please redraw the CROW icon with a longer beak",
++      })
++      expect(found.sessions.find((item: any) => item.sessionID === answered.id).snippet).toContain("perches")
++      expect(found.sessions.find((item: any) => item.sessionID === tagged.id).matched).toEqual(["tag"])
++
++      expect(ids(yield* run(caller.id, "search", { query: "crow", subagents: true }))).toContain(child.id)
++      expect(ids(yield* run(caller.id, "search", { query: "crow", archived: "exclude" }))).not.toContain(archived.id)
++      expect(ids(yield* run(caller.id, "search", { query: "elsewhere" }))).toEqual([spoken.id])
++      expect(ids(yield* run(caller.id, "search", { query: "secretbird" }))).toEqual([])
++      expect(ids(yield* run(caller.id, "search", { query: "100%_\\" }))).toEqual([])
++      expect(yield* run(caller.id, "search", { query: " " })).toMatchObject({ error: expect.any(String) })
++    }),
++  )
++
++  it.effect("reads the newest messages and pages in both directions", () =>
++    Effect.gen(function* () {
++      const { create, user, assistant, run } = yield* setup
++      const caller = yield* create("Secretary")
++      const target = yield* create("Crow icon")
++      const first = yield* user(target.id, "one")
++      yield* assistant(target.id, [
++        { type: "text", text: "two" },
++        {
++          type: "tool",
++          id: "tool-1",
++          name: "shell",
++          state: { status: "error", input: { command: "x".repeat(500) }, error: { type: "unknown", message: "no" } },
++          time: { created: 1 },
++        },
++      ])
++      yield* user(target.id, "three")
++      yield* user(target.id, "y".repeat(10_000))
++
++      const newest = yield* run(caller.id, "read", { sessionID: target.id, limit: 2 })
++      expect(newest.session).toMatchObject({ sessionID: target.id, title: "Crow icon", current: false })
++      expect(newest.messages[0].text).toBe("three")
++      expect(newest.messages[1].text.length).toBeLessThan(4_100)
++      expect(newest.newer).toBeUndefined()
++      const older = yield* run(caller.id, "read", { sessionID: target.id, before: newest.older })
++      expect(older.messages.map((item: any) => item.text)).toEqual(["one", "two"])
++      expect(older.messages[1].tools).toEqual([expect.stringMatching(/^shell\(.{101}\) → error$/)])
++      expect(older.older).toBeUndefined()
++      const newer = yield* run(caller.id, "read", { sessionID: target.id, after: first, limit: 1 })
++      expect(newer.messages.map((item: any) => item.text)).toEqual(["two"])
++      expect(newer.newer).toBeDefined()
++
++      for (let index = 0; index < 8; index++) yield* user(target.id, "z".repeat(4_000))
++      const capped = yield* run(caller.id, "read", { sessionID: target.id, limit: 30 })
++      expect(capped.messages.length).toBeLessThan(6)
++      expect(capped.older).toBeDefined()
++
++      expect(yield* run(caller.id, "read", { sessionID: "ses_missing" })).toMatchObject({
++        error: expect.stringContaining("not found"),
++      })
++    }),
++  )
++
++  it.effect("tells the model to look up sessions the user refers to", () =>
++    Effect.gen(function* () {
++      const { create } = yield* setup
++      const hooks = yield* PluginHooks.Service
++      const caller = yield* create("Secretary")
++      const event = {
++        sessionID: caller.id,
++        agent: Agent.defaultID,
++        model: Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("test") }),
++        system: [] as { text: string }[],
++        messages: [],
++        tools: { execute: {} },
++        options: {},
++      }
++      yield* hooks.trigger("session", "context", event as never)
++      expect(event.system.map((part) => part.text).join()).toContain("tools.opencode.session.search")
++    }),
++  )
++})
