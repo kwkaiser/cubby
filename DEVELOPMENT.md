@@ -104,11 +104,11 @@ patch when bumping the pinned revision.
   to resize it between 136 and 640 pt; the width is remembered in state while the default comes
   from `sidebar_width`. A navigation mode moves through and reorders the flat list with vim keys,
   opens sessions, edits tags, and archives or restores them.
-- **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept in
-  `~/.local/state/cubby/tags.toml`; `archived` is the server's own archive and `voice` marks
-  dictation-delegated sessions. The tag picker (`C-a t`) edits tags, and the sidebar can be
+- **Tags**: sessions carry flat descriptive tags (`spike`, `key=value`), kept on the server in each
+  session's metadata as `cubby.tags`, the full list (see Tag sync below); `archived` is the server's
+  own archive and `voice` marks sessions that voice started or spoke to. The tag picker (`C-a t`) edits tags, and the sidebar can be
   filtered to sessions carrying every selected tag (`C-a b t`). The task picker (`C-a G`) stores
-  a per-session TMT task association in the same state file. New sessions are
+  a per-session TMT task association in `~/.local/state/cubby/tags.toml`. New sessions are
   tagged from their first message, or their first two if the first gives no tags, using the
   predefined tags and a model configured under `[auto_tags]` or the Settings page. Decision
   models answer predicate questions; chat models are asked for a JSON list of matching tags, so
@@ -117,8 +117,28 @@ patch when bumping the pinned revision.
   elsewhere since cubby last ran are queued a few at a time; progress and the model chosen in
   Settings are kept in `~/.local/state/cubby/auto_tags.toml`. Editing a session's tags by hand stops auto-tagging it. Legacy `workspace=`, `parent=`
   and `swept=` entries from older state files are ignored and dropped. `C-a C` starts a new
-  session in another directory. The same TOML stores the dragged sidebar width and navigation
+  session in another directory. `tags.toml` also stores the defined tags and the dragged sidebar width and navigation
   state, so `config.toml` is not rewritten at runtime.
+- **Tag sync** (`src/tag_sync.rs`): `tags.toml` holds a copy of every session's tags plus `synced`,
+  the list last agreed with the server. A session whose two lists differ has an unsent edit, so
+  edits made offline are sent later, even after a restart. Session lists and
+  `session.metadata.updated` events only flag sessions that differ; cubby then reads that session,
+  merges both sides' additions and removals, and writes back only if needed, keeping other metadata.
+  If both sides set the same `key=`, cubby's value wins. Tags saved before syncing are copied to
+  sessions without the key, while an empty list on the server means no tags. OpenCode has no
+  conditional metadata write, so two writers within the same few milliseconds can still lose one.
+  Tags from elsewhere join the defined tags and stop auto-tagging that session, except `voice`.
+  Forks start with a copy of their source's tags. Subagents inherit the metadata too, but cubby
+  ignores it until a subagent gets a tag its parent lacks. Archived sessions are compared when the
+  archived list loads.
+- **Tag tool** (`nix/cubby-session-tags.patch`): sessions can call
+  `tools.opencode.session.tag({ sessionID?, add?, remove? })` to read or change tags on themselves
+  or any other session. `archived` is refused; `voice` is allowed, but cubby puts it back on a
+  session whose messages include a voice request. `tools.opencode.session.create` tags the new
+  session `voice` when the caller's latest user message is a voice delegation, or came from another
+  session while the caller is tagged `voice`; a subagent whose own message is neither follows its
+  parent. A typed prompt in a voice session doesn't pass the tag on. Refresh the patch when bumping
+  the pinned revision.
 - **herdr-style keys**: the Ctrl-a leader, numbered tabs per session (chat plus terminals), and
   renaming. `C-a G` picks the TMT task associated with a session; `C-a S-<number>` opens that
   terminal in the associated task's worktree, falling back to the active session's task worktree,
