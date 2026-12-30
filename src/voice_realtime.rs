@@ -132,6 +132,14 @@ impl Drop for RealtimeClient {
     }
 }
 
+#[cfg(test)]
+impl RealtimeClient {
+    pub(crate) fn stub() -> Self {
+        let (commands, _) = mpsc::channel();
+        Self { commands, closed: Arc::new(AtomicBool::new(true)) }
+    }
+}
+
 fn open_socket(
     api_key: &str,
     model: &str,
