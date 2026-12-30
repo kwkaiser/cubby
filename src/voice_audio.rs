@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
@@ -37,6 +37,7 @@ const SILENCE_LEVEL: f32 = -90.0;
 const NOISE_MARGIN: f32 = 12.0;
 const NOISE_RISE: f32 = 0.05;
 const NOISE_FLOOR: f32 = -60.0;
+const DEVICE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum AudioEvent {
@@ -411,40 +412,97 @@ impl Drop for MicCapture {
     }
 }
 
+fn device_key(device: &cpal::Device) -> String {
+    device.id().map(|id| id.to_string()).unwrap_or_else(|_| device.to_string())
+}
+
+fn default_input(host: &cpal::Host) -> Result<(cpal::Device, String, cpal::SupportedStreamConfig), String> {
+    let device = host.default_input_device().ok_or("No microphone was found")?;
+    let key = device_key(&device);
+    let config = device
+        .default_input_config()
+        .map_err(|error| format!("Cannot configure microphone: {error}"))?;
+    Ok((device, key, config))
+}
+
+fn input_device_changed(current: &str, next: Option<&str>) -> bool {
+    next != Some(current)
+}
+
 fn run_capture(
     ready: &SyncSender<Result<(), String>>,
     events: mpsc::Sender<AudioEvent>,
     running: &AtomicBool,
     open: &AtomicBool,
 ) -> Result<(), String> {
-    let input = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone was found")?;
-    let config = input
-        .default_input_config()
-        .map_err(|error| format!("Cannot configure microphone: {error}"))?;
-    let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
-    let stream = open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), Arc::default(), events.clone())?;
-    stream
-        .play()
-        .map_err(|error| format!("Cannot start microphone: {error}"))?;
-    if ready.send(Ok(())).is_err() {
-        return Ok(());
-    }
-    let mut rate = Resampler::new(config.sample_rate(), SAMPLE_RATE);
-    let mut samples = Vec::with_capacity(CHUNK * 2);
+    let host = cpal::default_host();
+    let mut announced = false;
     while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(captured) => rate.push(&captured.samples, &mut samples),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        let (input, key, config) = match default_input(&host) {
+            Ok(input) => input,
+            Err(error) => {
+                if announced {
+                    let _ = events.send(AudioEvent::Error(error.clone()));
+                }
+                return Err(error);
+            }
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
+        let stream = match open_input(&input, &config, tx, Arc::new(AtomicU64::new(0)), Arc::default(), events.clone()) {
+            Ok(stream) => stream,
+            Err(error) => {
+                if announced {
+                    let _ = events.send(AudioEvent::Error(error.clone()));
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = stream.play() {
+            let error = format!("Cannot start microphone: {error}");
+            if announced {
+                let _ = events.send(AudioEvent::Error(error.clone()));
+            }
+            return Err(error);
         }
-        if samples.len() >= CHUNK {
-            let pcm = samples.drain(..).flat_map(pcm_sample).collect();
-            if events.send(AudioEvent::Mic { pcm, voice: false }).is_err() {
-                break;
+        if !announced {
+            if ready.send(Ok(())).is_err() {
+                return Ok(());
+            }
+            announced = true;
+        }
+        let mut rate = Resampler::new(config.sample_rate(), SAMPLE_RATE);
+        let mut samples = Vec::with_capacity(CHUNK * 2);
+        let mut checked = Instant::now();
+        let mut rebuild = false;
+        while running.load(Ordering::Acquire) && open.load(Ordering::Acquire) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(captured) => rate.push(&captured.samples, &mut samples),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    rebuild = true;
+                    break;
+                }
+            }
+            if samples.len() >= CHUNK {
+                let pcm = samples.drain(..).flat_map(pcm_sample).collect();
+                if events.send(AudioEvent::Mic { pcm, voice: false }).is_err() {
+                    return Ok(());
+                }
+            }
+            if checked.elapsed() >= DEVICE_POLL {
+                checked = Instant::now();
+                let next = host.default_input_device().map(|device| device_key(&device));
+                if input_device_changed(&key, next.as_deref()) {
+                    rebuild = true;
+                    break;
+                }
             }
         }
+        drop(stream);
+        if !rebuild {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
@@ -512,15 +570,10 @@ fn run_audio(
     mute: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let input = host
-        .default_input_device()
-        .ok_or("No microphone was found")?;
+    let (input, mut input_key, input_config) = default_input(&host)?;
     let output = host
         .default_output_device()
         .ok_or("No output audio device was found")?;
-    let input_config = input
-        .default_input_config()
-        .map_err(|error| format!("Cannot configure microphone: {error}"))?;
     let output_config = output
         .default_output_config()
         .map_err(|error| format!("Cannot configure output audio: {error}"))?;
@@ -536,25 +589,58 @@ fn run_audio(
         rerouted.clone(),
         events.clone(),
     )?;
-    let input_stream = open_input(&input, &input_config, mic_tx, mute.clone(), rerouted.clone(), events.clone())?;
+    let input_stream = open_input(&input, &input_config, mic_tx.clone(), mute.clone(), rerouted.clone(), events.clone())?;
     let mut processor = Processor::new(
         input_config.sample_rate(),
         output_config.sample_rate(),
         events.clone(),
     );
     processor.playback = Some(playback.clone());
-    processor.rerouted = rerouted;
+    processor.rerouted = rerouted.clone();
     output_stream
         .play()
         .map_err(|error| format!("Cannot start output audio: {error}"))?;
     input_stream
         .play()
         .map_err(|error| format!("Cannot start microphone: {error}"))?;
+    let mut input_stream = Some(input_stream);
     if ready.send(Ok(playback)).is_err() {
         return Ok(());
     }
+    let mut checked = Instant::now();
+    let mut switch_warned = false;
     while processor.pump(&mic_rx, &render_rx, &mute, &running) {
         thread::sleep(Duration::from_millis(1));
+        if checked.elapsed() < DEVICE_POLL {
+            continue;
+        }
+        checked = Instant::now();
+        let next = host.default_input_device().map(|device| device_key(&device));
+        if !input_device_changed(&input_key, next.as_deref()) {
+            continue;
+        }
+        let opened = default_input(&host).and_then(|(device, key, config)| {
+            let stream = open_input(&device, &config, mic_tx.clone(), mute.clone(), rerouted.clone(), events.clone())?;
+            stream
+                .play()
+                .map_err(|error| format!("Cannot start microphone: {error}"))?;
+            Ok((stream, key, config))
+        });
+        match opened {
+            Ok((stream, key, config)) => {
+                input_stream = Some(stream);
+                input_key = key;
+                processor.set_mic_rate(config.sample_rate());
+                while mic_rx.try_recv().is_ok() {}
+                switch_warned = false;
+            }
+            Err(error) => {
+                if !switch_warned {
+                    switch_warned = true;
+                    let _ = events.send(AudioEvent::Warning(error));
+                }
+            }
+        }
     }
     drop(input_stream);
     drop(output_stream);
@@ -818,6 +904,14 @@ impl Processor {
         self.duck(false);
     }
 
+    fn set_mic_rate(&mut self, rate: u32) {
+        self.mic_rate = Resampler::new(rate, SAMPLE_RATE);
+        self.mic.clear();
+        self.chunk.clear();
+        self.reset_voice();
+        self.warmup = WARMUP_FRAMES;
+    }
+
     fn detect(&mut self, frame: &[f32]) {
         let settled = self.detector.settled();
         self.detector.push(frame, self.warmup > 0);
@@ -985,6 +1079,27 @@ mod tests {
         }
         assert_eq!(a, b);
         assert_eq!(a.len(), 2400);
+    }
+
+    #[test]
+    fn microphone_device_changes_are_detected() {
+        assert!(!input_device_changed("builtin", Some("builtin")));
+        assert!(input_device_changed("builtin", Some("airpods")));
+        assert!(input_device_changed("builtin", None));
+    }
+
+    #[test]
+    fn switching_microphones_resets_capture_state_and_rate() {
+        let (events, _receiver) = mpsc::channel();
+        let mut processor = Processor::new(SAMPLE_RATE, SAMPLE_RATE, events);
+        processor.chunk.extend_from_slice(&[1, 2]);
+        processor.mic.push_back(0.5);
+        processor.warmup = 0;
+        processor.set_mic_rate(16_000);
+        assert!(processor.chunk.is_empty());
+        assert!(processor.mic.is_empty());
+        assert_eq!(processor.warmup, WARMUP_FRAMES);
+        assert_eq!(processor.mic_rate.input_rate, 16_000);
     }
 
     #[test]

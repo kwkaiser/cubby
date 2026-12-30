@@ -212,11 +212,13 @@ patch when bumping the pinned revision.
   speaks. `auto` behaves like `off` if echo cancellation is unavailable. The wake word listener
   hears the microphone in every mode, and mute always wins.
 - **Wake word**: the Wake word button in the Voice panel turns on hands-free calls; it is off by
-  default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the default
+  default and saved as `wake_word` in `voice.toml`. While it is on, cubby streams the system default
   microphone to a running [Hex](https://anoma.ly/hex/) for local transcription: "rutabaga" starts a
-  voice call for the active session and "anvil" ends any call. During a call Hex hears the call's
-  echo-cancelled audio, so muting also mutes "anvil". Turning it off releases the microphone and
-  Hex. Hex runs one such stream at a time, so only one cubby can listen.
+  voice call for the active session and "anvil" ends any call. Both wake-word listening and call
+  audio follow the system default input device, switching streams when it changes, such as when
+  Bluetooth earbuds connect. During a call Hex hears the call's echo-cancelled audio, so muting also
+  mutes "anvil". Turning it off releases the microphone and Hex. Hex runs one such stream at a time,
+  so only one cubby can listen.
 
 ## Configuration
 
