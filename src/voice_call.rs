@@ -6,12 +6,12 @@ use opencode_kit::client::{Prompt, Write};
 use opencode_kit::model::{CompactionStatus, Message, Part, Transcript};
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::{BODY, LABEL};
-use rune::{Align, Cursor, El, Key, KeyEvent, SecretInput, Side, TextEdit, Tx, col, el, row, secret_input, text};
+use rune::{Cursor, El, Key, KeyEvent, SecretInput, TextEdit, Tx, col, el, row, secret_input, text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use session_view::palette::{Elevate, Pal};
+use session_view::palette::Pal;
 
-use crate::app::App;
+use crate::app::{App, Panel};
 use crate::voice_audio::{AudioEngine, AudioEvent};
 use crate::voice_realtime::{RealtimeClient, RealtimeCommand as Command, RealtimeEvent as Event, ToolDef};
 
@@ -82,6 +82,8 @@ impl Setup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status { Connecting, Live, Ended, Error }
 
+fn active_status(status: Status) -> bool { matches!(status, Status::Connecting | Status::Live) }
+
 struct Pending {
     session: String,
     call_id: String,
@@ -98,9 +100,11 @@ struct Call {
     events: Receiver<Event>,
     muted: bool,
     user: String,
+    user_done: bool,
     speaking: bool,
     assistant: String,
     assistant_framing: Option<String>,
+    assistant_done: bool,
     new_assistant: bool,
     transcript_delta: Vec<String>,
     handoffs: crate::voice::Handoffs,
@@ -116,7 +120,7 @@ pub struct State {
 
 impl State {
     pub fn setup_open(&self) -> bool { self.setup.is_some() }
-    pub fn active(&self) -> bool { self.call.as_ref().is_some_and(|call| call.client.is_some()) }
+    pub fn active(&self) -> bool { self.call.as_ref().is_some_and(|call| active_status(call.status)) }
 }
 
 fn focus_setup(s: &mut App, key: bool, tx: &mut Tx) {
@@ -161,8 +165,8 @@ fn submit_setup(s: &mut App, tx: &mut Tx) {
 }
 
 fn toggle(s: &mut App, tx: &mut Tx) {
-    if s.voice_call.call.is_some() {
-        end(s, tx);
+    if s.voice_call.active() {
+        end_call(s, tx);
         return;
     }
     match Settings::load() {
@@ -177,7 +181,7 @@ fn toggle(s: &mut App, tx: &mut Tx) {
 
 fn configure(s: &mut App, tx: &mut Tx) {
     match Settings::load() {
-        Ok(settings) => { end(s, tx); open_setup(s, settings, tx); }
+        Ok(settings) => { end_call(s, tx); open_setup(s, settings, tx); }
         Err(e) => { s.fail("Voice call settings unavailable", e); tx.instant(); }
     }
 }
@@ -189,12 +193,12 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
         Err(e) => {
             let (_, audio_rx) = channel();
             let (_, events) = channel();
-            s.voice_call.call = Some(Call {
+            begin(s, Call {
                 status: Status::Error, error: Some(e), audio: None, audio_rx, client: None, events,
-                muted: false, user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None,
-                new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(),
-                pending: Vec::new(), instructions: String::new(),
-            });
+                muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
+                assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
+                handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+            }, tx);
             tx.instant();
             return;
         }
@@ -202,14 +206,19 @@ fn start(s: &mut App, settings: Settings, tx: &mut Tx) {
     let instructions = instructions(s);
     let (event_tx, events) = channel();
     let client = RealtimeClient::connect(settings.api_key, settings.model, instructions.clone(), tools(), event_tx);
-    s.voice_call.call = Some(Call {
+    begin(s, Call {
         status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
-        muted: false, user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None,
-        new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(),
-        pending: Vec::new(), instructions,
-    });
+        muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
+        assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
+        handoffs: Default::default(), pending: Vec::new(), instructions,
+    }, tx);
     tx.request_poll();
     tx.instant();
+}
+
+fn begin(s: &mut App, call: Call, tx: &mut Tx) {
+    s.voice_call.call = Some(call);
+    s.open_panel(Panel::Voice, tx);
 }
 
 fn stop(call: &mut Call) {
@@ -217,9 +226,27 @@ fn stop(call: &mut Call) {
     if let Some(audio) = call.audio.take() { audio.stop(); }
 }
 
-fn end(s: &mut App, tx: &mut Tx) {
+fn end_call(s: &mut App, tx: &mut Tx) {
+    if let Some(call) = &mut s.voice_call.call {
+        stop(call);
+        if active_status(call.status) {
+            call.status = Status::Ended;
+        }
+        tx.instant();
+    }
+}
+
+fn dismiss(s: &mut App, tx: &mut Tx) {
     if let Some(mut call) = s.voice_call.call.take() { stop(&mut call); }
     tx.instant();
+}
+
+fn end_or_dismiss(s: &mut App, tx: &mut Tx) {
+    if s.voice_call.active() {
+        end_call(s, tx);
+    } else {
+        dismiss(s, tx);
+    }
 }
 
 fn mute(s: &mut App, tx: &mut Tx) {
@@ -268,7 +295,7 @@ pub fn key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.voice_call.call.is_some() && ev.key == Key::Escape && !overlay_open(s) {
-        end(s, tx);
+        end_or_dismiss(s, tx);
         return true;
     }
     false
@@ -500,18 +527,20 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             Event::SpeechStarted => {
                 if let Some(audio) = &call.audio { audio.clear(); }
                 call.user.clear();
+                call.user_done = false;
                 call.speaking = true;
                 call.assistant_framing = None;
             }
             Event::SpeechStopped => call.speaking = false,
             Event::InputTranscriptDelta(delta) => call.user.push_str(&delta),
-            Event::InputTranscriptDone(text) => { call.user = text.clone(); if !text.trim().is_empty() { call.transcript_delta.push(format!("user: {text}")); } }
+            Event::InputTranscriptDone(text) => { call.user = text.clone(); call.user_done = true; if !text.trim().is_empty() { call.transcript_delta.push(format!("user: {text}")); } }
             Event::OutputTranscriptDelta(delta) => {
-                if call.new_assistant { call.assistant.clear(); call.new_assistant = false; call.assistant_framing = None; }
+                if call.new_assistant { call.assistant.clear(); call.assistant_done = false; call.new_assistant = false; call.assistant_framing = None; }
                 call.assistant.push_str(&delta);
             }
             Event::OutputTranscriptDone(text) => {
                 call.assistant = text.clone();
+                call.assistant_done = true;
                 call.new_assistant = true;
                 if text.trim().is_empty() {
                     call.assistant_framing = None;
@@ -544,7 +573,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 pub fn toolbar(s: &App, p: &Pal) -> El {
-    let active = s.voice_call.call.is_some();
+    let active = s.voice_call.active();
     row().key("voice-call-button").role("button").label(if active { "End voice call" } else { "Start voice call" })
         .size(28.0, 28.0).center().radius(6.0).fill(if active { p.row_active } else { p.bg_base })
         .hover_fill(p.hover).cursor(Cursor::Pointer).on_press(toggle)
@@ -557,27 +586,84 @@ fn button(p: &Pal, key: &'static str, label: &'static str, action: fn(&mut App, 
         .child(text(label).font(LABEL).color(p.text))
 }
 
-fn call_card(s: &App, p: &Pal, call: &Call) -> El {
-    let status = match call.status { Status::Connecting => "Connecting…", Status::Live => "Live", Status::Ended => "Ended", Status::Error => "Error" };
-    let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
-    let mut card = col().key("voice-call-card").w(340.0).padding(12.0).gap(8.0).radius(8.0).fill(p.layer1).elevate(p.floating)
-        .child(row().w_full().center_y().child(text("Voice call").font(BODY).color(p.text))
-            .child(el().grow(1.0)).child(text(status).font(LABEL).color(if call.status == Status::Error { p.danger } else { p.muted })))
-        .child(text(title).font(LABEL).color(p.muted).max_lines(1));
-    if let Some(e) = &call.error { card = card.child(text(e.clone()).font(LABEL).color(p.danger).wrap()); }
-    if call.speaking && call.user.is_empty() { card = card.child(text("Listening…").font(LABEL).color(p.muted)); }
-    if !call.user.is_empty() { card = card.child(text(format!("You: {}", call.user)).font(LABEL).color(p.text).max_lines(3)); }
-    if !call.assistant.is_empty() { card = card.child(text(format!("Assistant: {}", call.assistant)).font(LABEL).color(p.text).max_lines(3)); }
-    let mut actions = row().gap(8.0);
-    if call.client.is_some() { actions = actions.child(button(p, "voice-mute", if call.muted { "Unmute" } else { "Mute" }, mute)); }
-    if call.client.is_none() { actions = actions.child(button(p, "voice-settings", "Settings", configure)); }
-    actions = actions.child(button(p, "voice-end", if call.client.is_some() { "End" } else { "Dismiss" }, end));
-    let card = card.child(actions);
-    if s.panel_fullscreen() || crate::term::shown(s).is_some() {
-        card.absolute((s.window_w - 356.0).max(8.0), 52.0)
-    } else {
-        card.anchored_fit("voice-call-button".to_owned(), Side::Top, Align::End, 8.0)
+fn transcript_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
+    let mut out = Vec::new();
+    for line in &call.transcript_delta {
+        if let Some(text) = line.strip_prefix("user: ") {
+            out.push(("You", text.to_owned(), false));
+        } else if let Some(text) = line.strip_prefix("assistant: ") {
+            out.push(("Assistant", text.to_owned(), false));
+        } else {
+            out.push(("Voice", line.clone(), false));
+        }
     }
+    if !call.assistant.is_empty() && !call.assistant_done {
+        out.push(("Assistant", call.assistant.clone(), true));
+    }
+    if !call.user.is_empty() && !call.user_done {
+        out.push(("You", call.user.clone(), true));
+    }
+    out
+}
+
+fn transcript_row(p: &Pal, index: usize, role: &'static str, content: String, live: bool) -> El {
+    let role_color = if role == "You" { p.accent } else { p.muted };
+    let label = if live { format!("{role} …") } else { role.to_owned() };
+    row().key(format!("voice-entry-{index}")).w_full().items_start().gap(10.0).px(16.0).py(6.0)
+        .child(text(label).font(LABEL).color(role_color).w(96.0).shrink())
+        .child(text(content).font(BODY).color(p.text).wrap().grow(1.0).min_w(0.0))
+}
+
+pub fn panel(s: &App, p: &Pal) -> El {
+    let body = col().key("voice-panel").w_full().grow(1.0).min_h(0.0);
+    let Some(call) = &s.voice_call.call else {
+        return body.px(16.0).py(16.0).gap(6.0)
+            .child(text("No active voice call").font(BODY).color(p.text))
+            .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap());
+    };
+    let (status, status_color) = match call.status {
+        Status::Connecting => ("Connecting…", p.accent),
+        Status::Live => ("Live", p.success),
+        Status::Ended => ("Ended", p.muted),
+        Status::Error => ("Error", p.danger),
+    };
+    let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
+    let mut head = col().key("voice-head").w_full().gap(8.0).px(16.0).pt(12.0).pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(row().key("voice-head-row").w_full().gap(8.0).center_y()
+            .child(text("Voice call").font(BODY).color(p.text))
+            .child(el().grow(1.0))
+            .child(text(status).key("voice-status").font(LABEL).color(status_color)))
+        .child(text(title).key("voice-session").font(LABEL).color(p.muted).max_lines(1));
+    if let Some(error) = &call.error {
+        head = head.child(text(error.clone()).key("voice-error").font(LABEL).color(p.danger).wrap());
+    }
+    let active = active_status(call.status);
+    let mut actions = row().key("voice-actions").w_full().gap(8.0).center_y();
+    if active {
+        actions = actions.child(button(p, "voice-mute", if call.muted { "Unmute" } else { "Mute" }, mute));
+    } else {
+        actions = actions.child(button(p, "voice-settings", "Settings", configure));
+    }
+    actions = actions.child(button(p, "voice-end", if active { "End" } else { "Dismiss" }, end_or_dismiss));
+    head = head.child(actions);
+    let mut rows: Vec<El> = transcript_entries(call)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (role, content, live))| transcript_row(p, i, role, content, live))
+        .collect();
+    if call.speaking && call.user.is_empty() {
+        rows.push(transcript_row(p, rows.len(), "You", "Listening…".into(), true));
+    }
+    if rows.is_empty() {
+        let empty = if call.status == Status::Connecting { "Connecting…" } else { "No transcript yet." };
+        rows.push(text(empty).key("voice-empty").font(LABEL).color(p.muted).px(16.0).py(8.0));
+    }
+    body.child(head).child(
+        col().key("voice-transcript").w_full().grow(1.0).min_h(0.0)
+            .scroll(rune::ScrollSpec { stick_bottom: active })
+            .child(col().key("voice-transcript-list").w_full().gap(2.0).py(8.0).children(rows)),
+    )
 }
 
 fn setup_card(p: &Pal, setup: &Setup) -> El {
@@ -599,7 +685,6 @@ fn setup_card(p: &Pal, setup: &Setup) -> El {
 
 pub fn overlays(s: &App, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
-    if let Some(call) = &s.voice_call.call { out.push(call_card(s, p, call)); }
     if let Some(setup) = &s.voice_call.setup { out.extend(crate::ui::dialog("voice-setup", p, setup_card(p, setup), Some(120.0), close_setup)); }
     out
 }
@@ -616,9 +701,10 @@ mod tests {
         let (_, events) = channel();
         Call {
             status: if client.is_some() { Status::Live } else { Status::Ended },
-            error: None, audio: None, audio_rx, client, events, muted: false, user: String::new(), speaking: false,
-            assistant: String::new(), assistant_framing: None, new_assistant: true, transcript_delta: Vec::new(),
-            handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
+            error: None, audio: None, audio_rx, client, events, muted: false, user: String::new(), user_done: false,
+            speaking: false, assistant: String::new(), assistant_framing: None, assistant_done: false,
+            new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(),
+            instructions: String::new(),
         }
     }
 
@@ -733,9 +819,7 @@ mod tests {
         s.edit = TextEdit::new("keep my draft");
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
-            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
-            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() };
+        let mut call = live_call();
         let result = delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default());
         assert_eq!(result["status"], "sent");
         assert_eq!(s.edit.text, "keep my draft");
@@ -753,9 +837,7 @@ mod tests {
         s.edit = TextEdit::new("keep my draft");
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        let mut call = Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
-            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
-            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() };
+        let mut call = live_call();
         assert_eq!(delegate(&mut s, &mut call, "call_1", "Fix the test", &mut Tx::default())["status"], "sent");
         let id = s.active.as_deref().unwrap();
         assert!(s.busy.contains(id));
@@ -770,8 +852,8 @@ mod tests {
         s.voice_call.call = Some(call(Some(RealtimeClient::stub())));
         assert!(s.voice_call.active());
         assert!(key_capture(&mut s, &escape(), &mut tx));
-        assert!(s.voice_call.call.is_none());
         assert!(!s.voice_call.active());
+        assert!(s.voice_call.call.as_ref().is_some_and(|call| call.status == Status::Ended));
     }
 
     #[test]
@@ -818,8 +900,9 @@ mod tests {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
         Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, muted: false,
-            user: String::new(), speaking: false, assistant: String::new(), assistant_framing: None, new_assistant: true,
-            transcript_delta: Vec::new(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
+            user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
+            assistant_done: false, new_assistant: true, transcript_delta: Vec::new(), handoffs: Default::default(),
+            pending: Vec::new(), instructions: String::new() }
     }
 
     fn last_user_prompt(s: &App, session: &str) -> String {
@@ -915,5 +998,150 @@ mod tests {
         transcript.messages.clear();
         assert_eq!(compaction_mark(Some(&transcript)), None);
         assert_eq!(compaction_mark(None), None);
+    }
+
+    fn test_call(status: Status, transcript: Vec<String>) -> Call {
+        let (_, audio_rx) = channel();
+        let (_, events) = channel();
+        Call {
+            status, error: None, audio: None, audio_rx, client: None, events, muted: false,
+            user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
+            assistant_done: false, new_assistant: true, transcript_delta: transcript, handoffs: Default::default(),
+            pending: Vec::new(), instructions: String::new(),
+        }
+    }
+
+    fn has_key(el: &El, key: &str) -> bool {
+        el.key_ref() == Some(key) || el.children.iter().any(|child| has_key(child, key))
+    }
+
+    fn texts(el: &El, out: &mut Vec<String>) {
+        if let Some(t) = &el.text { out.push(t.content.to_string()); }
+        for child in &el.children { texts(child, out); }
+    }
+
+    #[test]
+    fn panel_shows_placeholder_without_a_call() {
+        let s = crate::testing::app_with(&[]);
+        let p = session_view::palette::pal(true);
+        let tree = panel(&s, &p);
+        assert!(has_key(&tree, "voice-panel"));
+        let mut all = Vec::new();
+        texts(&tree, &mut all);
+        assert!(all.iter().any(|t| t.contains("No active voice call")));
+        assert!(!has_key(&tree, "voice-entry-0"));
+    }
+
+    #[test]
+    fn panel_renders_transcript_status_error_and_controls() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        let mut call = test_call(Status::Error, vec!["user: hello".into(), "assistant: hi there".into()]);
+        call.error = Some("Audio failed".into());
+        s.voice_call.call = Some(call);
+        let p = session_view::palette::pal(true);
+        let tree = panel(&s, &p);
+        for key in ["voice-status", "voice-session", "voice-error", "voice-entry-0", "voice-entry-1", "voice-settings", "voice-end", "voice-transcript"] {
+            assert!(has_key(&tree, key), "{key}");
+        }
+        assert!(!has_key(&tree, "voice-mute"));
+        let mut all = Vec::new();
+        texts(&tree, &mut all);
+        for expected in ["Error", "ses_a", "Audio failed", "hello", "hi there", "Settings", "Dismiss"] {
+            assert!(all.iter().any(|t| t == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn live_lines_show_without_duplicating_completed_entries() {
+        let mut call = test_call(Status::Live, vec!["user: hello".into()]);
+        call.user = "hello".into();
+        call.user_done = true;
+        call.assistant = "hi".into();
+        call.assistant_done = false;
+        let entries = transcript_entries(&call);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "You");
+        assert!(!entries[0].2);
+        assert_eq!(entries[1].0, "Assistant");
+        assert_eq!(entries[1].1, "hi");
+        assert!(entries[1].2);
+        call.speaking = true;
+        let mut s = crate::testing::app_with(&[]);
+        s.voice_call.call = Some(call);
+        let p = session_view::palette::pal(true);
+        let tree = panel(&s, &p);
+        let mut all = Vec::new();
+        texts(&tree, &mut all);
+        assert_eq!(all.iter().filter(|t| *t == "hello").count(), 1);
+        call = s.voice_call.call.take().unwrap();
+        call.user.clear();
+        call.user_done = false;
+        s.voice_call.call = Some(call);
+        let tree = panel(&s, &p);
+        let mut all = Vec::new();
+        texts(&tree, &mut all);
+        assert!(all.iter().any(|t| t == "Listening…"));
+    }
+
+    #[test]
+    fn active_call_panel_shows_mute_and_end() {
+        let mut s = crate::testing::app_with(&[]);
+        let mut call = test_call(Status::Live, vec![]);
+        call.assistant = "partial".into();
+        call.assistant_done = false;
+        s.voice_call.call = Some(call);
+        let p = session_view::palette::pal(true);
+        let tree = panel(&s, &p);
+        for key in ["voice-status", "voice-mute", "voice-end"] {
+            assert!(has_key(&tree, key), "{key}");
+        }
+        assert!(!has_key(&tree, "voice-settings"));
+    }
+
+    #[test]
+    fn ending_keeps_transcript_and_dismiss_clears_it() {
+        let mut s = crate::testing::app_with(&[]);
+        let mut tx = Tx::default();
+        s.voice_call.call = Some(test_call(Status::Live, vec!["user: hello".into()]));
+        end_call(&mut s, &mut tx);
+        let call = s.voice_call.call.as_ref().expect("kept call");
+        assert!(call.status == Status::Ended);
+        assert_eq!(call.transcript_delta, vec!["user: hello".to_owned()]);
+        end_or_dismiss(&mut s, &mut tx);
+        assert!(s.voice_call.call.is_none());
+        end_or_dismiss(&mut s, &mut tx);
+        dismiss(&mut s, &mut tx);
+        assert!(s.voice_call.call.is_none());
+    }
+
+    #[test]
+    fn starting_a_call_opens_and_switches_to_the_voice_panel() {
+        let mut s = crate::testing::app_with(&[]);
+        let mut tx = Tx::default();
+        s.edit.focused = true;
+        s.panel = Some(Panel::Steps);
+        begin(&mut s, test_call(Status::Connecting, vec![]), &mut tx);
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert!(!s.edit.focused);
+        s.panel = None;
+        s.edit.focused = true;
+        begin(&mut s, test_call(Status::Error, vec![]), &mut tx);
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert!(!s.edit.focused);
+        begin(&mut s, test_call(Status::Connecting, vec![]), &mut tx);
+        assert_eq!(s.panel, Some(Panel::Voice));
+    }
+
+    #[test]
+    fn long_transcript_renders_in_scrollable_voice_panel() {
+        let mut s = crate::testing::app_with(&[]);
+        let lines: Vec<String> = (0..100).map(|i| format!("user: message number {i} with some detail")).collect();
+        s.voice_call.call = Some(test_call(Status::Ended, lines));
+        let p = session_view::palette::pal(true);
+        let tree = panel(&s, &p);
+        assert!(has_key(&tree, "voice-transcript"));
+        assert!(has_key(&tree, "voice-entry-0"));
+        assert!(has_key(&tree, "voice-entry-99"));
     }
 }

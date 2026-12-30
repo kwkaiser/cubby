@@ -92,6 +92,7 @@ pub const ACTIONS: &[Action] = &[
     act(Leader, "review", &["d r"], "toggle review"),
     act(Leader, "steps", &["d s", "s"], "toggle steps"),
     act(Leader, "context", &["d c"], "toggle context"),
+    act(Leader, "voice", &["d v"], "toggle voice"),
     act(Leader, "find", &["f s"], "find in session"),
     act(Leader, "session-search", &["f f"], "search sessions"),
     act(Leader, "cycle-detail", &["d d"], "cycle timeline detail"),

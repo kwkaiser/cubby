@@ -128,6 +128,7 @@ fn sync_drawer(s: &App) -> Option<Panel> {
 fn panel_body(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
     match shown {
         Panel::Steps => crate::steps::panel(s, p, rm),
+        Panel::Voice => crate::voice_call::panel(s, p),
         Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
     }
 }
@@ -838,6 +839,18 @@ mod tests {
         assert!(!has_key(&session_row(&s, &pal, &root, false), "subagents-ses_root"));
         s.busy.insert("ses_child".into());
         assert!(has_key(&session_row(&s, &pal, &root, false), "subagents-ses_root"));
+    }
+
+    #[test]
+    fn voice_tab_is_available_and_renders_in_panel_body() {
+        let mut s = app();
+        let tabs = crate::bridge::panel_tabs(&s);
+        assert!(tabs.iter().any(|(panel, title)| *panel == Panel::Voice && title == "Voice"));
+        s.panel = Some(Panel::Voice);
+        assert_eq!(s.panel_key(), Some("voice".into()));
+        let pal = session_view::palette::pal(true);
+        let body = panel_body(&s, &pal, false, Panel::Voice);
+        assert!(has_key(&body, "voice-panel"));
     }
 
     #[test]

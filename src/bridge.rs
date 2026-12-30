@@ -69,6 +69,7 @@ impl App {
     pub fn panel_key(&self) -> Option<String> {
         match self.panel? {
             Panel::Steps => None,
+            Panel::Voice => Some("voice".to_owned()),
             Panel::Plugin(pi, si) => {
                 let p = self.plugins.list.get(pi as usize)?;
                 let panel = p.panels.get(si as usize)?;
@@ -415,6 +416,7 @@ pub fn panel_tabs(s: &App) -> Vec<(Panel, String)> {
     if s.steps.is_some() {
         tabs.push((Panel::Steps, "Steps".to_owned()));
     }
+    tabs.push((Panel::Voice, "Voice".to_owned()));
     for (pi, plugin) in s.plugins.list.iter().enumerate() {
         for (si, panel) in plugin.panels.iter().enumerate() {
             tabs.push((Panel::Plugin(pi as u16, si as u16), panel.title.clone()));

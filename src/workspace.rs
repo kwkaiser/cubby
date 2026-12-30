@@ -512,6 +512,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "review" => s.toggle_review(tx),
         "steps" => crate::steps::toggle_latest(s, tx),
         "context" => s.toggle_context(tx),
+        "voice" => s.toggle_voice(tx),
         "pair" => s.open_pair(tx),
         "servers" => s.open_servers(tx),
         "cycle-detail" => {

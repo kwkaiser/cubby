@@ -37,6 +37,7 @@ pub enum AgentState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Steps,
+    Voice,
     Plugin(u16, u16),
 }
 
@@ -276,10 +277,15 @@ impl App {
         self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
         if let Some(want) = arg("--panel") {
             let want = if want == "review" { "task-review:task" } else { want.as_str() };
-            let (plugin, panel) = want.split_once(':').unwrap_or((want, ""));
-            if let Some(panel) = self.plugin_panel_id(plugin, panel).or_else(|| self.first_plugin_panel(plugin)) {
-                self.panel = Some(panel);
+            if want == "voice" || want == "steps" {
+                self.panel = Some(if want == "voice" { Panel::Voice } else { Panel::Steps });
                 self.edit.focused = false;
+            } else {
+                let (plugin, panel) = want.split_once(':').unwrap_or((want, ""));
+                if let Some(panel) = self.plugin_panel_id(plugin, panel).or_else(|| self.first_plugin_panel(plugin)) {
+                    self.panel = Some(panel);
+                    self.edit.focused = false;
+                }
             }
         }
         if self.headless && !std::env::args().any(|a| a == "--live") {

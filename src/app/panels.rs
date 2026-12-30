@@ -91,6 +91,16 @@ impl App {
         }
     }
 
+    pub fn toggle_voice(&mut self, tx: &mut Tx) {
+        self.toggle_panel(Panel::Voice, tx);
+    }
+
+    pub fn open_panel(&mut self, panel: Panel, tx: &mut Tx) {
+        if self.panel != Some(panel) {
+            self.toggle_panel(panel, tx);
+        }
+    }
+
     pub fn toggle_panel(&mut self, panel: Panel, tx: &mut Tx) {
         if panel == Panel::Steps || self.panel == Some(Panel::Steps) {
             self.steps_stamp = self.steps_stamp.wrapping_add(1);
@@ -102,7 +112,7 @@ impl App {
         self.leave_plugin_field();
         self.panel = Some(panel);
         self.panel_fullscreen = false;
-        if matches!(panel, Panel::Plugin(_, _)) {
+        if matches!(panel, Panel::Plugin(_, _) | Panel::Voice) {
             self.edit.focused = false;
         }
         if let Some((_, normal)) = self.plugin_field_parked.take_if(|(parked, _)| *parked == panel) {
