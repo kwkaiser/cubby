@@ -60,6 +60,8 @@ impl App {
             && self.nav.is_none()
             && !self.help
             && self.rename.is_none()
+            && !self.voice_call.setup_open()
+            && !self.voice_call.active()
             && self.pair.is_none()
             && self.servers_dialog.is_none()
             && self.dir_prompt.is_none()

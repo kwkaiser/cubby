@@ -92,6 +92,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layers.extend(crate::find::preview_overlay(s, p));
     layers.extend(crate::suggest::overlays(s, p, cx));
     layers.extend(crate::dictation::overlay(s, p));
+    layers.extend(crate::voice_call::overlays(s, p));
     layers.extend(picker_layer(s, p));
     layers.extend(crate::dock::menu(s, p));
     layers.extend(crate::bridge::dialog(s, p));

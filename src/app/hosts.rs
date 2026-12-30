@@ -51,7 +51,7 @@ impl opencode_ui::popup::PopupHost for App {
         self.edit.focused = false;
     }
     fn over_modal(&self) -> bool {
-        self.mcp_modal_open()
+        self.mcp_modal_open() || self.voice_call.setup_open()
     }
 }
 
@@ -243,7 +243,7 @@ impl ComposerHost for App {
     }
     fn composer_toolbar_trailing(&self, p: &Pal, _scope: &str) -> Vec<rune::El> {
         let mic = crate::dictation::toolbar(self, p).map(|mic| mic.mr(6.0));
-        crate::bridge::mode_badge(self, p).into_iter().chain(mic).collect()
+        crate::bridge::mode_badge(self, p).into_iter().chain(mic).chain(Some(crate::voice_call::toolbar(self, p))).collect()
     }
 }
 
