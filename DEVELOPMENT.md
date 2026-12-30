@@ -379,6 +379,14 @@ Changes are checked with Rune's headless mode, which renders a screenshot or ele
 built-in scenes (`--scene`) or against the live server (`--live`), with scripted input
 (`--script`). `cargo clippy --all-targets` should stay clean.
 
+The application icon is drawn in `assets/icon/icon.svg`. cubby embeds the PNG made from it and sets it
+at startup, for the Dock and app switcher on macOS and the window icon on Linux. After editing the SVG,
+regenerate the PNG:
+
+```sh
+nix shell --inputs-from . nixpkgs#resvg --command resvg -w 512 -h 512 assets/icon/icon.svg assets/icon/icon.png
+```
+
 The plugin host (`src/plugins/host.ts`) and cubby's own plugin code are TypeScript. Rune strips the
 types when it loads a script, so there is no build step, but `cargo build` does not check them: run
 `tsc` as well. cubby's additions to the plugin contract are declared in `plugins/types/cubby.d.ts`.

@@ -196,6 +196,8 @@ static FONTS: &[&[u8]] = &[
 
 static ICON_FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/OpenMono-Icons.ttf")];
 
+static APP_ICON: &[u8] = include_bytes!("../assets/icon/icon.png");
+
 fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("{}", env!("CUBBY_GIT_HASH"));
@@ -204,6 +206,9 @@ fn main() {
     if std::env::args().any(|a| a == "--print-keys") {
         print!("{}", keymap::defaults_toml());
         return;
+    }
+    if let Err(e) = rune::set_app_icon(APP_ICON) {
+        eprintln!("cubby: {e}");
     }
     let spec = AppSpec {
         scenes: scenes::SCENES,
