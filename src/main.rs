@@ -177,6 +177,10 @@ static FONTS: &[&[u8]] = &[
 static ICON_FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/OpenMono-Icons.ttf")];
 
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("{}", env!("CUBBY_GIT_HASH"));
+        return;
+    }
     if std::env::args().any(|a| a == "--print-keys") {
         print!("{}", keymap::defaults_toml());
         return;

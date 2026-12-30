@@ -41,6 +41,7 @@
         "x86_64-linux"
       ];
       nodeModulesHashes.aarch64-darwin = "sha256-TTCOuptIbTZGUMVttpnZPzp4RIXwhHHtOjaY/sBuPKA=";
+      gitHash = self.dirtyShortRev or self.shortRev or "dev";
       pkgsFor = system: nixpkgs.legacyPackages.${system};
     in
     {
@@ -49,7 +50,7 @@
           pkgs = pkgsFor system;
           craneLib = crane.mkLib pkgs;
         in {
-          cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty opencode craneLib; };
+          cubby = pkgs.callPackage ./nix/cubby.nix { inherit ghostty opencode craneLib gitHash; };
           default = self.packages.${system}.cubby;
         }
         // lib.optionalAttrs (nodeModulesHashes ? ${system}) {
