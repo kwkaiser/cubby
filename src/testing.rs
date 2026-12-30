@@ -21,6 +21,7 @@ pub fn app() -> App {
     let mut s = App::init();
     s.headless = true;
     s.tags = Tags::default();
+    s.voice_call = Default::default();
     s.keys = Keymap::new(&Default::default()).0;
     s.toasts = Default::default();
     s

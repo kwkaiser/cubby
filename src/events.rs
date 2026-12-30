@@ -272,6 +272,7 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
                 s.tags.forget(&session);
                 s.auto_tags.forget(&session);
                 s.save_tags();
+                crate::voice_call::forget_session(s, &session);
             }
             let mut parents: Vec<String> = data["parentID"].as_str().map(str::to_owned).into_iter().collect();
             parents.extend(s.children.iter().filter(|(_, l)| l.iter().any(|i| *i.id == *session)).map(|(p, _)| p.clone()));

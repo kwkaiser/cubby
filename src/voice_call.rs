@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -148,9 +149,91 @@ struct Pending {
     waiting_notified: bool,
 }
 
+const TRANSCRIPTS_FILE: &str = "voice_transcripts.toml";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Role {
+    #[serde(rename = "You")]
+    You,
+    #[serde(rename = "Assistant")]
+    Assistant,
+}
+
+impl Role {
+    fn label(self) -> &'static str {
+        match self {
+            Self::You => "You",
+            Self::Assistant => "Assistant",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    role: Role,
+    text: String,
+}
+
+impl Entry {
+    fn from_line(line: &str) -> Option<Self> {
+        if let Some(text) = line.strip_prefix("user: ") {
+            return Some(Self { role: Role::You, text: text.to_owned() });
+        }
+        line.strip_prefix("assistant: ").map(|text| Self { role: Role::Assistant, text: text.to_owned() })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredTranscript {
+    #[serde(default)]
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Transcripts {
+    #[serde(default)]
+    sessions: BTreeMap<String, StoredTranscript>,
+}
+
+fn transcripts_path() -> Option<PathBuf> {
+    Some(crate::paths::state_dir()?.join(TRANSCRIPTS_FILE))
+}
+
+impl Transcripts {
+    fn load() -> Self {
+        transcripts_path().and_then(|path| Self::load_from(&path).ok()).unwrap_or_default()
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(body) => toml::from_str(&body).map_err(|_| "Couldn't read voice transcripts: invalid TOML".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Couldn't read voice transcripts: {e}")),
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::paths::write_private(path, &body).map_err(|e| format!("Couldn't save voice transcripts: {e}"))
+    }
+
+    fn get(&self, id: &str) -> &[Entry] {
+        self.sessions.get(id).map_or(&[], |transcript| transcript.entries.as_slice())
+    }
+
+    fn append(&mut self, id: &str, entry: Entry) {
+        self.sessions.entry(id.to_owned()).or_default().entries.push(entry);
+    }
+
+    fn forget(&mut self, id: &str) -> bool {
+        self.sessions.remove(id).is_some()
+    }
+}
+
 struct Call {
     status: Status,
     error: Option<String>,
+    session: Option<String>,
     audio: Option<AudioEngine>,
     audio_rx: Receiver<AudioEvent>,
     client: Option<RealtimeClient>,
@@ -176,11 +259,24 @@ struct Call {
 pub struct State {
     setup: Option<Setup>,
     call: Option<Call>,
+    transcripts: Transcripts,
 }
 
 impl State {
+    pub fn load() -> Self {
+        Self { transcripts: Transcripts::load(), ..Default::default() }
+    }
+
     pub fn setup_open(&self) -> bool { self.setup.is_some() }
     pub fn active(&self) -> bool { self.call.as_ref().is_some_and(|call| active_status(call.status)) }
+}
+
+fn save_transcripts(s: &App) {
+    if s.headless { return; }
+    let Some(path) = transcripts_path() else { return };
+    if let Err(e) = s.voice_call.transcripts.save_to(&path) {
+        eprintln!("{e}");
+    }
 }
 
 fn focus_setup(s: &mut App, target: &str, tx: &mut Tx) {
@@ -270,7 +366,7 @@ fn start_with_audio(
             let (_, audio_rx) = channel();
             let (_, events) = channel();
             begin(s, Call {
-                status: Status::Error, error: Some(e), audio: None, audio_rx, client: None, events,
+                status: Status::Error, error: Some(e), session: None, audio: None, audio_rx, client: None, events,
                 cues: None, cue_next: None, last_connecting: None,
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
@@ -286,7 +382,7 @@ fn start_with_audio(
     let client = RealtimeClient::connect(args.api_key, args.model, args.voice, instructions.clone(), tools(), event_tx);
     let cues = audio.cue_sink();
     let mut call = Call {
-        status: Status::Connecting, error: None, audio: Some(audio), audio_rx, client: Some(client), events,
+        status: Status::Connecting, error: None, session: None, audio: Some(audio), audio_rx, client: Some(client), events,
         cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
@@ -298,7 +394,10 @@ fn start_with_audio(
     tx.instant();
 }
 
-fn begin(s: &mut App, call: Call, tx: &mut Tx) {
+fn begin(s: &mut App, mut call: Call, tx: &mut Tx) {
+    if call.session.is_none() {
+        call.session = s.active.clone();
+    }
     s.voice_call.call = Some(call);
     s.open_panel(Panel::Voice, tx);
 }
@@ -387,6 +486,19 @@ fn end_or_dismiss(s: &mut App, tx: &mut Tx) {
         end_call(s, tx);
     } else {
         dismiss(s, tx);
+    }
+}
+
+pub fn close_on_session_switch(s: &mut App, tx: &mut Tx) {
+    if let Some(mut call) = s.voice_call.call.take() {
+        stop(&mut call);
+        tx.instant();
+    }
+}
+
+pub fn forget_session(s: &mut App, id: &str) {
+    if s.voice_call.transcripts.forget(id) {
+        save_transcripts(s);
     }
 }
 
@@ -599,6 +711,17 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
     }
     s.set_busy(&session, true);
     call.pending.push(Pending { session: session.clone(), call_id: call_id.into(), baseline, waiting_notified: false });
+    if call.session.as_deref() != Some(session.as_str()) {
+        let mut migrated = false;
+        for entry in call.transcript_delta.iter().filter_map(|line| Entry::from_line(line)) {
+            s.voice_call.transcripts.append(&session, entry);
+            migrated = true;
+        }
+        call.session = Some(session.clone());
+        if migrated {
+            save_transcripts(s);
+        }
+    }
     call.transcript_delta.clear();
     call.assistant_framing = None;
     tx.instant();
@@ -654,6 +777,12 @@ fn notify_pending(s: &App, call: &mut Call) {
     call.pending.retain(|p| !completed.contains(&p.session) && (s.transcripts.contains_key(&p.session) || s.session(&p.session).is_some()));
 }
 
+fn record_entry(s: &mut App, call: &Call, role: Role, text: &str) {
+    let Some(session) = call.session.as_deref() else { return };
+    s.voice_call.transcripts.append(session, Entry { role, text: text.to_owned() });
+    save_transcripts(s);
+}
+
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let Some(mut call) = s.voice_call.call.take() else { return false };
     if call.client.is_none() {
@@ -692,7 +821,14 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             }
             Event::SpeechStopped => call.speaking = false,
             Event::InputTranscriptDelta(delta) => call.user.push_str(&delta),
-            Event::InputTranscriptDone(text) => { call.user = text.clone(); call.user_done = true; if !text.trim().is_empty() { call.transcript_delta.push(format!("user: {text}")); } }
+            Event::InputTranscriptDone(text) => {
+                call.user = text.clone();
+                call.user_done = true;
+                if !text.trim().is_empty() {
+                    call.transcript_delta.push(format!("user: {text}"));
+                    record_entry(s, &call, Role::You, &text);
+                }
+            }
             Event::OutputTranscriptDelta(delta) => {
                 if call.new_assistant { call.assistant.clear(); call.assistant_done = false; call.new_assistant = false; call.assistant_framing = None; }
                 call.assistant.push_str(&delta);
@@ -705,6 +841,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     call.assistant_framing = None;
                 } else {
                     call.transcript_delta.push(format!("assistant: {text}"));
+                    record_entry(s, &call, Role::Assistant, &text);
                     call.assistant_framing = Some(text);
                 }
             }
@@ -746,22 +883,45 @@ fn button(p: &Pal, key: &'static str, label: &'static str, action: fn(&mut App, 
         .child(text(label).font(LABEL).color(p.text))
 }
 
-fn transcript_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
-    let mut out = Vec::new();
-    for line in &call.transcript_delta {
-        if let Some(text) = line.strip_prefix("user: ") {
-            out.push(("You", text.to_owned(), false));
-        } else if let Some(text) = line.strip_prefix("assistant: ") {
-            out.push(("Assistant", text.to_owned(), false));
-        } else {
-            out.push(("Voice", line.clone(), false));
-        }
+fn transcript_line(line: &str) -> (&'static str, String) {
+    if let Some(text) = line.strip_prefix("user: ") {
+        ("You", text.to_owned())
+    } else if let Some(text) = line.strip_prefix("assistant: ") {
+        ("Assistant", text.to_owned())
+    } else {
+        ("Voice", line.to_owned())
     }
+}
+
+fn live_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
+    let mut out = Vec::new();
     if !call.assistant.is_empty() && !call.assistant_done {
         out.push(("Assistant", call.assistant.clone(), true));
     }
     if !call.user.is_empty() && !call.user_done {
         out.push(("You", call.user.clone(), true));
+    }
+    out
+}
+
+fn transcript_entries(call: &Call) -> Vec<(&'static str, String, bool)> {
+    let mut out: Vec<_> = call.transcript_delta.iter().map(|line| {
+        let (role, text) = transcript_line(line);
+        (role, text, false)
+    }).collect();
+    out.extend(live_entries(call));
+    out
+}
+
+fn panel_entries(s: &App, call: Option<&Call>) -> Vec<(&'static str, String, bool)> {
+    let stored = s.active.as_deref().map(|id| s.voice_call.transcripts.get(id)).unwrap_or(&[]);
+    let mut out: Vec<_> = stored.iter().map(|entry| (entry.role.label(), entry.text.clone(), false)).collect();
+    let Some(call) = call else { return out };
+    let already_stored = !out.is_empty() && call.session.as_deref() == s.active.as_deref();
+    if already_stored {
+        out.extend(live_entries(call));
+    } else {
+        out.extend(transcript_entries(call));
     }
     out
 }
@@ -774,12 +934,33 @@ fn transcript_row(p: &Pal, index: usize, role: &'static str, content: String, li
         .child(text(content).font(BODY).color(p.text).wrap().grow(1.0).min_w(0.0))
 }
 
+fn transcript_list(rows: Vec<El>, stick_bottom: bool) -> El {
+    col().key("voice-transcript").w_full().grow(1.0).min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom })
+        .child(col().key("voice-transcript-list").w_full().gap(2.0).py(8.0).children(rows))
+}
+
 pub fn panel(s: &App, p: &Pal) -> El {
     let body = col().key("voice-panel").w_full().grow(1.0).min_h(0.0);
     let Some(call) = &s.voice_call.call else {
-        return body.px(16.0).py(16.0).gap(6.0)
-            .child(text("No active voice call").font(BODY).color(p.text))
-            .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap());
+        let entries = panel_entries(s, None);
+        if entries.is_empty() {
+            return body.px(16.0).py(16.0).gap(6.0)
+                .child(text("No active voice call").font(BODY).color(p.text))
+                .child(text("Use the phone button in the composer to start one.").font(LABEL).color(p.muted).wrap());
+        }
+        let title = s.active.as_deref().map(|id| session_title(s, id)).unwrap_or_else(|| "New session".into());
+        let head = col().key("voice-head").w_full().gap(8.0).px(16.0).pt(12.0).pb(12.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(row().key("voice-head-row").w_full().gap(8.0).center_y()
+                .child(text("Voice transcript").font(BODY).color(p.text))
+                .child(el().grow(1.0)))
+            .child(text(title).key("voice-session").font(LABEL).color(p.muted).max_lines(1));
+        let rows: Vec<El> = entries.into_iter()
+            .enumerate()
+            .map(|(i, (role, content, live))| transcript_row(p, i, role, content, live))
+            .collect();
+        return body.child(head).child(transcript_list(rows, false));
     };
     let (status, status_color) = match call.status {
         Status::Connecting => ("Connecting…", p.accent),
@@ -807,7 +988,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
     }
     actions = actions.child(button(p, "voice-end", if active { "End" } else { "Dismiss" }, end_or_dismiss));
     head = head.child(actions);
-    let mut rows: Vec<El> = transcript_entries(call)
+    let mut rows: Vec<El> = panel_entries(s, Some(call))
         .into_iter()
         .enumerate()
         .map(|(i, (role, content, live))| transcript_row(p, i, role, content, live))
@@ -819,11 +1000,7 @@ pub fn panel(s: &App, p: &Pal) -> El {
         let empty = if call.status == Status::Connecting { "Connecting…" } else { "No transcript yet." };
         rows.push(text(empty).key("voice-empty").font(LABEL).color(p.muted).px(16.0).py(8.0));
     }
-    body.child(head).child(
-        col().key("voice-transcript").w_full().grow(1.0).min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: active })
-            .child(col().key("voice-transcript-list").w_full().gap(2.0).py(8.0).children(rows)),
-    )
+    body.child(head).child(transcript_list(rows, active))
 }
 
 pub fn sidebar_button(p: &Pal) -> El {
@@ -921,7 +1098,7 @@ mod tests {
         let (_, events) = channel();
         Call {
             status: if client.is_some() { Status::Live } else { Status::Ended },
-            error: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
+            error: None, session: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
             handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
@@ -961,7 +1138,7 @@ mod tests {
             let cues: Box<dyn CueSink> = Box::new(RecordingCues(log.clone()));
             Self {
                 call: Call {
-                    status, error: None, audio: None, audio_rx, client, events,
+                    status, error: None, session: None, audio: None, audio_rx, client, events,
                     cues: Some(cues), cue_next: None, last_connecting: None, muted: false,
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
@@ -1473,7 +1650,7 @@ mod tests {
     fn live_call() -> Call {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
-        Call { status: Status::Live, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
+        Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript_delta: Vec::new(),
             handoffs: Default::default(), pending: Vec::new(), instructions: String::new() }
@@ -1578,7 +1755,7 @@ mod tests {
         let (_, audio_rx) = channel();
         let (_, events) = channel();
         Call {
-            status, error: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
+            status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript_delta: transcript, handoffs: Default::default(),
             pending: Vec::new(), instructions: String::new(),
@@ -1717,5 +1894,226 @@ mod tests {
         assert!(has_key(&tree, "voice-transcript"));
         assert!(has_key(&tree, "voice-entry-0"));
         assert!(has_key(&tree, "voice-entry-99"));
+    }
+
+    fn all_texts(s: &App) -> Vec<String> {
+        let p = session_view::palette::pal(true);
+        let mut all = Vec::new();
+        texts(&panel(s, &p), &mut all);
+        all
+    }
+
+    fn begin_call(s: &mut App) -> (std::sync::mpsc::Sender<Event>, std::sync::mpsc::Sender<AudioEvent>) {
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let (events, audio) = (h.events.clone(), h.audio.clone());
+        begin(s, h.call, &mut Tx::default());
+        (events, audio)
+    }
+
+    fn press(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if crate::on_key_capture(s, ev, tx) { true } else { crate::on_key(s, ev, tx) }
+    }
+
+    fn press_voice_panel_key(s: &mut App, tx: &mut Tx) {
+        let leader = KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods { ctrl: true, cmd: rune::KeyPlatform::current() != rune::KeyPlatform::Mac, ..Mods::NONE },
+        };
+        assert!(press(s, &leader, tx));
+        assert!(press(s, &KeyEvent { key: Key::Text("d".into()), mods: Mods::NONE }, tx));
+        assert!(press(s, &KeyEvent { key: Key::Text("v".into()), mods: Mods::NONE }, tx));
+    }
+
+    #[test]
+    fn transcripts_file_is_private_and_round_trips() {
+        let dir = crate::testing::temp_dir("voice-transcripts-file");
+        let path = dir.join(TRANSCRIPTS_FILE);
+        let mut transcripts = Transcripts::default();
+        transcripts.append("ses_a", Entry { role: Role::You, text: "hello".into() });
+        transcripts.append("ses_a", Entry { role: Role::Assistant, text: "hi".into() });
+        transcripts.append("ses_b", Entry { role: Role::You, text: "other".into() });
+        transcripts.save_to(&path).unwrap();
+        let loaded = Transcripts::load_from(&path).unwrap();
+        assert_eq!(loaded, transcripts);
+        assert_eq!(loaded.get("ses_a"), &[Entry { role: Role::You, text: "hello".into() }, Entry { role: Role::Assistant, text: "hi".into() }]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn transcript_is_saved_per_session_and_survives_switch_and_reload() {
+        let dir = crate::testing::temp_dir("voice-transcript-switch");
+        let path = dir.join(TRANSCRIPTS_FILE);
+        let mut s = crate::testing::app_with(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.active = Some("ses_a".into());
+        let (events, _audio) = begin_call(&mut s);
+        events.send(Event::InputTranscriptDone("hello a".into())).unwrap();
+        events.send(Event::OutputTranscriptDone("hi a".into())).unwrap();
+        poll(&mut s, &mut tx);
+        assert_eq!(s.voice_call.transcripts.get("ses_a").len(), 2);
+        s.voice_call.transcripts.save_to(&path).unwrap();
+
+        s.open_session("ses_b", &mut tx);
+        assert!(s.voice_call.call.is_none());
+        let all = all_texts(&s);
+        assert!(!all.iter().any(|t| t == "hello a"));
+        assert!(all.iter().any(|t| t == "No active voice call"));
+
+        let (events, _audio) = begin_call(&mut s);
+        events.send(Event::InputTranscriptDone("hello b".into())).unwrap();
+        events.send(Event::OutputTranscriptDone("hi b".into())).unwrap();
+        poll(&mut s, &mut tx);
+        s.voice_call.transcripts.save_to(&path).unwrap();
+        end_call(&mut s, &mut tx);
+        dismiss(&mut s, &mut tx);
+        let all = all_texts(&s);
+        assert!(all.iter().any(|t| t == "hello b"));
+        assert!(!all.iter().any(|t| t == "hello a"));
+
+        let loaded = Transcripts::load_from(&path).unwrap();
+        let mut restarted = crate::testing::app_with(&["ses_a", "ses_b"]);
+        restarted.voice_call.transcripts = loaded;
+        restarted.active = Some("ses_a".into());
+        let all = all_texts(&restarted);
+        assert!(all.iter().any(|t| t == "hello a"));
+        assert!(all.iter().any(|t| t == "hi a"));
+        assert!(!all.iter().any(|t| t == "hello b"));
+        restarted.open_session("ses_b", &mut Tx::default());
+        let all = all_texts(&restarted);
+        assert!(all.iter().any(|t| t == "hello b"));
+        assert!(!all.iter().any(|t| t == "hello a"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delegation_keeps_saved_voice_transcript() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let mut tx = Tx::default();
+        let (events, _audio) = begin_call(&mut s);
+        events.send(Event::InputTranscriptDone("check the test".into())).unwrap();
+        events.send(Event::OutputTranscriptDone("starting".into())).unwrap();
+        poll(&mut s, &mut tx);
+        let mut call = s.voice_call.call.take().expect("call");
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Run the test", &mut tx)["status"], "sent");
+        assert!(call.transcript_delta.is_empty());
+        let entries = s.voice_call.transcripts.get("ses_a");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "check the test");
+        assert_eq!(entries[1].text, "starting");
+        s.voice_call.call = Some(call);
+        let all = all_texts(&s);
+        assert_eq!(all.iter().filter(|t| *t == "check the test").count(), 1);
+        assert_eq!(all.iter().filter(|t| *t == "starting").count(), 1);
+        assert!(all.iter().any(|t| t == "You"));
+        assert!(all.iter().any(|t| t == "Assistant"));
+    }
+
+    #[test]
+    fn draft_delegation_attaches_call_transcript_to_created_session() {
+        let mut s = crate::testing::app_with(&[]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        let mut tx = Tx::default();
+        assert!(s.active.is_none());
+        let (events, _audio) = begin_call(&mut s);
+        events.send(Event::InputTranscriptDone("draft question".into())).unwrap();
+        events.send(Event::OutputTranscriptDone("draft answer".into())).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(s.voice_call.transcripts.sessions.is_empty());
+        let mut call = s.voice_call.call.take().expect("call");
+        assert!(call.session.is_none());
+        assert_eq!(delegate(&mut s, &mut call, "call_1", "Do the work", &mut tx)["status"], "sent");
+        let id = s.active.clone().expect("created session");
+        assert_eq!(call.session.as_deref(), Some(id.as_str()));
+        assert!(call.transcript_delta.is_empty());
+        let entries = s.voice_call.transcripts.get(&id);
+        assert_eq!(entries, vec![
+            Entry { role: Role::You, text: "draft question".into() },
+            Entry { role: Role::Assistant, text: "draft answer".into() },
+        ]);
+        s.voice_call.call = Some(call);
+        dismiss(&mut s, &mut tx);
+        let all = all_texts(&s);
+        assert!(all.iter().any(|t| t == "draft question"));
+        assert!(all.iter().any(|t| t == "draft answer"));
+    }
+
+    #[test]
+    fn switching_sessions_ends_active_call_and_loads_new_transcript() {
+        let mut s = crate::testing::app_with(&["ses_a", "ses_b"]);
+        let mut tx = Tx::default();
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "only a".into() });
+        s.voice_call.transcripts.append("ses_b", Entry { role: Role::You, text: "only b".into() });
+        s.active = Some("ses_a".into());
+        let h = Harness::new(Status::Live, Some(RealtimeClient::stub()));
+        let _events = h.events.clone();
+        let _audio = h.audio.clone();
+        let log = h.log.clone();
+        begin(&mut s, h.call, &mut tx);
+        assert!(s.voice_call.active());
+        assert_eq!(s.panel, Some(Panel::Voice));
+
+        s.open_session("ses_b", &mut tx);
+        assert_eq!(s.active.as_deref(), Some("ses_b"));
+        assert!(s.voice_call.call.is_none());
+        assert!(!s.voice_call.active());
+        assert!(s.voice_call.setup.is_none());
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert!(log.lock().unwrap().contains(&CueCall::Clear));
+        let all = all_texts(&s);
+        assert!(all.iter().any(|t| t == "only b"));
+        assert!(!all.iter().any(|t| t == "only a"));
+
+        s.open_session("ses_a", &mut tx);
+        assert!(s.voice_call.call.is_none());
+        let all = all_texts(&s);
+        assert!(all.iter().any(|t| t == "only a"));
+        assert!(!all.iter().any(|t| t == "only b"));
+    }
+
+    #[test]
+    fn panel_shows_saved_transcript_with_live_partial_entries() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        s.active = Some("ses_a".into());
+        s.voice_call.transcripts.append("ses_a", Entry { role: Role::You, text: "saved".into() });
+        let mut call = test_call(Status::Live, vec!["user: saved".into()]);
+        call.session = Some("ses_a".into());
+        call.assistant = "partial reply".into();
+        call.assistant_done = false;
+        s.voice_call.call = Some(call);
+        let all = all_texts(&s);
+        assert_eq!(all.iter().filter(|t| *t == "saved").count(), 1);
+        assert!(all.iter().any(|t| t == "partial reply"));
+        assert!(all.iter().any(|t| t == "Assistant …"));
+    }
+
+    #[test]
+    fn voice_panel_key_toggles_without_ending_active_call() {
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        let mut tx = Tx::default();
+        s.active = Some("ses_a".into());
+        let (events, _audio) = begin_call(&mut s);
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert!(s.voice_call.active());
+
+        press_voice_panel_key(&mut s, &mut tx);
+        assert_eq!(s.panel, None);
+        assert!(s.voice_call.active());
+        assert!(s.voice_call.call.as_ref().is_some_and(|call| call.status == Status::Live));
+
+        press_voice_panel_key(&mut s, &mut tx);
+        assert_eq!(s.panel, Some(Panel::Voice));
+        assert!(s.voice_call.active());
+        events.send(Event::InputTranscriptDone("still listening".into())).unwrap();
+        poll(&mut s, &mut tx);
+        assert!(s.voice_call.transcripts.get("ses_a").iter().any(|entry| entry.text == "still listening"));
     }
 }

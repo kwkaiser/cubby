@@ -218,7 +218,7 @@ impl App {
             plugin_field_parked: None,
             plugin_task: RefCell::new(None),
             dictation: Default::default(),
-            voice_call: Default::default(),
+            voice_call: crate::voice_call::State::load(),
             leader_dictate: false,
             blurred: false,
             dark: true,
@@ -356,6 +356,7 @@ impl App {
     }
 
     pub(crate) fn enter_session(&mut self, id: &str, tx: &mut Tx) {
+        crate::voice_call::close_on_session_switch(self, tx);
         self.active = Some(id.to_owned());
         self.edit = self.drafts.remove(id).unwrap_or_default();
         suggestions::suggest_drop(self);
@@ -451,6 +452,7 @@ impl App {
 
     pub fn new_session(&mut self, tx: &mut Tx) {
         crate::dictation::cancel(self);
+        crate::voice_call::close_on_session_switch(self, tx);
         self.park_draft();
         self.drafts.remove(DRAFT_KEY);
         self.active = None;
@@ -473,12 +475,14 @@ impl App {
         self.tags.forget(id);
         self.auto_tags.forget(id);
         self.save_tags();
+        crate::voice_call::forget_session(self, id);
         self.transcripts.remove(id);
         self.drafts.remove(id);
         self.busy.remove(id);
         self.view.ends.forget(id);
         self.confirm = None;
         if self.active.as_deref() == Some(id) {
+            crate::voice_call::close_on_session_switch(self, tx);
             self.active = None;
             self.edit = TextEdit::new("");
             self.edit.focused = true;

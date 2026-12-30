@@ -76,7 +76,7 @@ fn leader_d_sequences_toggle_panels_and_return_to_the_session() {
 }
 
 #[test]
-fn leader_d_voice_opens_the_voice_panel() {
+fn leader_d_voice_toggles_the_voice_panel() {
     let mut s = app();
     let mut tx = Tx::default();
     s.sessions.push(session("ses_a", "A", "/tmp", 100));
@@ -85,6 +85,9 @@ fn leader_d_voice_opens_the_voice_panel() {
     leader_sequence(&mut s, ["d", "v"], &mut tx);
     assert_eq!(s.panel, Some(Panel::Voice));
     assert!(!s.edit.focused);
+    leader_sequence(&mut s, ["d", "v"], &mut tx);
+    assert_eq!(s.panel, None);
+    assert!(s.edit.focused);
     leader_sequence(&mut s, ["d", "v"], &mut tx);
     assert_eq!(s.panel, Some(Panel::Voice));
     s.panel = Some(Panel::Steps);
