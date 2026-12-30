@@ -1,6 +1,8 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use opencode_feature_mcp::{self as mcp, Mcp, McpHost, McpJob, McpReply};
+use opencode_kit::async_task::BoxFuture;
 use opencode_kit::servers::ServerKey;
 use opencode_pickers::PickerHost;
 use opencode_ui::widgets::LABEL;
@@ -109,30 +111,15 @@ impl McpHost for App {
         let _ = tx.open_url_redacted(url);
     }
     fn spawn_job(&mut self, job: McpJob) {
-        let send = self.mcp.replies.0.clone();
-        let waker = self.waker.clone();
-        let (delay, request, reply) = match job {
-            McpJob::Server { delay, request } => (delay, Some(request), None),
-            McpJob::Timer { delay, reply } => (delay, None, Some(reply)),
-            McpJob::Defer { reply } => (std::time::Duration::ZERO, None, Some(reply)),
+        let (delay, work): (Duration, BoxFuture<'static, McpReply>) = match job {
+            McpJob::Server { delay, request } => {
+                let Some(server) = self.server() else { return };
+                (delay, Box::pin(async move { mcp::execute_request(&server, request).await }))
+            }
+            McpJob::Timer { delay, reply } => (delay, Box::pin(async { reply })),
+            McpJob::Defer { reply } => (Duration::ZERO, Box::pin(async { reply })),
         };
-        let server = self.server();
-        if request.is_some() && server.is_none() {
-            return;
-        }
-        let _ = opencode_kit::async_task::spawn_async("cubby-mcp", async move {
-            if !delay.is_zero() {
-                opencode_kit::async_task::sleep_async(delay).await;
-            }
-            let reply = match (request, server) {
-                (Some(request), Some(srv)) => mcp::execute_request(&srv, request).await,
-                _ => reply.unwrap_or(McpReply::None),
-            };
-            let _ = send.send(reply);
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        crate::ui::deliver("cubby-mcp", self.waker.clone(), self.mcp.replies.0.clone(), delay, work);
     }
 }
 
@@ -253,12 +240,16 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::app;
+    use crate::testing::{self, app, wake_channel};
     use crate::keymap::Scope;
     use opencode_feature_composer_input::slash::SlashHost;
-    use opencode_feature_mcp::Detail;
+    use opencode_feature_mcp::{Detail, McpRequest};
+    use opencode_kit::client::Server;
     use opencode_kit::integration::{McpServer, McpStatus};
     use rune::{Key, KeyEvent, Mods};
+    use std::sync::Arc;
+
+    const WAIT: Duration = Duration::from_secs(5);
 
     fn press(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::on_key_capture(s, ev, tx) || crate::on_key(s, ev, tx)
@@ -377,5 +368,38 @@ mod tests {
         assert_eq!(s.keys.label(Scope::Leader, "mcp"), "m");
         assert!(!s.keys.label(Scope::Global, "mcp").is_empty());
         assert!(s.builtin_slash_commands().iter().any(|c| c.id == "cubby.mcp" && c.name == "mcp"));
+    }
+
+    #[test]
+    fn server_jobs_are_dropped_without_a_server() {
+        let mut s = app();
+        let (waker, _woken) = wake_channel();
+        s.waker = Some(waker.clone());
+        let request = McpRequest::ListServers { dir: "/work".into() };
+        McpHost::spawn_job(&mut s, McpJob::Server { delay: Duration::from_secs(1), request });
+        assert_eq!(Arc::strong_count(&waker), 2);
+        assert!(s.mcp.replies.1.try_recv().is_err());
+    }
+
+    #[test]
+    fn server_jobs_deliver_the_request_result() {
+        let mut s = app();
+        testing::connect(&mut s, Server::new("http://127.0.0.1:1"));
+        let request = McpRequest::ListServers { dir: "/work".into() };
+        McpHost::spawn_job(&mut s, McpJob::Server { delay: Duration::ZERO, request });
+        assert!(matches!(s.mcp.replies.1.recv_timeout(WAIT), Ok(McpReply::ServersListed { result: Err(_), .. })));
+    }
+
+    #[test]
+    fn timer_and_deferred_replies_need_no_server() {
+        let mut s = app();
+        let (waker, woken) = wake_channel();
+        s.waker = Some(waker);
+        let timer = McpJob::Timer { delay: Duration::from_millis(1), reply: McpReply::None };
+        for job in [timer, McpJob::Defer { reply: McpReply::None }] {
+            McpHost::spawn_job(&mut s, job);
+            woken.recv_timeout(WAIT).unwrap();
+            assert!(matches!(s.mcp.replies.1.try_recv(), Ok(McpReply::None)));
+        }
     }
 }
