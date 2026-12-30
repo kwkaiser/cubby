@@ -169,7 +169,7 @@ fn top(key: &str) -> Option<f32> {
 }
 
 fn bottom() -> f32 {
-    let root = rune::memo::layout_with("root", |[_, y, _, h]: [f32; 4]| y + h);
+    let root = rune::memo::layout_with("window", |[_, y, _, h]: [f32; 4]| y + h);
     let covered = ["composer", "composer-dock", "dock"].into_iter().filter_map(top).reduce(f32::min);
     root.zip(covered).map_or(EDGE, |(root, covered)| (root - covered).max(0.0) + EDGE)
 }

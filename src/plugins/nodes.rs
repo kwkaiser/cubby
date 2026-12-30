@@ -60,7 +60,9 @@ pub fn markdown(a: &mut NodeArgs) -> Result<El, String> {
             press.run(app, tx, vec![("href", Data::String(url.to_owned()))]);
         }) as Rc<dyn Fn(&mut App, &str, &mut Tx)>
     });
-    Ok(session_view::style::markdown_plugin::<App>(&p, &source, streaming, style, &[], selectable, on_link.is_some(), on_link))
+    Ok(crate::diagrams::width_scope(width, || {
+        session_view::style::markdown_plugin::<App>(&p, &source, streaming, style, &[], selectable, on_link.is_some(), on_link)
+    }))
 }
 
 pub fn key_name(ev: &KeyEvent) -> Option<String> {
@@ -195,8 +197,11 @@ pub fn code(a: &mut NodeArgs) -> Result<El, String> {
     let longest = content.lines().map(|l| l.matches('`').count()).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     let source = format!("{fence}{lang}\n{}\n{fence}", content.trim_end_matches('\n'));
-    let style = session_view::style::markdown_style(&p, p.text, session_view::style::content_w());
-    let el = col().w_full().child(session_view::style::markdown_plugin::<App>(&p, &source, false, style, &[], true, false, None));
+    let width = session_view::style::content_w();
+    let style = session_view::style::markdown_style(&p, p.text, width);
+    let el = col().w_full().child(crate::diagrams::width_scope(width, || {
+        session_view::style::markdown_plugin::<App>(&p, &source, false, style, &[], true, false, None)
+    }));
     Ok(match a.string("key") {
         Some(k) => el.key(k.to_owned()),
         None => el,
