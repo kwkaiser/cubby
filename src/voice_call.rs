@@ -28,6 +28,7 @@ const TICK: Duration = Duration::from_millis(25);
 const SCREEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELF_ECHO_TAIL: Duration = Duration::from_millis(400);
 const VOICE_HOLD: Duration = Duration::from_millis(800);
+const DELEGATE_WAIT: Duration = Duration::from_millis(1000);
 const PREROLL_CHUNKS: usize = (300 / CHUNK_MS) as usize;
 pub(crate) const MODEL_PICKER_KEY: &str = "voice-model";
 pub(crate) const VOICE_PICKER_KEY: &str = "voice-voice";
@@ -262,6 +263,12 @@ struct Pending {
     call_id: String,
     baseline: usize,
     waiting_notified: bool,
+}
+
+struct DeferredDelegate {
+    call_id: String,
+    arguments: String,
+    due: Instant,
 }
 
 const TRANSCRIPTS_FILE: &str = "voice_transcripts.toml";
@@ -511,6 +518,8 @@ struct Call {
     screen: Screen,
     handoffs: crate::voice::Handoffs,
     pending: Vec<Pending>,
+    deferred: Vec<DeferredDelegate>,
+    user_activity: Option<Instant>,
     instructions: String,
     gate: MicGate,
     deliveries: Deliveries,
@@ -850,8 +859,8 @@ fn start_with_endpoint(
                 cues: None, cue_next: None, last_connecting: None,
                 muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                 assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-                screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
-                gate: MicGate::default(), deliveries: Deliveries::default(),
+                screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(),
+                user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
             }, tx);
             tx.instant();
             return;
@@ -867,8 +876,8 @@ fn start_with_endpoint(
         cues: Some(Box::new(cues)), cue_next: None, last_connecting: None,
         muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
         assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-        screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions,
-        gate: MicGate::new(barge_in), deliveries: Deliveries::default(),
+        screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(),
+        user_activity: None, instructions, gate: MicGate::new(barge_in), deliveries: Deliveries::default(),
     };
     begin_connecting_cues(&mut call, Instant::now());
     begin(s, call, tx);
@@ -1080,12 +1089,12 @@ fn instructions(s: &App) -> String {
     } else {
         String::new()
     };
-    format!("You are the OpenCode voice assistant. Speak naturally and concisely in one to three sentences. Do not speak markdown, code, paths, or IDs. Delegate requests for work with delegate, then briefly acknowledge that work started without claiming it is done. Never claim work is done until a [Session update] reports the result. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {sleep}{context}")
+    format!("You are the OpenCode voice assistant. Speak naturally and concisely in one to three sentences. Do not speak markdown, code, paths, or IDs. Wait until the user has clearly finished speaking, including about a second of silence, before calling delegate; brief pauses are not the end of their request. If they resume speaking, wait and include everything they said. If delegate reports that the user is still speaking, wait for them to finish and call delegate again with their complete request. Delegate requests for work with delegate, then briefly acknowledge that work started without claiming it is done. Never claim work is done until a [Session update] reports the result. Use read_session for status questions. Ignore side chatter not addressed to you. Do not speak until the user speaks. {sleep}{context}")
 }
 
 fn tools() -> Vec<ToolDef> {
     vec![
-        ToolDef { name: "delegate".into(), description: "Send the user's work request to the coding session.".into(), parameters: json!({
+        ToolDef { name: "delegate".into(), description: "Send the user's work request to the coding session after they have clearly finished speaking.".into(), parameters: json!({
             "type":"object", "properties":{"instruction":{"type":"string","description":"The user's request, written as clear instructions for the coding session"}},
             "required":["instruction"], "additionalProperties":false
         }) },
@@ -1250,10 +1259,24 @@ fn delegate(s: &mut App, call: &mut Call, call_id: &str, instruction: &str, tx: 
     json!({"status":"sent", "session":session_title(s, &session)})
 }
 
-fn tool_call(s: &mut App, call: &mut Call, call_id: String, name: &str, arguments: &str, tx: &mut Tx) {
-    let result = match name {
+fn tool_call(s: &mut App, call: &mut Call, call_id: String, name: &str, arguments: &str, now: Instant, tx: &mut Tx) {
+    if name == "delegate" {
+        if serde_json::from_str::<DelegateArgs>(arguments).is_err() {
+            finish_tool(call, call_id, json!({"error":"invalid delegate arguments"}));
+            return;
+        }
+        let due = call.user_activity.map_or(now + DELEGATE_WAIT, |at| (at + DELEGATE_WAIT).max(now));
+        call.deferred.push(DeferredDelegate { call_id, arguments: arguments.to_owned(), due });
+        return;
+    }
+    let result = execute_tool(s, call, &call_id, name, arguments, tx);
+    finish_tool(call, call_id, result);
+}
+
+fn execute_tool(s: &mut App, call: &mut Call, call_id: &str, name: &str, arguments: &str, tx: &mut Tx) -> Value {
+    match name {
         "delegate" => match serde_json::from_str::<DelegateArgs>(arguments) {
-            Ok(args) => delegate(s, call, &call_id, &args.instruction, tx),
+            Ok(args) => delegate(s, call, call_id, &args.instruction, tx),
             Err(_) => json!({"error":"invalid delegate arguments"}),
         },
         "read_session" => match serde_json::from_str::<ReadArgs>(arguments) {
@@ -1261,10 +1284,35 @@ fn tool_call(s: &mut App, call: &mut Call, call_id: String, name: &str, argument
             Err(_) => json!({"error":"invalid read_session arguments"}),
         },
         _ => json!({"error":"unknown tool"}),
-    };
+    }
+}
+
+fn finish_tool(call: &Call, call_id: String, result: Value) {
     if let Some(client) = &call.client {
         client.send(Command::FunctionOutput { call_id, output: result.to_string() });
         client.send(Command::CreateResponse);
+    }
+}
+
+fn cancel_deferred(call: &mut Call) {
+    let cancelled = std::mem::take(&mut call.deferred);
+    let Some(client) = &call.client else { return };
+    for deferred in cancelled {
+        let output = json!({"status":"deferred","reason":"The user is still speaking. Wait for them to finish, then call delegate again with their complete request."});
+        client.send(Command::FunctionOutput { call_id: deferred.call_id, output: output.to_string() });
+    }
+}
+
+fn flush_deferred(s: &mut App, call: &mut Call, now: Instant, tx: &mut Tx) {
+    let mut due = Vec::new();
+    let mut waiting = Vec::new();
+    for deferred in call.deferred.drain(..) {
+        if now >= deferred.due { due.push(deferred); } else { waiting.push(deferred); }
+    }
+    call.deferred = waiting;
+    for deferred in due {
+        let result = execute_tool(s, call, &deferred.call_id, "delegate", &deferred.arguments, tx);
+        finish_tool(call, deferred.call_id, result);
     }
 }
 
@@ -1358,6 +1406,8 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
             Event::Disconnected(e) => failure = Some((Status::Ended, e)),
             Event::Error(e) => failure = Some((Status::Error, e)),
             Event::SpeechStarted => {
+                call.user_activity = Some(now);
+                cancel_deferred(&mut call);
                 if !call.assistant_done && !call.assistant.trim().is_empty() {
                     record_entry(s, &call, Role::Assistant, &call.assistant);
                 }
@@ -1375,15 +1425,18 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                 call.assistant_framing = None;
             }
             Event::SpeechStopped => {
+                call.user_activity = Some(now);
                 call.speaking = false;
                 if screening { call.screen.hold(Instant::now()); }
             }
             Event::InputTranscriptDelta(delta) => {
+                call.user_activity = Some(now);
                 call.user.push_str(&delta);
                 if screening && WakeMode::Call.hears(&call.user) { failure = Some(asleep(&mut call)); }
             }
             Event::InputTranscriptDone(text) if screening && WakeMode::Call.hears(&text) => failure = Some(asleep(&mut call)),
             Event::InputTranscriptDone(text) => {
+                call.user_activity = Some(now);
                 call.screen.release();
                 call.user = text.clone();
                 call.user_done = true;
@@ -1417,7 +1470,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
                     if let Some(item) = item { call.deliveries.add(item, samples); }
                 }
             }
-            Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, tx),
+            Event::FunctionCall { call_id, name, arguments } => tool_call(s, &mut call, call_id, &name, &arguments, now, tx),
             Event::ResponseDone => {
                 finalize_assistant(&mut call);
                 call.assistant_framing = None;
@@ -1437,6 +1490,7 @@ fn poll_call(s: &mut App, tx: &mut Tx) -> bool {
         changed = true;
     } else {
         poll_cues(&mut call, Instant::now());
+        flush_deferred(s, &mut call, Instant::now(), tx);
         let current = instructions(s);
         if current != call.instructions {
             if let Some(client) = &call.client { client.send(Command::UpdateInstructions(current.clone())); }
@@ -1735,8 +1789,8 @@ mod tests {
             error: None, session: None, audio: None, audio_rx, client, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(),
-            gate: MicGate::default(), deliveries: Deliveries::default(),
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(),
+            user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
 
@@ -1778,7 +1832,7 @@ mod tests {
                     user: String::new(), user_done: false, speaking: false, assistant: String::new(),
                     assistant_framing: None, assistant_done: false, new_assistant: true,
                     transcript: Vec::new(), transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(), pending: Vec::new(),
-                    instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
+                    deferred: Vec::new(), user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
                 },
                 events: event_tx,
                 audio: audio_tx,
@@ -2390,6 +2444,81 @@ mod tests {
     }
 
     #[test]
+    fn delegate_waits_for_user_silence_and_cancels_when_speech_resumes() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let h = Harness::new(Status::Live, Some(client));
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let (events, _audio, _log) = h.install(&mut s);
+        let mut tx = Tx::default();
+        events.send(Event::InputTranscriptDone("Fix the".into())).unwrap();
+        events.send(Event::FunctionCall {
+            call_id: "call_1".into(),
+            name: "delegate".into(),
+            arguments: r#"{"instruction":"Fix the"}"#.into(),
+        }).unwrap();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert_eq!(call.deferred.len(), 1);
+        assert!(call.pending.is_empty());
+        assert!(s.transcripts["ses_a"].messages.is_empty());
+        assert!(!sent.try_iter().any(|command| matches!(command, Command::FunctionOutput { .. })));
+
+        events.send(Event::SpeechStarted).unwrap();
+        assert!(poll(&mut s, &mut tx));
+        let call = s.voice_call.call.as_ref().unwrap();
+        assert!(call.deferred.is_empty());
+        assert!(call.pending.is_empty());
+        assert!(s.transcripts["ses_a"].messages.is_empty());
+        let commands: Vec<_> = sent.try_iter().collect();
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            Command::FunctionOutput { call_id, output } if call_id == "call_1" && output.contains("still speaking")
+        )));
+        assert!(!commands.iter().any(|command| matches!(command, Command::CreateResponse)));
+    }
+
+    #[test]
+    fn deferred_delegate_dispatches_after_the_wait() {
+        let (client, sent) = RealtimeClient::recording(true);
+        let h = Harness::new(Status::Live, Some(client));
+        let mut s = crate::testing::app_with(&["ses_a"]);
+        crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
+        s.active = Some("ses_a".into());
+        s.transcripts.insert("ses_a".into(), Transcript::new("ses_a".into(), Vec::new()));
+        let (events, _audio, _log) = h.install(&mut s);
+        let mut tx = Tx::default();
+        events.send(Event::InputTranscriptDone("Fix the test".into())).unwrap();
+        events.send(Event::FunctionCall {
+            call_id: "call_1".into(),
+            name: "delegate".into(),
+            arguments: r#"{"instruction":"Fix the test"}"#.into(),
+        }).unwrap();
+        assert!(poll(&mut s, &mut tx));
+        let mut call = s.voice_call.call.take().unwrap();
+        assert_eq!(call.deferred.len(), 1);
+        let due = call.deferred[0].due;
+        assert_eq!(due, call.user_activity.unwrap() + DELEGATE_WAIT);
+        flush_deferred(&mut s, &mut call, due - Duration::from_millis(1), &mut tx);
+        assert_eq!(call.deferred.len(), 1);
+        assert!(s.transcripts["ses_a"].messages.is_empty());
+        flush_deferred(&mut s, &mut call, due, &mut tx);
+        assert!(call.deferred.is_empty());
+        assert_eq!(call.pending.len(), 1);
+        assert_eq!(s.transcripts["ses_a"].messages.len(), 1);
+        assert!(matches!(&s.transcripts["ses_a"].messages[0], Message::User { text, .. } if text.with_str(crate::voice::is_delegation)));
+        let commands: Vec<_> = sent.try_iter().collect();
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            Command::FunctionOutput { call_id, output } if call_id == "call_1" && output.contains("sent")
+        )));
+        assert!(commands.iter().any(|command| matches!(command, Command::CreateResponse)));
+        s.voice_call.call = Some(call);
+    }
+
+    #[test]
     fn delegation_creates_a_session_without_clearing_the_draft() {
         let mut s = crate::testing::app_with(&[]);
         crate::testing::connect(&mut s, opencode_kit::client::Server::anonymous("http://127.0.0.1:1"));
@@ -2459,7 +2588,8 @@ mod tests {
         Call { status: Status::Live, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None,
             muted: false, user: String::new(), user_done: false, speaking: false, assistant: String::new(),
             assistant_framing: None, assistant_done: false, new_assistant: true, transcript: Vec::new(), transcript_delta: Vec::new(),
-            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default() }
+            screen: Default::default(), handoffs: Default::default(), pending: Vec::new(), deferred: Vec::new(), user_activity: None,
+            instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default() }
     }
 
     fn last_user_prompt(s: &App, session: &str) -> String {
@@ -2573,7 +2703,7 @@ mod tests {
             status, error: None, session: None, audio: None, audio_rx, client: None, events, cues: None, cue_next: None, last_connecting: None, muted: false,
             user: String::new(), user_done: false, speaking: false, assistant: String::new(), assistant_framing: None,
             assistant_done: false, new_assistant: true, transcript: entries, transcript_delta: Vec::new(), screen: Default::default(), handoffs: Default::default(),
-            pending: Vec::new(), instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
+            pending: Vec::new(), deferred: Vec::new(), user_activity: None, instructions: String::new(), gate: MicGate::default(), deliveries: Deliveries::default(),
         }
     }
 
