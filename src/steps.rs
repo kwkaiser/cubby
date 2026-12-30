@@ -16,7 +16,7 @@ use crate::app::{App, Panel};
 
 const CLOSE_SETTLE: f64 = 0.5;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Thought,
     Command,
@@ -92,20 +92,38 @@ fn short_path(path: &str, dir: &str) -> String {
     path.strip_prefix(dir).map(|p| p.trim_start_matches('/')).filter(|p| !p.is_empty()).unwrap_or(path).to_owned()
 }
 
-fn classify(name: &str, input: &Value, dir: &str) -> (Kind, String, Option<String>) {
-    let path = || str_field(input, &["filePath", "path", "file"]).map(|p| short_path(&p, dir));
+fn tool_kind(name: &str) -> Kind {
     match name {
-        "bash" | "shell" => (Kind::Command, "Ran".into(), str_field(input, &["command"])),
-        "read" => (Kind::Read, "Read".into(), path()),
-        "edit" | "multiedit" | "patch" | "apply_patch" => (Kind::Edit, "Edited".into(), path()),
-        "write" => (Kind::Edit, "Wrote".into(), path()),
-        "grep" => (Kind::Search, "Searched for".into(), str_field(input, &["pattern", "query"])),
-        "glob" | "list" | "ls" => (Kind::Search, "Listed".into(), str_field(input, &["pattern", "path"])),
-        "webfetch" | "websearch" | "fetch" => (Kind::Web, "Fetched".into(), str_field(input, &["url", "query"])),
-        "task" => (Kind::Agent, "Delegated".into(), str_field(input, &["description", "prompt"])),
-        "todowrite" | "todoread" => (Kind::Todo, "Updated todos".into(), None),
-        other => (Kind::Tool, other.to_owned(), None),
+        "bash" | "shell" => Kind::Command,
+        "read" => Kind::Read,
+        "edit" | "multiedit" | "patch" | "apply_patch" | "write" => Kind::Edit,
+        "grep" | "glob" | "list" | "ls" => Kind::Search,
+        "webfetch" | "websearch" | "fetch" => Kind::Web,
+        "task" => Kind::Agent,
+        "todowrite" | "todoread" => Kind::Todo,
+        _ => Kind::Tool,
     }
+}
+
+fn describe(kind: Kind, name: &str, input: &Value, dir: &str) -> (String, Option<String>) {
+    let (verb, object) = match kind {
+        Kind::Command => ("Ran", str_field(input, &["command"])),
+        Kind::Read | Kind::Edit => {
+            let verb = match name {
+                "read" => "Read",
+                "write" => "Wrote",
+                _ => "Edited",
+            };
+            (verb, str_field(input, &["filePath", "path", "file"]).map(|p| short_path(&p, dir)))
+        }
+        Kind::Search if name == "grep" => ("Searched for", str_field(input, &["pattern", "query"])),
+        Kind::Search => ("Listed", str_field(input, &["pattern", "path"])),
+        Kind::Web => ("Fetched", str_field(input, &["url", "query"])),
+        Kind::Agent => ("Delegated", str_field(input, &["description", "prompt"])),
+        Kind::Todo => ("Updated todos", None),
+        Kind::Tool | Kind::Thought | Kind::Note => (name, None),
+    };
+    (verb.to_owned(), object)
 }
 
 fn kind_icon(kind: Kind) -> &'static Icon {
@@ -138,11 +156,11 @@ pub fn turn_range(t: &Transcript, first: Option<&str>) -> Option<std::ops::Range
     (start < end).then_some(start..end)
 }
 
-pub fn collect(t: &Transcript, range: std::ops::Range<usize>, dir: &str, busy: bool) -> Run {
-    let mut steps = Vec::new();
+fn scan(t: &Transcript, range: std::ops::Range<usize>, mut visit: impl FnMut(usize, &str, usize, &Part)) -> (Option<i64>, Option<i64>) {
     let mut started = None;
     let mut ended: Option<i64> = None;
-    let msgs = &t.messages[range.clone()];
+    let start = range.start;
+    let msgs = &t.messages[range];
     let last_text = msgs.iter().enumerate().rev().find_map(|(mi, m)| match m {
         Message::Assistant(a) => a.parts.iter().rposition(|p| matches!(p, Part::Text { .. })).map(|pi| (mi, pi)),
         _ => None,
@@ -157,72 +175,81 @@ pub fn collect(t: &Transcript, range: std::ops::Range<usize>, dir: &str, busy: b
             ended = Some(ended.map_or(c, |e| e.max(c)));
         }
         for (pi, part) in a.parts.iter().enumerate() {
-            let key = format!("{}:{pi}", a.id);
-            let msg = range.start + mi;
-            match part {
-                Part::Reasoning { text, started: s, completed } => {
-                    if text.is_blank() {
-                        continue;
-                    }
-                    let heading = text.heading().map(|h| h.into_owned());
-                    let took = completed.get().map(|c| c - s);
-                    steps.push(Step {
-                        key,
-                        kind: Kind::Thought,
-                        verb: if completed.get().is_none() { "Thinking".into() } else { "Thought".into() },
-                        object: heading,
-                        ms: took,
-                        at: Some(*s),
-                        status: if completed.get().is_none() { ToolStatus::Running } else { ToolStatus::Completed },
-                        msg,
-                        part: pi,
-                        has_more: true,
-                    });
-                }
-                Part::Tool(tool) => {
-                    let input = tool.payload.input();
-                    let (kind, verb, object) = classify(&tool.name, &input, dir);
-                    let has_detail = match kind {
-                        Kind::Command => object.is_some(),
-                        Kind::Tool | Kind::Agent => !input.is_null(),
-                        _ => false,
-                    };
-                    let has_output = tool.payload.output_prefix(&tool.status, 64).is_some_and(|o| !o.trim().is_empty());
-                    steps.push(Step {
-                        key,
-                        kind,
-                        verb,
-                        object,
-                        ms: None,
-                        at: tool.payload.summary().ran(),
-                        status: tool.status.clone(),
-                        msg,
-                        part: pi,
-                        has_more: has_detail || has_output,
-                    });
-                }
-                Part::Text { text } => {
-                    if Some((mi, pi)) == last_text || text.is_empty() {
-                        continue;
-                    }
-                    let body = text.as_cow();
-                    let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned();
-                    steps.push(Step {
-                        key,
-                        kind: Kind::Note,
-                        verb: "Note".into(),
-                        object: Some(first),
-                        ms: None,
-                        at: None,
-                        status: ToolStatus::Completed,
-                        msg,
-                        part: pi,
-                        has_more: true,
-                    });
-                }
+            let skip = match part {
+                Part::Reasoning { text, .. } => text.is_blank(),
+                Part::Text { text } => Some((mi, pi)) == last_text || text.is_empty(),
+                Part::Tool(_) => false,
+            };
+            if !skip {
+                visit(start + mi, &a.id, pi, part);
             }
         }
     }
+    (started, ended)
+}
+
+pub fn collect(t: &Transcript, range: std::ops::Range<usize>, dir: &str, busy: bool) -> Run {
+    let mut steps = Vec::new();
+    let (started, ended) = scan(t, range.clone(), |msg, id, pi, part| {
+        let key = format!("{id}:{pi}");
+        match part {
+            Part::Reasoning { text, started: s, completed } => {
+                let heading = text.heading().map(|h| h.into_owned());
+                let took = completed.get().map(|c| c - s);
+                steps.push(Step {
+                    key,
+                    kind: Kind::Thought,
+                    verb: if completed.get().is_none() { "Thinking".into() } else { "Thought".into() },
+                    object: heading,
+                    ms: took,
+                    at: Some(*s),
+                    status: if completed.get().is_none() { ToolStatus::Running } else { ToolStatus::Completed },
+                    msg,
+                    part: pi,
+                    has_more: true,
+                });
+            }
+            Part::Tool(tool) => {
+                let input = tool.payload.input();
+                let kind = tool_kind(&tool.name);
+                let (verb, object) = describe(kind, &tool.name, &input, dir);
+                let has_detail = match kind {
+                    Kind::Command => object.is_some(),
+                    Kind::Tool | Kind::Agent => !input.is_null(),
+                    _ => false,
+                };
+                let has_output = tool.payload.output_prefix(&tool.status, 64).is_some_and(|o| !o.trim().is_empty());
+                steps.push(Step {
+                    key,
+                    kind,
+                    verb,
+                    object,
+                    ms: None,
+                    at: tool.payload.summary().ran(),
+                    status: tool.status.clone(),
+                    msg,
+                    part: pi,
+                    has_more: has_detail || has_output,
+                });
+            }
+            Part::Text { text } => {
+                let body = text.as_cow();
+                let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned();
+                steps.push(Step {
+                    key,
+                    kind: Kind::Note,
+                    verb: "Note".into(),
+                    object: Some(first),
+                    ms: None,
+                    at: None,
+                    status: ToolStatus::Completed,
+                    msg,
+                    part: pi,
+                    has_more: true,
+                });
+            }
+        }
+    });
     let live = busy && range.end == t.messages.len();
     let mut next = if live { None } else { ended };
     for st in steps.iter_mut().rev() {
@@ -240,67 +267,49 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-fn bucket(kind: Kind, verb: &str) -> Option<(u8, String)> {
-    match kind {
-        Kind::Command => Some((0, String::new())),
-        Kind::Read => Some((1, String::new())),
-        Kind::Edit => Some((2, String::new())),
-        Kind::Search => Some((3, String::new())),
-        Kind::Web => Some((4, String::new())),
-        Kind::Agent => Some((5, String::new())),
-        Kind::Tool => Some((6, verb.to_owned())),
-        Kind::Thought | Kind::Note | Kind::Todo => None,
-    }
+#[derive(Default)]
+struct Tally {
+    counts: BTreeMap<(Kind, String), usize>,
+    thoughts: usize,
 }
 
-fn summary_kind(name: &str) -> Option<(u8, String)> {
-    match name {
-        "bash" | "shell" => Some((0, String::new())),
-        "read" => Some((1, String::new())),
-        "edit" | "multiedit" | "patch" | "apply_patch" | "write" => Some((2, String::new())),
-        "grep" | "glob" | "list" | "ls" => Some((3, String::new())),
-        "webfetch" | "websearch" | "fetch" => Some((4, String::new())),
-        "task" => Some((5, String::new())),
-        "todowrite" | "todoread" => None,
-        other => Some((6, other.to_owned())),
+impl Tally {
+    fn add(&mut self, kind: Kind, tool: &str) {
+        match kind {
+            Kind::Thought => self.thoughts += 1,
+            Kind::Note | Kind::Todo => {}
+            Kind::Tool => *self.counts.entry((kind, tool.to_owned())).or_default() += 1,
+            _ => *self.counts.entry((kind, String::new())).or_default() += 1,
+        }
     }
-}
 
-fn format_summary(counts: BTreeMap<(u8, String), usize>, thoughts: usize) -> String {
-    let parts: Vec<String> = counts
-        .into_iter()
-        .enumerate()
-        .map(|(i, ((k, name), n))| {
-            let s = match k {
-                0 => format!("ran {}", plural(n, "command", "commands")),
-                1 => format!("read {}", plural(n, "file", "files")),
-                2 => format!("edited {}", plural(n, "file", "files")),
-                3 => format!("searched {}", if n == 1 { "once".into() } else { format!("{n} times") }),
-                4 => format!("fetched {}", plural(n, "page", "pages")),
-                5 => format!("started {}", plural(n, "subagent", "subagents")),
+    fn text(self) -> String {
+        if self.counts.is_empty() {
+            return if self.thoughts > 0 { "Thought it through".into() } else { "Answered".into() };
+        }
+        let parts: Vec<String> = self
+            .counts
+            .into_iter()
+            .map(|((kind, name), n)| match kind {
+                Kind::Command => format!("ran {}", plural(n, "command", "commands")),
+                Kind::Read => format!("read {}", plural(n, "file", "files")),
+                Kind::Edit => format!("edited {}", plural(n, "file", "files")),
+                Kind::Search => format!("searched {}", if n == 1 { "once".into() } else { format!("{n} times") }),
+                Kind::Web => format!("fetched {}", plural(n, "page", "pages")),
+                Kind::Agent => format!("started {}", plural(n, "subagent", "subagents")),
                 _ => format!("used {name}{}", if n == 1 { String::new() } else { format!(" {n} times") }),
-            };
-            if i == 0 { capitalize(&s) } else { s }
-        })
-        .collect();
-    if parts.is_empty() {
-        return if thoughts > 0 { "Thought it through".into() } else { "Answered".into() };
+            })
+            .collect();
+        capitalize(&parts.join(", "))
     }
-    parts.join(", ")
 }
 
-pub fn summary(run: &Run) -> String {
-    let mut counts: BTreeMap<(u8, String), usize> = BTreeMap::new();
-    let mut thoughts = 0;
+fn summary(run: &Run) -> String {
+    let mut tally = Tally::default();
     for s in &run.steps {
-        if s.kind == Kind::Thought {
-            thoughts += 1;
-        }
-        if let Some(k) = bucket(s.kind, &s.verb) {
-            *counts.entry(k).or_default() += 1;
-        }
+        tally.add(s.kind, &s.verb);
     }
-    format_summary(counts, thoughts)
+    tally.text()
 }
 
 fn capitalize(s: &str) -> String {
@@ -359,56 +368,23 @@ impl Summary {
 }
 
 fn summarize(t: &Transcript, range: std::ops::Range<usize>, busy: bool) -> Summary {
-    let mut counts: BTreeMap<(u8, String), usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut steps = 0;
     let mut fails = 0;
-    let mut thoughts = 0;
-    let mut started = None;
-    let mut ended: Option<i64> = None;
-    let msgs = &t.messages[range.clone()];
-    let last_text = msgs.iter().enumerate().rev().find_map(|(mi, m)| match m {
-        Message::Assistant(a) => a.parts.iter().rposition(|p| matches!(p, Part::Text { .. })).map(|pi| (mi, pi)),
-        _ => None,
-    });
-    for (mi, m) in msgs.iter().enumerate() {
-        let Message::Assistant(a) = m else { continue };
-        if a.created > 0 {
-            started.get_or_insert(a.created);
-            ended = Some(ended.map_or(a.created, |e| e.max(a.created)));
-        }
-        if let Some(c) = a.completed.get() {
-            ended = Some(ended.map_or(c, |e| e.max(c)));
-        }
-        for (pi, part) in a.parts.iter().enumerate() {
-            match part {
-                Part::Reasoning { text, .. } => {
-                    if text.is_blank() {
-                        continue;
-                    }
-                    steps += 1;
-                    thoughts += 1;
+    let (started, ended) = scan(t, range.clone(), |_, _, _, part| {
+        steps += 1;
+        match part {
+            Part::Reasoning { .. } => tally.add(Kind::Thought, ""),
+            Part::Text { .. } => {}
+            Part::Tool(tool) => {
+                if matches!(tool.status, ToolStatus::Error) {
+                    fails += 1;
                 }
-                Part::Tool(tool) => {
-                    steps += 1;
-                    if matches!(tool.status, ToolStatus::Error) {
-                        fails += 1;
-                    }
-                    if let Some(k) = summary_kind(&tool.name) {
-                        *counts.entry(k).or_default() += 1;
-                    }
-                }
-                Part::Text { text } => {
-                    if Some((mi, pi)) == last_text || text.is_empty() {
-                        continue;
-                    }
-                    steps += 1;
-                }
+                tally.add(tool_kind(&tool.name), &tool.name);
             }
         }
-    }
-    let live = busy && range.end == t.messages.len();
-    let text = format_summary(counts, thoughts);
-    Summary { steps, started, ended, live, fails, text }
+    });
+    Summary { steps, started, ended, live: busy && range.end == t.messages.len(), fails, text: tally.text() }
 }
 
 pub fn footer(s: &App, p: &Pal, info: &MessageFooterInfo<'_>) -> Vec<El> {

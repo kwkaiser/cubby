@@ -5,6 +5,7 @@
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "moduleDetection": "force",
+    "rootDirs": ["plugins/vim", "plugins/task-review"],
     "types": [],
     "strict": true,
     "allowJs": true,

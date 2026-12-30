@@ -41,12 +41,7 @@ fn restore_focus(s: &mut App, tx: &mut Tx) {
     if blocked(s) {
         return;
     }
-    if crate::term::shown(s).is_some() {
-        tx.focus(opencode_feature_terminal_surface::grid::SCREEN_KEY, tx.focus_visible());
-    } else {
-        s.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
-    }
+    s.focus_session(tx);
 }
 
 impl FindHost for App {
@@ -213,6 +208,7 @@ pub fn preview_overlay(s: &App, p: &Pal) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::session;
     use rune::{Key, Mods};
 
     fn key(name: &str) -> KeyEvent {
@@ -247,15 +243,8 @@ mod tests {
 
     #[test]
     fn find_matches_and_steps_with_neovim_keys() {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_a",
-            "title": "Find test",
-            "location": { "directory": "/tmp" },
-            "time": { "created": 1, "updated": 100 },
-        })));
+        let mut s = crate::testing::app();
+        s.sessions.push(session("ses_a", "Find test", "/tmp", 100));
         s.active = Some("ses_a".into());
         let now = s.now_ms();
         let page = serde_json::json!({"data": [

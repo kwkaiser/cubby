@@ -21,10 +21,6 @@ impl Default for State {
     }
 }
 
-fn active_directory(s: &App) -> String {
-    s.active.as_deref().and_then(|id| s.session_dir(id)).unwrap_or_else(|| s.directory.clone())
-}
-
 impl App {
     pub fn mcp_profiles(&self) -> &[String] {
         self.mcp_json.profiles()
@@ -77,7 +73,7 @@ impl App {
             return;
         }
         self.nav = None;
-        let dir = active_directory(self);
+        let dir = App::active_directory(self);
         opencode_feature_connect::sync_catalogs(self, Some(dir.clone()));
         mcp::open_dialog(self, dir, None, tx);
     }
@@ -94,7 +90,7 @@ impl McpHost for App {
         ServerKey::sidecar()
     }
     fn active_directory(&self) -> String {
-        active_directory(self)
+        App::active_directory(self)
     }
     fn can_write(&self) -> bool {
         self.link().is_some()
@@ -104,8 +100,7 @@ impl McpHost for App {
         self.edit.focused = false;
     }
     fn auto_focus_composer(&mut self, tx: &mut Tx) {
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
     }
     fn integration_on(&self, server: &ServerKey, dir: &str, id: &str) -> Option<opencode_kit::integration::Integration> {
         self.providers.catalogs.integration_of(server, Some(dir), id).cloned()
@@ -121,7 +116,7 @@ impl McpHost for App {
             McpJob::Timer { delay, reply } => (delay, None, Some(reply)),
             McpJob::Defer { reply } => (std::time::Duration::ZERO, None, Some(reply)),
         };
-        let server = self.link().map(|l| l.server.clone());
+        let server = self.server();
         if request.is_some() && server.is_none() {
             return;
         }
@@ -166,7 +161,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         changed = true;
     }
     if refresh_catalogs {
-        let dir = active_directory(s);
+        let dir = App::active_directory(s);
         opencode_feature_connect::sync_catalogs(s, Some(dir));
     }
     changed
@@ -258,19 +253,12 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::app;
     use crate::keymap::Scope;
     use opencode_feature_composer_input::slash::SlashHost;
     use opencode_feature_mcp::Detail;
     use opencode_kit::integration::{McpServer, McpStatus};
     use rune::{Key, KeyEvent, Mods};
-
-    fn app() -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s.keys = crate::keymap::Keymap::new(&Default::default()).0;
-        s
-    }
 
     fn press(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::on_key_capture(s, ev, tx) || crate::on_key(s, ev, tx)

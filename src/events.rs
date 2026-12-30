@@ -314,14 +314,8 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::app;
     use serde_json::json;
-
-    fn app() -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s
-    }
 
     fn delegation(instruction: &str) -> String {
         format!("Voice delegation. Header.\n{}", json!({ "instruction": instruction, "transcript_delta": [] }))

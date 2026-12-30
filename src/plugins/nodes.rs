@@ -6,6 +6,7 @@ use rune_psychoscript::{Data, NodeArgs};
 use session_view::palette::Pal;
 
 use crate::app::App;
+use crate::bridge::utf16;
 
 thread_local! {
     static FIELD_SNAPSHOT: RefCell<Option<TextEdit>> = const { RefCell::new(None) };
@@ -43,36 +44,26 @@ fn body_font(a: &NodeArgs) -> Option<TextStyle> {
     }
 }
 
-fn render(p: &Pal, source: &str, ink: rune::Color, width: f32, font: Option<TextStyle>, selectable: bool, streaming: bool) -> El {
-    let mut style = session_view::style::markdown_style(p, ink, width);
-    if let Some(font) = font {
-        style = style.body_font(font);
-    }
-    session_view::style::markdown_plugin::<App>(p, source, streaming, style, &[], selectable, false, None)
-}
-
 pub fn markdown(a: &mut NodeArgs) -> Result<El, String> {
     let p = pal(a);
     let source = a.string("source").unwrap_or_default().to_owned();
     let width = a.number("w").map_or_else(session_view::style::content_w, |w| w as f32);
     let ink = a.color("color").unwrap_or(p.text);
-    let font = body_font(a);
+    let mut style = session_view::style::markdown_style(&p, ink, width);
+    if let Some(font) = body_font(a) {
+        style = style.body_font(font);
+    }
     let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
     let streaming = a.flag("streaming");
-    if let Some(press) = a.press_later("onLink") {
-        let on_link = Rc::new(move |app: &mut App, url: &str, tx: &mut Tx| {
+    let on_link = a.press_later("onLink").map(|press| {
+        Rc::new(move |app: &mut App, url: &str, tx: &mut Tx| {
             press.run(app, tx, vec![("href", Data::String(url.to_owned()))]);
-        }) as Rc<dyn Fn(&mut App, &str, &mut Tx)>;
-        let mut style = session_view::style::markdown_style(&p, ink, width);
-        if let Some(font) = font {
-            style = style.body_font(font);
-        }
-        return Ok(session_view::style::markdown_plugin::<App>(&p, &source, streaming, style, &[], selectable, true, Some(on_link)));
-    }
-    Ok(render(&p, &source, ink, width, font, selectable, streaming))
+        }) as Rc<dyn Fn(&mut App, &str, &mut Tx)>
+    });
+    Ok(session_view::style::markdown_plugin::<App>(&p, &source, streaming, style, &[], selectable, on_link.is_some(), on_link))
 }
 
-fn handled_name(ev: &KeyEvent) -> Option<String> {
+pub fn key_name(ev: &KeyEvent) -> Option<String> {
     let name = match &ev.key {
         Key::Text(t) => t.clone(),
         Key::Command(c) => c.to_string(),
@@ -115,10 +106,6 @@ fn handed_key(name: &str, ev: &KeyEvent) -> bool {
         "Mod+S" => (ev.mods.cmd || ev.mods.ctrl || ev.key == Key::Command('s')) && text_match("s"),
         _ => false,
     }
-}
-
-fn utf16(text: &str, byte: usize) -> usize {
-    text.get(..byte.min(text.len())).map_or(0, |s| s.encode_utf16().count())
 }
 
 fn field_keys(a: &NodeArgs) -> Vec<String> {
@@ -171,7 +158,7 @@ pub fn field(a: &mut NodeArgs) -> Result<El, String> {
                     return false;
                 }
                 let name = if modal && app.plugin_field_normal {
-                    handled_name(ev).unwrap_or_default()
+                    key_name(ev).unwrap_or_default()
                 } else {
                     let Some(name) = keys.iter().find(|name| handed_key(name, ev)) else { return false };
                     name.clone()
@@ -208,7 +195,8 @@ pub fn code(a: &mut NodeArgs) -> Result<El, String> {
     let longest = content.lines().map(|l| l.matches('`').count()).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     let source = format!("{fence}{lang}\n{}\n{fence}", content.trim_end_matches('\n'));
-    let el = col().w_full().child(render(&p, &source, p.text, session_view::style::content_w(), None, true, false));
+    let style = session_view::style::markdown_style(&p, p.text, session_view::style::content_w());
+    let el = col().w_full().child(session_view::style::markdown_plugin::<App>(&p, &source, false, style, &[], true, false, None));
     Ok(match a.string("key") {
         Some(k) => el.key(k.to_owned()),
         None => el,

@@ -76,10 +76,10 @@ impl ConnectHost for App {
         &mut self.providers.catalogs
     }
     fn active_directory(&self) -> String {
-        self.active.as_deref().and_then(|id| self.session_dir(id)).unwrap_or_else(|| self.directory.clone())
+        App::active_directory(self)
     }
     fn agent_directory(&self) -> Option<String> {
-        Some(self.active_directory()).filter(|d| !d.is_empty())
+        Some(App::active_directory(self)).filter(|d| !d.is_empty())
     }
     fn server_connected(&self) -> bool {
         self.link().is_some()
@@ -131,8 +131,7 @@ impl ConnectHost for App {
             return;
         };
         self.pick_model(key, model);
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
     }
     fn on_catalogs_changed(&mut self, server: &opencode_kit::servers::ServerKey, tx: &mut Tx) {
         self.reload_catalog();
@@ -149,8 +148,7 @@ impl ConnectHost for App {
         self.edit.focused = false;
     }
     fn auto_focus_composer(&mut self, tx: &mut Tx) {
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
     }
     fn open_external(&mut self, url: &str, tx: &mut Tx) -> bool {
         tx.open_url_redacted(url).is_ok()
@@ -163,7 +161,7 @@ impl ConnectHost for App {
             ConnectJob::Timer { delay, reply } => (delay, None, Some(reply)),
             ConnectJob::Defer { reply } => (std::time::Duration::ZERO, None, Some(reply)),
         };
-        let server = self.link().map(|l| l.server.clone());
+        let server = self.server();
         if request.is_some() && server.is_none() {
             return;
         }

@@ -50,7 +50,7 @@ in
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cubby;
+      default = packages.cubby;
       defaultText = lib.literalExpression "cubby.packages.\${pkgs.stdenv.hostPlatform.system}.cubby";
       description = "The cubby package to install; null only writes configuration.";
     };

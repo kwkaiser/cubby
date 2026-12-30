@@ -1,11 +1,17 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import native from "@cubby/native";
+import { formatReview } from "./feedback";
+import type { ReviewComment } from "./feedback";
+import { buildSplitRows, buildWorktrees, lineNumber, lineSide, worktreesSignature } from "./patch";
+import type { DiffLine, LineKind, ReviewFile, ReviewWorktree, Side } from "./patch";
+import { buildRows, dirKey, parentPath, rowKey } from "./tree";
+import type { TreeRow } from "./tree";
 import * as vim from "./vim";
+import { clampCol, isWordChar, wordAt } from "./words";
 
 const T_TITLE = { size: 14, weight: "medium", color: "text-strong" } as const;
 const T_MED = { size: 13, weight: "medium", color: "text-strong" } as const;
-const T_BODY = { size: 13, color: "text-chrome" } as const;
 const T_BODY_MUTED = { size: 13, color: "text-weak" } as const;
 const T_SMALL = { size: 12, color: "text-weak" } as const;
 const T_FAINT = { size: 12, color: "text-weaker" } as const;
@@ -18,82 +24,9 @@ const FILE_HEADER_H = 36;
 const TREE_INDENT = 18;
 const MAX_LINE_SPANS = 2000;
 
-type Side = "old" | "new";
-type LineKind = "context" | "add" | "del";
 type Layout = "unified" | "split";
 type Mode = "working" | "branch";
 type Focus = "files" | "diff";
-
-interface DiffLine {
-    kind: LineKind;
-    oldNo: number | null;
-    newNo: number | null;
-    text: string;
-    hunk: number;
-}
-
-interface DiffHunk {
-    header: string;
-}
-
-interface ReviewFile {
-    worktree: string;
-    worktreeName: string;
-    path: string;
-    status: string;
-    additions: number;
-    deletions: number;
-    lines: DiffLine[];
-    hunks: DiffHunk[];
-    synthetic?: boolean;
-}
-
-interface ReviewWorktree {
-    path: string;
-    name: string;
-    ok: boolean;
-    error: string | null;
-    branch: string | null;
-    files: ReviewFile[];
-}
-
-interface ReviewComment {
-    id: number;
-    worktree: string;
-    worktreeName: string;
-    path: string;
-    side: Side;
-    lineStart: number;
-    lineEnd: number;
-    lines: { kind: LineKind; text: string }[];
-    comment: string;
-}
-
-interface Selection {
-    worktree: string;
-    path: string;
-    line: number;
-    col: number;
-    visual: number | null;
-}
-
-interface TreeRow {
-    kind: "repo" | "dir" | "file";
-    worktree: string;
-    path: string;
-    name: string;
-    depth: number;
-    collapsed: boolean;
-    expandable: boolean;
-    file: ReviewFile | null;
-}
-
-interface DirNode {
-    name: string;
-    path: string;
-    dirs: Map<string, DirNode>;
-    files: ReviewFile[];
-}
 
 interface Editing {
     worktree: string;
@@ -165,104 +98,12 @@ const st: State = {
     jumpIndex: -1,
 };
 
-const vimBuf: vim.Buffer = {
-    mode: "insert",
-    cursor: 0,
-    count: "",
-    op: null,
-    obj: null,
-    pending: null,
-    gPrefix: false,
-    reg: { text: "", linewise: false },
-    undo: [],
-    redo: [],
-    insertBase: null,
-};
+const vimBuf = vim.create();
 
-function parsePatch(worktree: string, worktreeName: string, patch: string): ReviewFile[] {
-    const files: ReviewFile[] = [];
-    if (!patch) return files;
-    let file: ReviewFile | null = null;
-    let oldPath = "";
-    let newPath = "";
-    let status = "modified";
-    let oldNo = 0;
-    let newNo = 0;
-    let hunk = -1;
-    const raw = patch.split("\n");
-    for (let i = 0; i < raw.length; i++) {
-        const line = raw[i].replace(/\r$/, "");
-        if (line.startsWith("diff --git ")) {
-            if (file) files.push(file);
-            file = {
-                worktree,
-                worktreeName,
-                path: "",
-                status: "modified",
-                additions: 0,
-                deletions: 0,
-                lines: [],
-                hunks: [],
-            };
-            oldPath = "";
-            newPath = "";
-            status = "modified";
-            hunk = -1;
-            continue;
-        }
-        if (!file) continue;
-        if (line.startsWith("new file mode")) {
-            status = "added";
-            continue;
-        }
-        if (line.startsWith("deleted file mode")) {
-            status = "deleted";
-            continue;
-        }
-        if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
-            status = "renamed";
-            continue;
-        }
-        if (line.startsWith("--- ")) {
-            const p = line.slice(4).split("\t")[0].trim();
-            oldPath = p === "/dev/null" ? "" : p.replace(/^a\//, "");
-            continue;
-        }
-        if (line.startsWith("+++ ")) {
-            const p = line.slice(4).split("\t")[0].trim();
-            newPath = p === "/dev/null" ? "" : p.replace(/^b\//, "");
-            file.path = newPath || oldPath;
-            if (!oldPath) status = "added";
-            else if (!newPath) status = "deleted";
-            file.status = status;
-            continue;
-        }
-        if (line.startsWith("@@")) {
-            const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
-            if (!match) continue;
-            oldNo = parseInt(match[1], 10);
-            newNo = parseInt(match[2], 10);
-            hunk++;
-            file.hunks.push({ header: line });
-            continue;
-        }
-        if (hunk < 0) continue;
-        if (line.startsWith("+")) {
-            file.lines.push({ kind: "add", oldNo: null, newNo, text: line.slice(1), hunk });
-            file.additions++;
-            newNo++;
-        } else if (line.startsWith("-")) {
-            file.lines.push({ kind: "del", oldNo, newNo: null, text: line.slice(1), hunk });
-            file.deletions++;
-            oldNo++;
-        } else if (line.startsWith(" ")) {
-            file.lines.push({ kind: "context", oldNo, newNo, text: line.slice(1), hunk });
-            oldNo++;
-            newNo++;
-        }
-    }
-    if (file) files.push(file);
-    return files.filter((f) => f.path !== "" && (f.lines.length > 0 || f.hunks.length > 0));
+const NONE: ReadonlySet<string> = new Set();
+
+function treeRows(everything = false): TreeRow[] {
+    return buildRows(st.worktrees, everything ? NONE : st.collapsed);
 }
 
 function taskKey(task: CubbyTask | null, mode: Mode): string {
@@ -272,15 +113,6 @@ function taskKey(task: CubbyTask | null, mode: Mode): string {
 
 function findWorktree(path: string): ReviewWorktree | null {
     return st.worktrees.find((w) => w.path === path) || null;
-}
-
-function dirKey(worktree: string, dir: string): string {
-    return `${worktree}\u0000${dir}`;
-}
-
-function parentPath(path: string): string {
-    const idx = path.lastIndexOf("/");
-    return idx >= 0 ? path.slice(0, idx) : "";
 }
 
 function expandAncestors(worktree: string, path: string): void {
@@ -337,69 +169,6 @@ function currentLine(): DiffLine | null {
     return file.lines[Math.max(0, Math.min(st.line, file.lines.length - 1))] || null;
 }
 
-function baseName(path: string): string {
-    const idx = path.lastIndexOf("/");
-    return idx >= 0 ? path.slice(idx + 1) : path;
-}
-
-function compareNames(a: string, b: string): number {
-    return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function buildDirTree(files: ReviewFile[]): DirNode {
-    const root: DirNode = { name: "", path: "", dirs: new Map(), files: [] };
-    for (const file of files) {
-        const parts = file.path.split("/").filter((part) => part.length > 0);
-        if (parts.length === 0) continue;
-        let node = root;
-        for (let i = 0; i < parts.length - 1; i++) {
-            const name = parts[i];
-            let child = node.dirs.get(name);
-            if (!child) {
-                child = { name, path: parts.slice(0, i + 1).join("/"), dirs: new Map(), files: [] };
-                node.dirs.set(name, child);
-            }
-            node = child;
-        }
-        node.files.push(file);
-    }
-    return root;
-}
-
-function sortedDirs(node: DirNode): DirNode[] {
-    return [...node.dirs.values()].sort((a, b) => compareNames(a.name, b.name));
-}
-
-function sortedFiles(node: DirNode): ReviewFile[] {
-    return [...node.files].sort((a, b) => compareNames(baseName(a.path), baseName(b.path)));
-}
-
-function appendTreeRows(rows: TreeRow[], worktree: string, node: DirNode, depth: number, everything: boolean): void {
-    for (const dir of sortedDirs(node)) {
-        const collapsed = !everything && st.collapsed.has(dirKey(worktree, dir.path));
-        rows.push({ kind: "dir", worktree, path: dir.path, name: dir.name, depth, collapsed, expandable: true, file: null });
-        if (!collapsed) appendTreeRows(rows, worktree, dir, depth + 1, everything);
-    }
-    for (const file of sortedFiles(node)) {
-        rows.push({ kind: "file", worktree, path: file.path, name: baseName(file.path), depth, collapsed: false, expandable: false, file });
-    }
-}
-
-function treeRows(everything = false): TreeRow[] {
-    const rows: TreeRow[] = [];
-    for (const wt of st.worktrees) {
-        const expandable = wt.ok && wt.files.length > 0;
-        const collapsed = expandable && !everything && st.collapsed.has(dirKey(wt.path, ""));
-        rows.push({ kind: "repo", worktree: wt.path, path: "", name: wt.name, depth: 0, collapsed, expandable, file: null });
-        if (expandable && !collapsed) appendTreeRows(rows, wt.path, buildDirTree(wt.files), 1, everything);
-    }
-    return rows;
-}
-
-function rowKey(row: TreeRow): string {
-    return row.kind === "repo" ? `wt-${row.worktree}` : `${row.kind}-${row.worktree}-${row.path}`;
-}
-
 function clampFileCursor(): void {
     st.fileCursor = Math.max(0, Math.min(st.fileCursor, treeRows().length - 1));
 }
@@ -448,98 +217,6 @@ function styledLines(file: ReviewFile): (UiRichItem[] | null)[] {
     });
     styledFiles.set(file, out);
     return out;
-}
-
-function lineNumber(line: DiffLine, side: Side): number | null {
-    return side === "old" ? line.oldNo : line.newNo;
-}
-
-function lineSide(line: DiffLine): Side {
-    return line.kind === "del" ? "old" : "new";
-}
-
-function isWordChar(c: string | undefined): boolean {
-    return c !== undefined && /[A-Za-z0-9_$]/.test(c);
-}
-
-function wordAt(text: string, col: number): string {
-    let at = Math.max(0, Math.min(col, Math.max(0, text.length - 1)));
-    if (!isWordChar(text[at])) {
-        while (at < text.length && !isWordChar(text[at])) at++;
-        if (at >= text.length) {
-            at = Math.max(0, Math.min(col, text.length));
-            while (at > 0 && !isWordChar(text[at - 1])) at--;
-        }
-    }
-    if (!isWordChar(text[at])) return "";
-    let start = at;
-    let end = at;
-    while (start > 0 && isWordChar(text[start - 1])) start--;
-    while (end < text.length && isWordChar(text[end])) end++;
-    return text.slice(start, end);
-}
-
-function clampCol(text: string, col: number): number {
-    if (text.length === 0) return 0;
-    return Math.max(0, Math.min(col, text.length - 1));
-}
-
-function xmlAttr(value: string): string {
-    return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function xmlText(value: string): string {
-    return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function formatReview(task: CubbyTask | null): string {
-    const lines: string[] = [];
-    lines.push("<review" + (task ? ` task="${xmlAttr(task.topic)}" branch="${xmlAttr(task.branch)}" base="${xmlAttr(task.base)}"` : "") + ">");
-    const groups = new Map<string, ReviewComment[]>();
-    for (const c of st.comments) {
-        const key = `${c.worktree}\u0000${c.worktreeName}\u0000${c.path}`;
-        const list = groups.get(key) || [];
-        list.push(c);
-        groups.set(key, list);
-    }
-    let id = 0;
-    for (const [key, group] of groups) {
-        const parts = key.split("\u0000");
-        const worktree = parts[0];
-        const worktreeName = parts[1];
-        const path = parts[2];
-        lines.push(`  <file path="${xmlAttr(path)}" worktree="${xmlAttr(worktreeName)}" root="${xmlAttr(worktree)}">`);
-        group.sort((a, b) => (a.side !== b.side ? (a.side === "old" ? -1 : 1) : a.lineStart - b.lineStart));
-        for (const c of group) {
-            id++;
-            const range = c.lineStart === c.lineEnd ? `${c.lineStart}` : `${c.lineStart}-${c.lineEnd}`;
-            lines.push(`    <comment id="${id}" lines="${range}" side="${c.side}">`);
-            if (c.lines.length > 0) {
-                lines.push("      <code>");
-                for (const l of c.lines) {
-                    lines.push(`        ${xmlText(l.text)}`);
-                }
-                lines.push("      </code>");
-            }
-            lines.push("      <feedback>");
-            for (const l of c.comment.split("\n")) {
-                lines.push(`        ${xmlText(l)}`);
-            }
-            lines.push("      </feedback>");
-            lines.push("    </comment>");
-        }
-        lines.push("  </file>");
-    }
-    lines.push("</review>");
-    const preamble =
-        "This is a structured LOCAL review/question block. In your response:\n" +
-        "  - Refer to each comment by its numeric id (e.g. \"Comment 1\")\n" +
-        "  - Please address address each of the specified items and describe the changes made for each item with no more than two bullets.\n" +
-        "  - If multiple comments are roughly equivalent, consolidate the feedback into one response.\n";
-    const body = lines.join("\n");
-    const longest = Math.max(0, ...(body.match(/`+/g) || []).map((run) => run.length));
-    const fence = "`".repeat(Math.max(3, longest + 1));
-    return `${preamble}\n${fence}\n${body}\n${fence}\n`;
 }
 
 export default plugin.defineWindow((ctx) => {
@@ -707,48 +384,6 @@ export default plugin.defineWindow((ctx) => {
         st.message = "";
         native.act("blurComposer", {});
         fire();
-    }
-
-    function buildWorktrees(task: CubbyTask, res: CubbyReview): ReviewWorktree[] {
-        const byPath = new Map(task.worktrees.map((w) => [w.path, w.name]));
-        return res.worktrees.map((wt) => ({
-            path: wt.path,
-            name: byPath.get(wt.path) || wt.path.split("/").pop() || wt.path,
-            ok: wt.ok,
-            error: wt.error,
-            branch: wt.branch,
-            files: parsePatch(wt.path, byPath.get(wt.path) || wt.path, wt.patch),
-        }));
-    }
-
-    function worktreesSignature(worktrees: ReviewWorktree[]): string {
-        let h = 2166136261;
-        const add = (value: string) => {
-            for (let i = 0; i < value.length; i++) {
-                h ^= value.charCodeAt(i);
-                h = Math.imul(h, 16777619);
-            }
-            h ^= 31;
-            h = Math.imul(h, 16777619);
-        };
-        for (const wt of worktrees) {
-            add(wt.path);
-            add(wt.ok ? "1" : "0");
-            add(wt.error || "");
-            add(wt.branch || "");
-            for (const file of wt.files) {
-                add(file.path);
-                add(file.status);
-                for (const hunk of file.hunks) add(hunk.header);
-                for (const line of file.lines) {
-                    add(line.kind);
-                    add(String(line.oldNo));
-                    add(String(line.newNo));
-                    add(line.text);
-                }
-            }
-        }
-        return String(h >>> 0);
     }
 
     function applyWorktrees(next: ReviewWorktree[]): void {
@@ -937,23 +572,20 @@ export default plugin.defineWindow((ctx) => {
         return st.comments.filter((c) => c.worktree === file.worktree && c.path === file.path);
     }
 
-    function commentOnLine(file: ReviewFile, line: DiffLine): ReviewComment | null {
-        const side = lineSide(line);
-        const num = lineNumber(line, side);
-        if (num === null) return null;
-        for (let i = st.comments.length - 1; i >= 0; i--) {
-            const c = st.comments[i];
-            if (c.worktree === file.worktree && c.path === file.path && c.side === side && num >= c.lineStart && num <= c.lineEnd) return c;
-        }
-        return null;
+    function selectedRange(): [number, number] {
+        const anchor = st.visualAnchor ?? st.line;
+        return [Math.min(anchor, st.line), Math.max(anchor, st.line)];
+    }
+
+    function commentOnLine(file: ReviewFile, line: DiffLine): ReviewComment | undefined {
+        return commentsOnLine(file, line).at(-1);
     }
 
     function editOrCreateCommentAtCursor(): void {
         const file = currentFile();
         const line = currentLine();
         if (file && line) {
-            const a = st.visualAnchor === null ? st.line : Math.min(st.visualAnchor, st.line);
-            const b = st.visualAnchor === null ? st.line : Math.max(st.visualAnchor, st.line);
+            const [a, b] = selectedRange();
             for (let i = a; i <= b; i++) {
                 const l = file.lines[i];
                 if (!l) continue;
@@ -972,8 +604,7 @@ export default plugin.defineWindow((ctx) => {
         if (!file) return;
         const line = currentLine();
         if (!line) return;
-        const a = st.visualAnchor === null ? st.line : Math.min(st.visualAnchor, st.line);
-        const b = st.visualAnchor === null ? st.line : Math.max(st.visualAnchor, st.line);
+        const [a, b] = selectedRange();
         const startLine = file.lines[a];
         const endLine = file.lines[b];
         const side = lineSide(startLine);
@@ -1042,7 +673,7 @@ export default plugin.defineWindow((ctx) => {
             return;
         }
         if (result.kind === "cancel") {
-            cancelEditor();
+            closeEditor();
             return;
         }
         if (result.kind === "sync") {
@@ -1079,18 +710,10 @@ export default plugin.defineWindow((ctx) => {
             });
             st.message = `Comment added at ${editing.path}:${editing.lineStart}`;
         }
-        vimBuf.mode = "insert";
-        vimBuf.insertBase = null;
-        st.editing = null;
-        st.pending = "";
-        st.focus = "diff";
-        native.act("pluginFieldMode", { normal: false });
-        native.act("pluginFieldBlur", {});
-        native.act("blurComposer", {});
-        fire();
+        closeEditor();
     }
 
-    function cancelEditor(): void {
+    function closeEditor(): void {
         vimBuf.mode = "insert";
         vimBuf.insertBase = null;
         st.editing = null;
@@ -1123,7 +746,7 @@ export default plugin.defineWindow((ctx) => {
             fire();
             return;
         }
-        const text = formatReview(native.state().task);
+        const text = formatReview(native.state().task, st.comments);
         const count = st.comments.length;
         System.CopyText(text);
         st.comments = [];
@@ -1275,37 +898,14 @@ export default plugin.defineWindow((ctx) => {
         }
     }
 
-    function handleKey(ev: ComposerKeyEvent): boolean {
-        const key = ev.key;
-        if (st.editing) {
-            if (key === "Escape") {
-                cancelEditor();
-                return true;
-            }
-            return false;
-        }
+    function handlePendingKey(key: string, shifted: boolean): boolean {
         const lower = key.toLowerCase();
-        const ctrl = ev.ctrl;
-        const alt = ev.alt;
-        const meta = ev.meta;
-        const shifted = ev.shift;
-        if (key === "Tab") {
-            st.pending = "";
-            moveFile(shifted ? -1 : 1);
-            fire();
-            return true;
-        }
         if (st.pending === "w") {
             st.pending = "";
             if (lower === "h" || key === "ArrowLeft") setFocus("files");
             else if (lower === "l" || key === "ArrowRight") setFocus("diff");
             else if (lower === "w") toggleFocus();
             else fire();
-            return true;
-        }
-        if (ctrl && lower === "w") {
-            st.pending = "w";
-            fire();
             return true;
         }
         if (st.pending === " ") {
@@ -1353,104 +953,50 @@ export default plugin.defineWindow((ctx) => {
             fire();
             return true;
         }
-        if (ctrl && lower === "d") {
-            if (st.focus === "files") moveFileCursor(10);
-            else moveLine(10);
+        return false;
+    }
+
+    function handleFilesKey(key: string, shifted: boolean): boolean {
+        const lower = key.toLowerCase();
+        if (lower === "j" || key === "ArrowDown") {
+            moveFileCursor(shifted ? 10 : 1);
             fire();
             return true;
         }
-        if (ctrl && lower === "u") {
-            if (st.focus === "files") moveFileCursor(-10);
-            else moveLine(-10);
+        if (lower === "k" || key === "ArrowUp") {
+            moveFileCursor(shifted ? -10 : -1);
             fire();
             return true;
         }
-        if (ctrl && lower === "o") {
-            if (st.focus === "diff") jumpHistory(-1);
+        if (key === "G" || (key === "g" && shifted)) {
+            const rows = treeRows();
+            st.fileCursor = Math.max(0, rows.length - 1);
             fire();
             return true;
         }
-        if (alt && lower === "i") {
-            if (st.focus === "diff") jumpHistory(1);
+        if (key === "g") {
+            st.pending = "g";
             fire();
             return true;
         }
-        if (ctrl || alt || meta) return false;
-        if (key === "?") {
-            st.message = "Tab/S-Tab next/previous file · C-w h/l or Space b switch pane · files: j/k gg/G C-d/u, h/l collapse/expand, Enter open · diff: j/k gg/G v c add/edit d gd []c · r or Space r: c/d/C/r/l/h/o/i · q abort · Q submit";
+        if (key === "Enter") {
+            openFileAtCursor();
+            return true;
+        }
+        if (key === "h" || key === "ArrowLeft") {
+            collapseAtCursor();
             fire();
             return true;
         }
-        if (key === "Escape") {
-            if (st.pending === "" && st.visualAnchor === null && st.message === "" && st.focus === "diff") return false;
-            st.pending = "";
-            st.visualAnchor = null;
-            st.message = "";
-            st.focus = "diff";
+        if (key === "l" || key === "ArrowRight") {
+            expandAtCursor();
             fire();
             return true;
         }
-        if (key === "Q" || (key === "q" && shifted)) {
-            flush(true);
-            return true;
-        }
-        if (key === "q") {
-            abort(true);
-            return true;
-        }
-        if (key === "R" || (lower === "r" && shifted)) {
-            refreshReview();
-            fire();
-            return true;
-        }
-        if (key === "r") {
-            st.pending = "r";
-            fire();
-            return true;
-        }
-        if (key === " " || key === "Space") {
-            st.pending = " ";
-            fire();
-            return true;
-        }
-        if (st.focus === "files") {
-            if (lower === "j" || key === "ArrowDown") {
-                moveFileCursor(shifted ? 10 : 1);
-                fire();
-                return true;
-            }
-            if (lower === "k" || key === "ArrowUp") {
-                moveFileCursor(shifted ? -10 : -1);
-                fire();
-                return true;
-            }
-            if (key === "G" || (key === "g" && shifted)) {
-                const rows = treeRows();
-                st.fileCursor = Math.max(0, rows.length - 1);
-                fire();
-                return true;
-            }
-            if (key === "g") {
-                st.pending = "g";
-                fire();
-                return true;
-            }
-            if (key === "Enter") {
-                openFileAtCursor();
-                return true;
-            }
-            if (key === "h" || key === "ArrowLeft") {
-                collapseAtCursor();
-                fire();
-                return true;
-            }
-            if (key === "l" || key === "ArrowRight") {
-                expandAtCursor();
-                fire();
-                return true;
-            }
-            return false;
-        }
+        return false;
+    }
+
+    function handleDiffKey(key: string, shifted: boolean): boolean {
         if (key === "G" || (key === "g" && shifted)) {
             const file = currentFile();
             if (file) {
@@ -1553,6 +1099,95 @@ export default plugin.defineWindow((ctx) => {
         return false;
     }
 
+    function handleKey(ev: ComposerKeyEvent): boolean {
+        const key = ev.key;
+        if (st.editing) {
+            if (key === "Escape") {
+                closeEditor();
+                return true;
+            }
+            return false;
+        }
+        const lower = key.toLowerCase();
+        const ctrl = ev.ctrl;
+        const alt = ev.alt;
+        const meta = ev.meta;
+        const shifted = ev.shift;
+        if (key === "Tab") {
+            st.pending = "";
+            moveFile(shifted ? -1 : 1);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "w" && st.pending !== "w") {
+            st.pending = "w";
+            fire();
+            return true;
+        }
+        if (st.pending !== "" && handlePendingKey(key, shifted)) return true;
+        if (ctrl && lower === "d") {
+            if (st.focus === "files") moveFileCursor(10);
+            else moveLine(10);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "u") {
+            if (st.focus === "files") moveFileCursor(-10);
+            else moveLine(-10);
+            fire();
+            return true;
+        }
+        if (ctrl && lower === "o") {
+            if (st.focus === "diff") jumpHistory(-1);
+            fire();
+            return true;
+        }
+        if (alt && lower === "i") {
+            if (st.focus === "diff") jumpHistory(1);
+            fire();
+            return true;
+        }
+        if (ctrl || alt || meta) return false;
+        if (key === "?") {
+            st.message = "Tab/S-Tab next/previous file · C-w h/l or Space b switch pane · files: j/k gg/G C-d/u, h/l collapse/expand, Enter open · diff: j/k gg/G v c add/edit d gd []c · r or Space r: c/d/C/r/l/h/o/i · q abort · Q submit";
+            fire();
+            return true;
+        }
+        if (key === "Escape") {
+            if (st.pending === "" && st.visualAnchor === null && st.message === "" && st.focus === "diff") return false;
+            st.pending = "";
+            st.visualAnchor = null;
+            st.message = "";
+            st.focus = "diff";
+            fire();
+            return true;
+        }
+        if (key === "Q" || (key === "q" && shifted)) {
+            flush(true);
+            return true;
+        }
+        if (key === "q") {
+            abort(true);
+            return true;
+        }
+        if (key === "R" || (lower === "r" && shifted)) {
+            refreshReview();
+            fire();
+            return true;
+        }
+        if (key === "r") {
+            st.pending = "r";
+            fire();
+            return true;
+        }
+        if (key === " " || key === "Space") {
+            st.pending = " ";
+            fire();
+            return true;
+        }
+        return st.focus === "files" ? handleFilesKey(key, shifted) : handleDiffKey(key, shifted);
+    }
+
     extra.OnPanelKey((ev) => {
         const before = cursorPosition();
         const handled = handleKey(ev);
@@ -1571,124 +1206,110 @@ export default plugin.defineWindow((ctx) => {
         }
     });
 
-    function renderCommentCard(view: View, comment: ReviewComment, key: string, maxW: number): UiNode {
-        const isEditing = st.editing !== null && st.editing.commentId === comment.id;
+    function lineRange(at: { path: string; lineStart: number; lineEnd: number }): string {
+        return `${at.path}:${at.lineStart}${at.lineEnd !== at.lineStart ? `-${at.lineEnd}` : ""}`;
+    }
+
+    function removeComment(comment: ReviewComment): void {
+        st.comments = st.comments.filter((c) => c.id !== comment.id);
+        if (st.editing && st.editing.commentId === comment.id) {
+            st.editing = null;
+            native.act("pluginFieldBlur", {});
+        }
+        fire();
+    }
+
+    function renderCard(key: string, maxW: number, border: Color, title: string, buttons: UiNode[], body: (UiNode | null)[]): UiNode {
+        const card = { key, w: "full", minW: 0, shrink: true, px: 12, py: 10, gap: 8, radius: 8, fill: "surface-1", border, borderWidth: 1, shadow: "raised" } as const;
         return ui.col({ key: `${key}-slot`, w: "full", maxW, minW: 0, pl: 100, pr: 16, my: 4 }, [
-            ui.col(
-                {
-                    key,
-                    w: "full",
-                    minW: 0,
-                    shrink: true,
-                    px: 12,
-                    py: 10,
-                    gap: 8,
-                    radius: 8,
-                    fill: "surface-1",
-                    border: "border-base",
-                    borderWidth: 1,
-                    shadow: "raised",
-                },
-                [
-                    ui.row(
-                        { w: "full", minW: 0, gap: 8, align: "center" },
-                        [
-                            ui.text(`Comment ${comment.id} · ${comment.path}:${comment.lineStart}${comment.lineEnd !== comment.lineStart ? `-${comment.lineEnd}` : ""}`, {
-                                ...T_SMALL,
-                                grow: 1,
-                                shrink: true,
-                                minW: 0,
-                                truncate: true,
-                            }),
-                            ui.box(
-                                { role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(() => editComment(comment)) },
-                                [ui.text("Edit", T_SMALL)],
-                            ),
-                            ui.box(
-                                {
-                                    role: "button",
-                                    px: 8,
-                                    py: 3,
-                                    radius: 5,
-                                    hover: "surface-hover",
-                                    cursor: "pointer",
-                                    onPress: view.Handler(() => {
-                                        st.comments = st.comments.filter((c) => c.id !== comment.id);
-                                        if (st.editing && st.editing.commentId === comment.id) {
-                                            st.editing = null;
-                                            native.act("pluginFieldBlur", {});
-                                        }
-                                        fire();
-                                    }),
-                                },
-                                [ui.text("Delete", T_SMALL)],
-                            ),
-                        ],
-                    ),
-                    isEditing ? ui.text(vimLabel(), { ...T_FAINT, mono: true }) : null,
-                    isEditing
-                        ? ui.field({
-                              editor,
-                              key: `${key}-field`,
-                              w: "full",
-                              multiline: true,
-                              mono: true,
-                              placeholder:
-                                  vimBuf.mode === "normal"
-                                      ? "NORMAL · Enter: save · Esc: discard · i: edit"
-                                      : "Write feedback… (Esc: normal · Mod+Enter: save)",
-                              keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
-                              onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
-                          })
-                        : ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" }),
-                ],
-            ),
+            ui.col(card, [
+                ui.row({ w: "full", minW: 0, gap: 8, align: "center" }, [
+                    ui.text(title, { ...T_SMALL, grow: 1, shrink: true, minW: 0, truncate: true }),
+                    ...buttons,
+                ]),
+                ...body,
+            ]),
         ]);
     }
 
+    function renderEditor(view: View, key: string): UiNode[] {
+        return [
+            ui.text(vimLabel(), { ...T_FAINT, mono: true }),
+            ui.field({
+                editor,
+                key: `${key}-field`,
+                w: "full",
+                multiline: true,
+                mono: true,
+                placeholder: vimBuf.mode === "normal" ? "NORMAL · Enter: save · Esc: discard · i: edit" : "Write feedback… (Esc: normal · Mod+Enter: save)",
+                keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
+                onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
+            }),
+        ];
+    }
+
+    function renderCommentCard(view: View, comment: ReviewComment, key: string, maxW: number): UiNode {
+        const button = (label: string, press: () => void): UiNode =>
+            ui.box({ role: "button", px: 8, py: 3, radius: 5, hover: "surface-hover", cursor: "pointer", onPress: view.Handler(press) }, [ui.text(label, T_SMALL)]);
+        const isEditing = st.editing !== null && st.editing.commentId === comment.id;
+        return renderCard(
+            key,
+            maxW,
+            "border-base",
+            `Comment ${comment.id} · ${lineRange(comment)}`,
+            [button("Edit", () => editComment(comment)), button("Delete", () => removeComment(comment))],
+            isEditing ? renderEditor(view, key) : [ui.markdown({ source: comment.comment, w: "full", size: "normal", color: "text-chrome" })],
+        );
+    }
+
     function renderNewEditor(view: View, editing: Editing, key: string, maxW: number): UiNode {
-        return ui.col({ key: `${key}-slot`, w: "full", maxW, minW: 0, pl: 100, pr: 16, my: 4 }, [
-            ui.col(
-                {
-                    key,
-                    w: "full",
-                    minW: 0,
-                    shrink: true,
-                    px: 12,
-                    py: 10,
-                    gap: 8,
-                    radius: 8,
-                    fill: "surface-1",
-                    border: "accent",
-                    borderWidth: 1,
-                    shadow: "raised",
-                },
-                [
-                    ui.row(
-                        { w: "full", minW: 0, gap: 8, align: "center" },
-                        [
-                            ui.text(
-                                `New comment · ${editing.path}:${editing.lineStart}${editing.lineEnd !== editing.lineStart ? `-${editing.lineEnd}` : ""}`,
-                                { ...T_SMALL, grow: 1, shrink: true, minW: 0, truncate: true },
-                            ),
-                        ],
-                    ),
-                    ui.text(vimLabel(), { ...T_FAINT, mono: true }),
-                    ui.field({
-                        editor,
-                        key: `${key}-field`,
-                        w: "full",
-                        multiline: true,
-                        mono: true,
-                        placeholder:
-                            vimBuf.mode === "normal"
-                                ? "NORMAL · Enter: save · Esc: discard · i: edit"
-                                : "Write feedback… (Esc: normal · Mod+Enter: save)",
-                        keys: ["Escape", "Mod+Enter", "Any", "Tab", "Shift+Tab"],
-                        onKey: view.Handler((ev: UiEvent) => handleEditorKey(ev)),
-                    }),
-                ],
-            ),
+        return renderCard(key, maxW, "accent", `New comment · ${lineRange(editing)}`, [], renderEditor(view, key));
+    }
+
+    function lineFill(line: DiffLine, selected: boolean): Color | undefined {
+        if (selected) return "surface-selected";
+        if (!st.highlight || line.kind === "context") return undefined;
+        return line.kind === "add" ? "status-success-bg" : "status-danger-bg";
+    }
+
+    function renderLineNumber(num: number | null, w: number, key?: string): UiNode {
+        return ui.text(num !== null ? String(num) : "", {
+            key,
+            w,
+            size: 12,
+            color: "text-weaker",
+            mono: true,
+            tabular: true,
+            lineHeight: 24,
+            noWrap: true,
+            textAlign: "end",
+        });
+    }
+
+    function renderMarker(line: DiffLine, w: number, key?: string): UiNode {
+        const marker = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+        const color: Color = line.kind === "add" ? "status-success" : line.kind === "del" ? "status-danger" : "text-weaker";
+        return ui.text(marker, { key, w, size: 12, color, mono: true });
+    }
+
+    function renderCommentPin(view: View, file: ReviewFile, index: number, key?: string): UiNode {
+        const commented = commentOnLine(file, file.lines[index]) !== undefined;
+        const press = (): void => {
+            st.line = index;
+            st.col = clampCol(file.lines[index].text, st.col);
+            st.visualAnchor = null;
+            editOrCreateCommentAtCursor();
+        };
+        return ui.box(
+            { key, w: 22, h: 22, center: true, radius: 5, role: "button", label: "Add comment", hover: "surface-hover", cursor: "pointer", onPress: view.Handler(press) },
+            [ui.text(commented ? "●" : "+", { size: 13, color: commented ? "text-interactive" : "text-weaker" })],
+        );
+    }
+
+    function renderHunk(file: ReviewFile, hunk: number, key: string): UiNode {
+        const header = file.hunks[hunk] ? file.hunks[hunk].header : "";
+        return ui.row({ key, w: "full", h: HUNK_H, px: 12, align: "center", fill: "surface-1" }, [
+            ui.text(header, { ...T_MONO_SMALL, truncate: true, color: "text-weak" }),
         ]);
     }
 
@@ -1700,95 +1321,13 @@ export default plugin.defineWindow((ctx) => {
 
     function renderDiff(view: View, file: ReviewFile, viewportWidth: number): UiNode {
         const children: UiNode[] = [];
+        const [from, to] = selectedRange();
         let lastHunk = -2;
-        const visual = st.visualAnchor === null ? null : [Math.min(st.visualAnchor, st.line), Math.max(st.visualAnchor, st.line)];
-        for (let i = 0; i < file.lines.length; i++) {
-            const line = file.lines[i];
+        file.lines.forEach((line, i) => {
             if (line.hunk !== lastHunk) {
                 lastHunk = line.hunk;
-                const header = file.hunks[line.hunk] ? file.hunks[line.hunk].header : "";
-                children.push(
-                    ui.row(
-                        {
-                            key: `hunk-${i}`,
-                            w: "full",
-                            h: HUNK_H,
-                            px: 12,
-                            align: "center",
-                            fill: "surface-1",
-                        },
-                        [ui.text(header, { ...T_MONO_SMALL, truncate: true, color: "text-weak" })],
-                    ),
-                );
+                children.push(renderHunk(file, line.hunk, `hunk-${i}`));
             }
-            const side = lineSide(line);
-            const num = lineNumber(line, side);
-            const comment = commentOnLine(file, line);
-            const selected = i === st.line;
-            const inVisual = visual !== null && i >= visual[0] && i <= visual[1];
-            const editingHere =
-                st.editing !== null &&
-                st.editing.commentId === null &&
-                st.editing.worktree === file.worktree &&
-                st.editing.path === file.path &&
-                st.editing.side === side &&
-                num !== null &&
-                num >= st.editing.lineStart &&
-                num <= st.editing.lineEnd &&
-                i === st.line;
-            let fill: Color | undefined;
-            if (selected || inVisual) fill = "surface-selected";
-            else if (st.highlight && line.kind === "add") fill = "status-success-bg";
-            else if (st.highlight && line.kind === "del") fill = "status-danger-bg";
-            const marker = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-            const markerColor: Color = line.kind === "add" ? "status-success" : line.kind === "del" ? "status-danger" : "text-weaker";
-            const lineChildren: UiNode[] = [
-                ui.text(line.oldNo !== null ? String(line.oldNo) : "", {
-                    key: `old-${i}`,
-                    w: 40,
-                    size: 12,
-                    color: "text-weaker",
-                    mono: true,
-                    tabular: true,
-                    lineHeight: 24,
-                    noWrap: true,
-                    textAlign: "end",
-                }),
-                ui.text(line.newNo !== null ? String(line.newNo) : "", {
-                    key: `new-${i}`,
-                    w: 40,
-                    size: 12,
-                    color: "text-weaker",
-                    mono: true,
-                    tabular: true,
-                    lineHeight: 24,
-                    noWrap: true,
-                    textAlign: "end",
-                }),
-                ui.text(marker, { key: `mark-${i}`, w: 16, size: 12, color: markerColor, mono: true }),
-                ui.box(
-                    {
-                        key: `comment-pin-${i}`,
-                        w: 22,
-                        h: 22,
-                        center: true,
-                        radius: 5,
-                        role: "button",
-                        label: "Add comment",
-                        hover: "surface-hover",
-                        cursor: "pointer",
-                        onPress: view.Handler(() => {
-                            st.line = i;
-                            const l = file.lines[i];
-                            st.col = clampCol(l.text, st.col);
-                            st.visualAnchor = null;
-                            editOrCreateCommentAtCursor();
-                        }),
-                    },
-                    [ui.text(comment ? "●" : "+", { size: 13, color: comment ? "text-interactive" : "text-weaker" })],
-                ),
-                renderCode(file, i, `code-${i}`),
-            ];
             children.push(
                 ui.row(
                     {
@@ -1798,7 +1337,7 @@ export default plugin.defineWindow((ctx) => {
                         px: 4,
                         gap: 6,
                         align: "center",
-                        fill,
+                        fill: lineFill(line, i >= from && i <= to),
                         hover: "surface-hover",
                         hoverTransition: "instant",
                         onPress: view.Handler(() => {
@@ -1806,15 +1345,19 @@ export default plugin.defineWindow((ctx) => {
                             fire();
                         }),
                     },
-                    lineChildren,
+                    [
+                        renderLineNumber(line.oldNo, 40, `old-${i}`),
+                        renderLineNumber(line.newNo, 40, `new-${i}`),
+                        renderMarker(line, 16, `mark-${i}`),
+                        renderCommentPin(view, file, i, `comment-pin-${i}`),
+                        renderCode(file, i, `code-${i}`),
+                    ],
                 ),
             );
-            if (comment) {
-                children.push(renderCommentCard(view, comment, `comment-${comment.id}-${i}`, viewportWidth));
-            } else if (editingHere && st.editing) {
-                children.push(renderNewEditor(view, st.editing, `editor-inline-new-${i}`, viewportWidth));
-            }
-        }
+            const comment = commentOnLine(file, line);
+            if (comment) children.push(renderCommentCard(view, comment, `comment-${comment.id}-${i}`, viewportWidth));
+            else if (st.editing && isEditingNewAt(file, line, i)) children.push(renderNewEditor(view, st.editing, `editor-inline-new-${i}`, viewportWidth));
+        });
         return ui.col({ key: "review-file-lines", w: "full", gap: 0 }, children);
     }
 
@@ -1837,69 +1380,13 @@ export default plugin.defineWindow((ctx) => {
         return index === st.line;
     }
 
-    interface SplitRow {
-        left: DiffLine | null;
-        right: DiffLine | null;
-        leftIndex: number | null;
-        rightIndex: number | null;
-    }
-
-    function buildSplitRows(file: ReviewFile): SplitRow[] {
-        const rows: SplitRow[] = [];
-        let i = 0;
-        while (i < file.lines.length) {
-            const line = file.lines[i];
-            if (line.kind === "context") {
-                rows.push({ left: line, right: line, leftIndex: i, rightIndex: i });
-                i++;
-                continue;
-            }
-            const dels: { line: DiffLine; index: number }[] = [];
-            const adds: { line: DiffLine; index: number }[] = [];
-            while (i < file.lines.length && file.lines[i].kind === "del") {
-                dels.push({ line: file.lines[i], index: i });
-                i++;
-            }
-            while (i < file.lines.length && file.lines[i].kind === "add") {
-                adds.push({ line: file.lines[i], index: i });
-                i++;
-            }
-            if (dels.length === 0 && adds.length === 0) {
-                i++;
-                continue;
-            }
-            const count = Math.max(dels.length, adds.length);
-            for (let k = 0; k < count; k++) {
-                const d = dels[k];
-                const a = adds[k];
-                rows.push({
-                    left: d ? d.line : null,
-                    right: a ? a.line : null,
-                    leftIndex: d ? d.index : null,
-                    rightIndex: a ? a.index : null,
-                });
-            }
-        }
-        return rows;
-    }
-
     function renderSplitDiff(view: View, file: ReviewFile, viewportWidth: number): UiNode {
         const rows = buildSplitRows(file);
         const children: UiNode[] = [];
-        const visual = st.visualAnchor === null ? null : [Math.min(st.visualAnchor, st.line), Math.max(st.visualAnchor, st.line)];
+        const [from, to] = selectedRange();
         let lastHunk = -2;
         const cell = (side: Side, line: DiffLine | null, index: number | null, rowKey: string): UiNode => {
             if (!line || index === null) return ui.row({ key: `${rowKey}-${side}-empty`, grow: 1, minW: 0, h: LINE_H }, []);
-            const num = lineNumber(line, side);
-            const hasComment = commentsOnLine(file, line).length > 0;
-            const selected = index === st.line;
-            const inVisual = visual !== null && index >= visual[0] && index <= visual[1];
-            const marker = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-            const markerColor: Color = line.kind === "add" ? "status-success" : line.kind === "del" ? "status-danger" : "text-weaker";
-            let fill: Color | undefined;
-            if (selected || inVisual) fill = "surface-selected";
-            else if (st.highlight && line.kind === "add") fill = "status-success-bg";
-            else if (st.highlight && line.kind === "del") fill = "status-danger-bg";
             return ui.row(
                 {
                     key: `${rowKey}-${side}`,
@@ -1909,7 +1396,7 @@ export default plugin.defineWindow((ctx) => {
                     px: 4,
                     gap: 6,
                     align: "center",
-                    fill,
+                    fill: lineFill(line, index >= from && index <= to),
                     hover: "surface-hover",
                     hoverTransition: "instant",
                     onPress: view.Handler(() => {
@@ -1918,37 +1405,9 @@ export default plugin.defineWindow((ctx) => {
                     }),
                 },
                 [
-                    ui.text(num !== null ? String(num) : "", {
-                        w: 36,
-                        size: 12,
-                        color: "text-weaker",
-                        mono: true,
-                        tabular: true,
-                        lineHeight: 24,
-                        noWrap: true,
-                        textAlign: "end",
-                    }),
-                    ui.box(
-                        {
-                            w: 22,
-                            h: 22,
-                            center: true,
-                            radius: 5,
-                            role: "button",
-                            label: "Add comment",
-                            hover: "surface-hover",
-                            cursor: "pointer",
-                            onPress: view.Handler(() => {
-                                st.line = index;
-                                const l = file.lines[index];
-                                st.col = clampCol(l.text, st.col);
-                                st.visualAnchor = null;
-                                editOrCreateCommentAtCursor();
-                            }),
-                        },
-                        [ui.text(hasComment ? "●" : "+", { size: 13, color: hasComment ? "text-interactive" : "text-weaker" })],
-                    ),
-                    ui.text(marker, { w: 14, size: 12, color: markerColor, mono: true }),
+                    renderLineNumber(lineNumber(line, side), 36),
+                    renderCommentPin(view, file, index),
+                    renderMarker(line, 14),
                     renderCode(file, index, `${rowKey}-${side}-code`),
                 ],
             );
@@ -1959,19 +1418,9 @@ export default plugin.defineWindow((ctx) => {
             if (!anchor) continue;
             if (anchor.hunk !== lastHunk) {
                 lastHunk = anchor.hunk;
-                const header = file.hunks[anchor.hunk] ? file.hunks[anchor.hunk].header : "";
-                children.push(
-                    ui.row({ key: `split-hunk-${r}`, w: "full", h: HUNK_H, px: 12, align: "center", fill: "surface-1" }, [
-                        ui.text(header, { ...T_MONO_SMALL, color: "text-weak", truncate: true }),
-                    ]),
-                );
+                children.push(renderHunk(file, anchor.hunk, `split-hunk-${r}`));
             }
-            const selected =
-                (row.leftIndex !== null && row.leftIndex === st.line) || (row.rightIndex !== null && row.rightIndex === st.line);
-            const inVisual =
-                visual !== null &&
-                ((row.leftIndex !== null && row.leftIndex >= visual[0] && row.leftIndex <= visual[1]) ||
-                    (row.rightIndex !== null && row.rightIndex >= visual[0] && row.rightIndex <= visual[1]));
+            const selected = [row.leftIndex, row.rightIndex].some((index) => index !== null && index >= from && index <= to);
             children.push(
                 ui.row(
                     {
@@ -1980,7 +1429,7 @@ export default plugin.defineWindow((ctx) => {
                         h: LINE_H,
                         gap: 0,
                         align: "center",
-                        fill: selected || inVisual ? "surface-selected" : undefined,
+                        fill: selected ? "surface-selected" : undefined,
                     },
                     [cell("old", row.left, row.leftIndex, `split-${r}`), ui.box({ key: `split-div-${r}`, w: 1, h: LINE_H, fill: "border-base" }), cell("new", row.right, row.rightIndex, `split-${r}`)],
                 ),

@@ -1,57 +1,13 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use opencode_search::SearchArena;
 use opencode_ui::widgets::LABEL;
-use rune::{ColorSpan, Cursor, El, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{Cursor, El, KeyEvent, Tx, col, el, row, text};
 use session_view::palette::Pal;
 
 use crate::app::App;
 use crate::keymap::Scope;
+use crate::picker::{self, FuzzyList};
 
 const ROW_H: f32 = 24.0;
 const MAX_ROWS: usize = 8;
-
-pub struct FilterUi {
-    pub edit: TextEdit,
-    rows: Vec<String>,
-    arena: SearchArena,
-    cache: RefCell<Option<(String, Vec<usize>)>>,
-    seen: String,
-    active: usize,
-}
-
-impl FilterUi {
-    fn new(rows: Vec<String>) -> Self {
-        let mut arena = SearchArena::default();
-        for r in &rows {
-            arena.push(r);
-        }
-        let mut edit = TextEdit::new("");
-        edit.focused = true;
-        Self { edit, rows, arena, cache: RefCell::new(None), seen: String::new(), active: 0 }
-    }
-
-    fn shown(&self) -> Vec<usize> {
-        let q = self.edit.text.trim().to_owned();
-        if let Some((k, v)) = &*self.cache.borrow()
-            && *k == q
-        {
-            return v.clone();
-        }
-        let v = if q.is_empty() { (0..self.rows.len()).collect() } else { self.arena.query(&q, self.rows.len()) };
-        self.cache.replace(Some((q, v.clone())));
-        v
-    }
-
-    fn active(&self) -> usize {
-        self.active.min(self.shown().len().saturating_sub(1))
-    }
-
-    fn current(&self) -> Option<&String> {
-        self.shown().get(self.active()).and_then(|&i| self.rows.get(i))
-    }
-}
 
 impl App {
     pub fn toggle_filter(&mut self, tx: &mut Tx) {
@@ -65,7 +21,9 @@ impl App {
                 rows.push(t.clone());
             }
         }
-        self.filter_ui = Some(FilterUi::new(rows));
+        let mut list = FuzzyList::new("");
+        list.set_rows(rows, String::clone);
+        self.filter_ui = Some(list);
         self.sidebar_open = true;
         self.nav = None;
         self.edit.focused = false;
@@ -75,8 +33,7 @@ impl App {
 
     pub fn close_filter(&mut self, tx: &mut Tx) {
         self.filter_ui = None;
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
         tx.animated();
     }
 
@@ -96,22 +53,16 @@ impl App {
 
     pub fn filter_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = &mut self.filter_ui else { return false };
-        if f.edit.text != f.seen {
-            f.seen = f.edit.text.clone();
-            f.active = 0;
-        }
-        let n = f.shown().len();
-        f.active = f.active();
-        if crate::ui::list_key(&self.keys, ev, &mut f.active, n) {
+        f.typed();
+        if f.key(&self.keys, ev) {
             tx.instant();
             return true;
         }
-        let keys = &self.keys;
-        match keys.find(Scope::Filter, ev) {
+        match self.keys.find(Scope::Filter, ev) {
             Some("close") => self.close_filter(tx),
             Some("toggle") => {
                 let Some(tag) = f.current().cloned() else { return true };
-                f.active = (f.active + 1).min(n.saturating_sub(1));
+                f.advance();
                 let on = !self.filter.contains(&tag);
                 self.set_filtered(&tag, on);
                 tx.instant();
@@ -123,15 +74,10 @@ impl App {
     }
 }
 
-fn filter_row(s: &App, f: &FilterUi, p: &Pal, at: usize, i: usize, query: &str) -> El {
-    let tag = &f.rows[i];
+fn filter_row(s: &App, f: &FuzzyList<String>, p: &Pal, at: usize, i: usize) -> El {
+    let tag = &f.rows()[i];
     let on = at == f.active();
     let picked = s.filter.contains(tag);
-    let mut title = text(tag.clone()).font(LABEL).color(if picked || on { p.text } else { p.muted }).max_lines(1);
-    let hl: Vec<ColorSpan> = SearchArena::highlights(tag, query).into_iter().map(|rg| ColorSpan::new(rg.start as u32, rg.end as u32, p.accent)).collect();
-    if !hl.is_empty() {
-        title = title.color_spans_shared(Rc::from(hl));
-    }
     let toggle = tag.clone();
     row()
         .key(format!("filter-row-{i}"))
@@ -153,23 +99,22 @@ fn filter_row(s: &App, f: &FilterUi, p: &Pal, at: usize, i: usize, query: &str) 
             tx.focus("filter-query", tx.focus_visible());
             tx.instant();
         })
-        .child(text(if picked { "▍" } else { " " }).font(LABEL).color(p.accent).w(8.0))
-        .child(title.shrink().min_w(0.0))
+        .child(picker::marker(p, picked))
+        .child(picker::label(tag, f.query(), if picked || on { p.text } else { p.muted }, p.accent).shrink().min_w(0.0))
 }
 
 pub fn panel(s: &App, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
     if let Some(f) = &s.filter_ui {
-        let query = f.edit.text.trim().to_owned();
         let field = opencode_ui::popover::search_field(p, "filter-query", &f.edit, "Filter by tag")
             .on_edit(|s: &mut App| &mut s.filter_ui.as_mut().expect("filter").edit)
             .on_input_key(|s: &mut App, ev, tx| s.filter_key(ev, tx));
         let shown = f.shown();
         let at = f.active();
         let skip = at.saturating_sub(MAX_ROWS - 1);
-        let mut rows: Vec<El> = shown.iter().enumerate().skip(skip).take(MAX_ROWS).map(|(at, &i)| filter_row(s, f, p, at, i, &query)).collect();
+        let mut rows: Vec<El> = shown.iter().enumerate().skip(skip).take(MAX_ROWS).map(|(at, &i)| filter_row(s, f, p, at, i)).collect();
         if rows.is_empty() {
-            rows.push(text(if f.rows.is_empty() { "No tags yet" } else { "No matches" }).key("filter-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
+            rows.push(text(if f.rows().is_empty() { "No tags yet" } else { "No matches" }).key("filter-empty").font(LABEL).color(p.faint).px(10.0).h(ROW_H));
         }
         out.push(
             col()

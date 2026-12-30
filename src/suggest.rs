@@ -37,15 +37,6 @@ pub struct Row {
 }
 
 impl App {
-    fn mention_directory(&self) -> String {
-        self.active
-            .as_deref()
-            .and_then(|id| self.session(id))
-            .map(|i| i.directory.to_string())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| self.directory.clone())
-    }
-
     pub fn mention_rows(&self, query: &str) -> Vec<Row> {
         let q = query.to_lowercase();
         let mut rows: Vec<Row> = self
@@ -94,7 +85,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 pub fn wire(s: &App, prompt: &mut Prompt) {
-    let directory = s.mention_directory();
+    let directory = s.active_directory();
     let mut refs: Vec<PathAttachment> = Vec::new();
     for (range, id) in s.edit.pills() {
         let label = s.edit.text[range.clone()].to_owned();
@@ -221,8 +212,8 @@ impl SuggestionsHost for App {
         {
             return;
         }
-        let Some(server) = self.link().map(|l| l.server.clone()) else { return };
-        let rx = find(server, self.mention_directory(), query.clone(), self.waker.clone());
+        let Some(server) = self.server() else { return };
+        let rx = find(server, self.active_directory(), query.clone(), self.waker.clone());
         self.mentions.inflight = Some((query, rx));
     }
     fn close_mention_search(&mut self) {
@@ -244,13 +235,13 @@ impl SlashHost for App {
         &mut self.edit
     }
     fn slash_directory(&self) -> String {
-        self.mention_directory()
+        self.active_directory()
     }
     fn slash_prefetch_ready(&self) -> bool {
         self.link().is_some()
     }
     fn slash_live_server(&self) -> Option<Server> {
-        self.link().map(|l| l.server.clone())
+        self.server()
     }
     fn builtin_slash_stamp(&self) -> u64 {
         1 + self.plugins.list.iter().map(|p| p.commands.len() as u64).sum::<u64>()

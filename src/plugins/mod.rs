@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use opencode_kit::client::Server;
-use opencode_plugin_runtime::js::{arg_str, decode_data, json_to_val, val_to_data};
+use opencode_plugin_runtime::js::{arg_str, decode_data, json_into_data, json_to_val, method, val_to_data};
+use opencode_plugin_runtime::ui_nodes::{base_nodes, dialog_header, node};
 use rune_psychoscript::bridge::{DirectArgs, HostCtx, Val};
-use rune_psychoscript::{Data, JsResult, Script, ScriptOptions, Sources};
+use rune_psychoscript::{Data, Host, JsResult, Script, ScriptOptions, Sources};
 use serde_json::{Value, json};
 
 const HOST_JS: &str = include_str!("host.ts");
@@ -36,10 +37,26 @@ const VIM: &[(&str, &str)] = &[
 ];
 const TASK_REVIEW: &[(&str, &str)] = &[
     ("init.ts", include_str!("../../plugins/task-review/init.ts")),
+    ("feedback.ts", include_str!("../../plugins/task-review/feedback.ts")),
+    ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
+    ("patch.ts", include_str!("../../plugins/task-review/patch.ts")),
+    ("tree.ts", include_str!("../../plugins/task-review/tree.ts")),
     ("vim.ts", include_str!("../../plugins/task-review/vim.ts")),
+    ("words.ts", include_str!("../../plugins/task-review/words.ts")),
 ];
 
-const CONTEXT_CATALOG: &str = include_str!("../../plugins/context/locales/en.json");
+struct Embedded {
+    id: &'static str,
+    entry: &'static str,
+    sources: &'static [(&'static str, &'static str)],
+    catalog: &'static str,
+}
+
+const EMBEDDED: &[Embedded] = &[
+    Embedded { id: "context", entry: "init.js", sources: CONTEXT, catalog: include_str!("../../plugins/context/locales/en.json") },
+    Embedded { id: "vim", entry: "init.ts", sources: VIM, catalog: "{}" },
+    Embedded { id: "task-review", entry: "init.ts", sources: TASK_REVIEW, catalog: "{}" },
+];
 
 #[derive(serde::Deserialize)]
 struct Manifest {
@@ -171,25 +188,162 @@ fn request(server: Server, method: String, path: String, body: Value, timeout: O
             });
             json!({"ok": ok, "status": status, "json": json, "text": text, "error": error})
         }
-        Err(e) => json!({"ok": false, "status": 0, "json": null, "text": "", "error": e}),
+        Err(e) => failure(&e.to_string()),
     }
+}
+
+fn arg<T: serde::de::DeserializeOwned>(ctx: &HostCtx<'_>, args: &[Val], i: usize) -> Option<T> {
+    val_to_data(ctx, *args.get(i)?).ok().and_then(|d| decode_data(&d).ok())
+}
+
+fn text(ctx: &HostCtx<'_>, args: &[Val], i: usize) -> Option<String> {
+    args.get(i).and_then(|v| ctx.as_str(*v))
+}
+
+fn failure(error: &str) -> Value {
+    json!({"ok": false, "status": 0, "json": null, "text": "", "error": error})
+}
+
+fn bind_state(ctx: &mut HostCtx<'_>, obj: Val, id: &str, entry: &str, catalog: &Value, shared: &SharedRef) {
+    let id = id.to_owned();
+    {
+        let id = id.clone();
+        method(ctx, obj, "id", move |ctx, _| Ok(ctx.new_str(&id)));
+    }
+    {
+        let entry = format!("./{}", entry.trim_start_matches("./"));
+        method(ctx, obj, "entry", move |ctx, _| Ok(ctx.new_str(&entry)));
+    }
+    {
+        let shared = shared.clone();
+        let id = id.clone();
+        method(ctx, obj, "options", move |ctx, _| {
+            let options = shared.borrow().options.get(&id).cloned().unwrap_or_else(|| json!({}));
+            ret(ctx, &options)
+        });
+    }
+    {
+        let catalog = catalog.clone();
+        method(ctx, obj, "catalog", move |ctx, _| ret(ctx, &catalog));
+    }
+    {
+        let shared = shared.clone();
+        let id = id.clone();
+        method(ctx, obj, "state", move |ctx, _| {
+            let state = plugin_state(&shared.borrow(), &id);
+            ret(ctx, &state)
+        });
+    }
+    {
+        let shared = shared.clone();
+        method(ctx, obj, "contributed", move |_ctx, _| {
+            shared.borrow_mut().contributed = true;
+            Ok(Val::UNDEFINED)
+        });
+    }
+    {
+        let shared = shared.clone();
+        method(ctx, obj, "resolve", move |ctx, args| {
+            let name = arg_str(ctx, args, 0)?;
+            let dark = shared.borrow().dark;
+            let out = if name.starts_with('#') {
+                name
+            } else {
+                palette(&name, dark).map_or_else(|| "#808080ff".to_owned(), hex)
+            };
+            Ok(ctx.new_str(&out))
+        });
+    }
+    {
+        let shared = shared.clone();
+        let id = id.clone();
+        method(ctx, obj, "act", move |ctx, args| {
+            let kind = arg_str(ctx, args, 0)?;
+            let data = arg_json(ctx, args, 1);
+            let mut sh = shared.borrow_mut();
+            sh.actions.push(Action { plugin: id.clone(), kind, data });
+            if let Some(w) = &sh.waker {
+                w();
+            }
+            Ok(Val::UNDEFINED)
+        });
+    }
+    {
+        let shared = shared.clone();
+        method(ctx, obj, "patchComposer", move |ctx, args| {
+            let patch = arg_json(ctx, args, 0);
+            let mut sh = shared.borrow_mut();
+            if let (Some(c), Some(p)) = (sh.state.get_mut("composer").and_then(Value::as_object_mut), patch.as_object()) {
+                for (k, v) in p {
+                    c.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(Val::UNDEFINED)
+        });
+    }
+    method(ctx, obj, "highlight", move |ctx, args| {
+        let path = arg_str(ctx, args, 0)?;
+        let blocks: Vec<String> = serde_json::from_value(arg_json(ctx, args, 1)).unwrap_or_default();
+        ret(ctx, &json!(highlight::blocks(&path, &blocks)))
+    });
+}
+
+fn bind_tasks(host: &mut Host<'_>, obj: Val, shared: &SharedRef) -> JsResult<()> {
+    let shared = shared.clone();
+    let request = host.async_function("request", move |ctx, args, done| {
+        let method = text(ctx, &args, 0).unwrap_or_default();
+        let path = text(ctx, &args, 1).unwrap_or_default();
+        let body = arg(ctx, &args, 2).unwrap_or(Value::Null);
+        let timeout = arg(ctx, &args, 3);
+        let server = shared.borrow().server.clone();
+        let Some(server) = server else {
+            done.complete(json_into_data(failure("not connected")));
+            return Ok(());
+        };
+        std::thread::spawn(move || done.complete(json_into_data(request(server, method, path, body, timeout))));
+        Ok(())
+    })?;
+    let review = host.async_function("review", |ctx, args, done| {
+        let dirs: Vec<String> = arg(ctx, &args, 0).unwrap_or_default();
+        let mode = text(ctx, &args, 1).unwrap_or_else(|| "working".into());
+        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::diff(&dirs, &mode))));
+        Ok(())
+    })?;
+    let read_file = host.async_function("readFile", |ctx, args, done| {
+        let dir = text(ctx, &args, 0).unwrap_or_default();
+        let path = text(ctx, &args, 1).unwrap_or_default();
+        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::read_file(&dir, &path))));
+        Ok(())
+    })?;
+    let definitions = host.async_function("definitions", |ctx, args, done| {
+        let dirs: Vec<String> = arg(ctx, &args, 0).unwrap_or_default();
+        let word = text(ctx, &args, 1).unwrap_or_default();
+        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::definitions(&dirs, &word))));
+        Ok(())
+    })?;
+    let ctx = host.ctx();
+    ctx.obj_set_str(obj, "request", request);
+    ctx.obj_set_str(obj, "review", review);
+    ctx.obj_set_str(obj, "readFile", read_file);
+    ctx.obj_set_str(obj, "definitions", definitions);
+    Ok(())
 }
 
 fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> ScriptOptions {
     let log_id = id.clone();
     let mut opts = ScriptOptions::new();
-    for node in opencode_plugin_runtime::ui_nodes::base_nodes::<crate::app::App>(|_| Vec::new()) {
+    for node in base_nodes::<crate::app::App>(|_| Vec::new()) {
         opts = opts.node(node);
     }
     opts = opts
-        .node(opencode_plugin_runtime::ui_nodes::node("dialogHeader", |a| {
-            opencode_plugin_runtime::ui_nodes::dialog_header(a, |close| {
+        .node(node("dialogHeader", |a| {
+            dialog_header(a, |close| {
                 close.cursor(rune::Cursor::Pointer).on_press(|s: &mut crate::app::App, tx: &mut rune::Tx| s.dismiss_plugin_dialog(tx))
             })
         }))
-        .node(opencode_plugin_runtime::ui_nodes::node("field", nodes::field))
-        .node(opencode_plugin_runtime::ui_nodes::node("markdown", nodes::markdown))
-        .node(opencode_plugin_runtime::ui_nodes::node("code", nodes::code));
+        .node(node("field", nodes::field))
+        .node(node("markdown", nodes::markdown))
+        .node(node("code", nodes::code));
     opts
         .strict_props(false)
         .palette(Rc::new(palette))
@@ -198,150 +352,8 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
             opencode_plugin_runtime::contribs::register_modules(host)?;
             let ctx = host.ctx();
             let obj = ctx.new_object(12);
-            {
-                let id = id.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "id", move |ctx, _| Ok(ctx.new_str(&id)));
-            }
-            {
-                let entry = format!("./{}", entry.trim_start_matches("./"));
-                opencode_plugin_runtime::js::method(ctx, obj, "entry", move |ctx, _| Ok(ctx.new_str(&entry)));
-            }
-            {
-                let shared = shared.clone();
-                let id = id.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "options", move |ctx, _| {
-                    let options = shared.borrow().options.get(&id).cloned().unwrap_or_else(|| json!({}));
-                    ret(ctx, &options)
-                });
-            }
-            {
-                let catalog = catalog.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "catalog", move |ctx, _| ret(ctx, &catalog));
-            }
-            {
-                let shared = shared.clone();
-                let id = id.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "state", move |ctx, _| {
-                    let state = plugin_state(&shared.borrow(), &id);
-                    ret(ctx, &state)
-                });
-            }
-            {
-                let shared = shared.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "contributed", move |_ctx, _| {
-                    shared.borrow_mut().contributed = true;
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            {
-                let shared = shared.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "resolve", move |ctx, args| {
-                    let name = arg_str(ctx, args, 0)?;
-                    let dark = shared.borrow().dark;
-                    let out = if name.starts_with('#') {
-                        name
-                    } else {
-                        palette(&name, dark).map_or_else(|| "#808080ff".to_owned(), hex)
-                    };
-                    Ok(ctx.new_str(&out))
-                });
-            }
-            {
-                let shared = shared.clone();
-                let id = id.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "act", move |ctx, args| {
-                    let kind = arg_str(ctx, args, 0)?;
-                    let data = arg_json(ctx, args, 1);
-                    let mut sh = shared.borrow_mut();
-                    sh.actions.push(Action { plugin: id.clone(), kind, data });
-                    if let Some(w) = &sh.waker {
-                        w();
-                    }
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            {
-                let shared = shared.clone();
-                opencode_plugin_runtime::js::method(ctx, obj, "patchComposer", move |ctx, args| {
-                    let patch = arg_json(ctx, args, 0);
-                    let mut sh = shared.borrow_mut();
-                    if let (Some(c), Some(p)) = (sh.state.get_mut("composer").and_then(Value::as_object_mut), patch.as_object()) {
-                        for (k, v) in p {
-                            c.insert(k.clone(), v.clone());
-                        }
-                    }
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            opencode_plugin_runtime::js::method(ctx, obj, "highlight", move |ctx, args| {
-                let path = arg_str(ctx, args, 0)?;
-                let blocks: Vec<String> = serde_json::from_value(arg_json(ctx, args, 1)).unwrap_or_default();
-                ret(ctx, &json!(highlight::blocks(&path, &blocks)))
-            });
-            let request_shared = shared.clone();
-            let req = host.async_function("request", move |ctx, args, done| {
-                let text = |i: usize| args.get(i).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
-                let method = text(0);
-                let path = text(1);
-                let body = args
-                    .get(2)
-                    .and_then(|v| val_to_data(ctx, *v).ok())
-                    .and_then(|d| decode_data::<Value>(&d).ok())
-                    .unwrap_or(Value::Null);
-                let timeout = args
-                    .get(3)
-                    .and_then(|v| val_to_data(ctx, *v).ok())
-                    .and_then(|d| decode_data::<f64>(&d).ok());
-                let Some(server) = request_shared.borrow().server.clone() else {
-                    done.complete(opencode_plugin_runtime::js::json_to_data(&json!({"ok": false, "status": 0, "json": null, "text": "", "error": "not connected"})));
-                    return Ok(());
-                };
-                std::thread::spawn(move || {
-                    let out = request(server, method, path, body, timeout);
-                    done.complete(opencode_plugin_runtime::js::json_into_data(out));
-                });
-                Ok(())
-            })?;
-            let review = host.async_function("review", move |ctx, args, done| {
-                let dirs = args
-                    .first()
-                    .and_then(|v| val_to_data(ctx, *v).ok())
-                    .and_then(|d| decode_data::<Vec<String>>(&d).ok())
-                    .unwrap_or_default();
-                let mode = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_else(|| "working".into());
-                std::thread::spawn(move || {
-                    let out = crate::task_review::diff(&dirs, &mode);
-                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
-                });
-                Ok(())
-            })?;
-            let read_file = host.async_function("readFile", move |ctx, args, done| {
-                let dir = args.first().and_then(|v| ctx.as_str(*v)).unwrap_or_default();
-                let path = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
-                std::thread::spawn(move || {
-                    let out = crate::task_review::read_file(&dir, &path);
-                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
-                });
-                Ok(())
-            })?;
-            let definitions = host.async_function("definitions", move |ctx, args, done| {
-                let dirs = args
-                    .first()
-                    .and_then(|v| val_to_data(ctx, *v).ok())
-                    .and_then(|d| decode_data::<Vec<String>>(&d).ok())
-                    .unwrap_or_default();
-                let word = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
-                std::thread::spawn(move || {
-                    let out = crate::task_review::definitions(&dirs, &word);
-                    done.complete(opencode_plugin_runtime::js::json_to_data(&out));
-                });
-                Ok(())
-            })?;
-            let ctx = host.ctx();
-            ctx.obj_set_str(obj, "request", req);
-            ctx.obj_set_str(obj, "review", review);
-            ctx.obj_set_str(obj, "readFile", read_file);
-            ctx.obj_set_str(obj, "definitions", definitions);
+            bind_state(ctx, obj, &id, &entry, &catalog, &shared);
+            bind_tasks(host, obj, &shared)?;
             host.register_module("@cubby/native", obj);
             Ok(())
         })
@@ -375,23 +387,21 @@ fn load_dir(dir: &Path, shared: &SharedRef) -> Result<Plugin, String> {
     ))
 }
 
+impl Plugin {
+    fn ask<const N: usize>(&self, name: &str, args: [Data; N]) -> bool {
+        self.script.query(name, args).ok().and_then(|d| decode_data(&d).ok()).unwrap_or(false)
+    }
+}
+
 impl Plugins {
     pub fn boot(&mut self, disabled: &[String], options: std::collections::HashMap<String, Value>, waker: Option<rune::Waker>) {
         self.shared.borrow_mut().waker = waker.clone();
         self.shared.borrow_mut().options = options;
         let off = |id: &str| disabled.iter().any(|d| d == id);
-        if !off("context") {
-            let sources = CONTEXT.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
-            let catalog = serde_json::from_str(CONTEXT_CATALOG).unwrap_or_else(|_| json!({}));
-            self.list.push(load("context".into(), None, sources, "init.js".into(), catalog, self.shared.clone()));
-        }
-        if !off("vim") {
-            let sources = VIM.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
-            self.list.push(load("vim".into(), None, sources, "init.ts".into(), json!({}), self.shared.clone()));
-        }
-        if !off("task-review") {
-            let sources = TASK_REVIEW.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
-            self.list.push(load("task-review".into(), None, sources, "init.ts".into(), json!({}), self.shared.clone()));
+        for e in EMBEDDED.iter().filter(|e| !off(e.id)) {
+            let sources = e.sources.iter().fold(Sources::new(), |s, (name, src)| s.with(*name, *src));
+            let catalog = serde_json::from_str(e.catalog).unwrap_or_else(|_| json!({}));
+            self.list.push(load(e.id.into(), None, sources, e.entry.into(), catalog, self.shared.clone()));
         }
         if let Some(root) = user_dir()
             && let Ok(read) = std::fs::read_dir(&root)
@@ -430,9 +440,17 @@ impl Plugins {
             if let Ok(d) = p.script.query("commands", []) {
                 p.commands = decode_data(&d).unwrap_or_default();
             }
-            p.keys = p.script.query("hasKeys", []).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
-            p.panel_keys = p.script.query("hasPanelKeys", []).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
+            p.keys = p.ask("hasKeys", []);
+            p.panel_keys = p.ask("hasPanelKeys", []);
         }
+    }
+
+    fn refresh_contributed(&mut self) -> bool {
+        let contributed = std::mem::take(&mut self.shared.borrow_mut().contributed);
+        if contributed {
+            self.refresh();
+        }
+        contributed
     }
 
     pub fn set_state(&mut self, state: Value, stamp: u64, dark: bool, server: Option<Server>) -> bool {
@@ -462,11 +480,7 @@ impl Plugins {
         for p in &self.list {
             changed |= p.script.poll(now, tx);
         }
-        if std::mem::take(&mut self.shared.borrow_mut().contributed) {
-            self.refresh();
-            changed = true;
-        }
-        changed
+        self.refresh_contributed() || changed
     }
 
     pub fn take_actions(&self) -> Vec<Action> {
@@ -478,16 +492,8 @@ impl Plugins {
     }
 
     pub fn key(&mut self, ev: Data) -> bool {
-        let mut handled = false;
-        for p in self.list.iter().filter(|p| p.keys).rev() {
-            if p.script.query("key", [ev.clone()]).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false) {
-                handled = true;
-                break;
-            }
-        }
-        if std::mem::take(&mut self.shared.borrow_mut().contributed) {
-            self.refresh();
-        }
+        let handled = self.list.iter().filter(|p| p.keys).rev().any(|p| p.ask("key", [ev.clone()]));
+        self.refresh_contributed();
         handled
     }
 
@@ -497,10 +503,8 @@ impl Plugins {
 
     pub fn panel_key(&mut self, plugin: &str, ev: Data) -> bool {
         let Some(p) = self.list.iter().find(|p| p.id == plugin && p.panel_keys) else { return false };
-        let handled = p.script.query("panelKey", [ev]).ok().and_then(|d| decode_data::<bool>(&d).ok()).unwrap_or(false);
-        if std::mem::take(&mut self.shared.borrow_mut().contributed) {
-            self.refresh();
-        }
+        let handled = p.ask("panelKey", [ev]);
+        self.refresh_contributed();
         handled
     }
 

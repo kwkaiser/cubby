@@ -115,8 +115,7 @@ pub fn show_chat(s: &mut App, tx: &mut Tx) {
         s.unseen_since = None;
         s.land_place(&sid, tx);
     }
-    s.edit.focused = true;
-    tx.focus("prompt", tx.focus_visible());
+    s.focus_prompt(tx);
     tx.instant();
 }
 
@@ -145,7 +144,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
     if let Some(t) = tabs(s, &sid).into_iter().find(|t| t.number == n) {
         return show(s, &sid, &t.id, tx);
     }
-    let Some(srv) = s.link().map(|l| l.server.clone()) else {
+    let Some(srv) = s.server() else {
         return;
     };
     let wk = ts::terminal_workspace_key_for_session(s, &sid);
@@ -154,7 +153,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
         s.terms.pending = Some((sid, go));
         return;
     }
-    let session_dir = s.session(&sid).map(|i| i.directory.to_string()).unwrap_or_else(|| s.directory.clone());
+    let session_dir = s.session_dir(&sid).unwrap_or_else(|| s.directory.clone());
     let directory = if worktree {
         let Some(dir) = crate::tmt::recent_worktree(s) else {
             tx.instant();
@@ -177,7 +176,7 @@ fn goto_tab_in(s: &mut App, n: u8, worktree: bool, tx: &mut Tx) {
 }
 
 fn create_session_for(s: &mut App, go: Goto, tx: &mut Tx) {
-    let Some(srv) = s.link().map(|l| l.server.clone()) else {
+    let Some(srv) = s.server() else {
         return;
     };
     let dir = s.directory.clone();
@@ -230,14 +229,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     {
         let go = *go;
         s.terms.creating = None;
-        match result {
-            Ok(info) => {
-                let id = info.id.to_string();
-                s.sessions.insert(0, info);
-                s.open_session(&id, tx);
-                goto_tab_in(s, go.n, go.worktree, tx);
-            }
-            Err(_) => {}
+        if let Ok(info) = result {
+            let id = info.id.to_string();
+            s.sessions.insert(0, info);
+            s.open_session(&id, tx);
+            goto_tab_in(s, go.n, go.worktree, tx);
         }
         changed = true;
     }
@@ -278,8 +274,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     {
         s.terms.shown.remove(&sid);
         s.unseen_since = None;
-        s.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        s.focus_prompt(tx);
         changed = true;
     }
     changed
@@ -376,7 +371,7 @@ impl TerminalSurfaceHost for App {
         self.hide_side_tab(key, tx);
     }
     fn spawn_job(&mut self, job: TerminalJob) {
-        let Some(srv) = self.link().map(|l| l.server.clone()) else { return };
+        let Some(srv) = self.server() else { return };
         let send = self.terms.replies.0.clone();
         let waker = self.waker.clone();
         let _ = opencode_kit::async_task::spawn_async("cubby-terminal", async move {
@@ -393,7 +388,7 @@ fn pin_names(s: &mut App) {
     if s.terms.naming.is_empty() {
         return;
     }
-    let Some(srv) = s.link().map(|l| l.server.clone()) else { return };
+    let Some(srv) = s.server() else { return };
     let pending: Vec<(String, (u8, Vec<String>))> = s.terms.naming.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     for (sid, (n, known)) in pending {
         let wk = ts::terminal_workspace_key_for_session(s, &sid);

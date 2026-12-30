@@ -25,10 +25,7 @@ pub struct Themes {
 }
 
 fn stylix_palette() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("stylix").join("palette.json"))
+    Some(crate::paths::config_home()?.join("stylix").join("palette.json"))
 }
 
 fn stylix_dark() -> Option<bool> {
@@ -44,10 +41,7 @@ pub fn user_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OPENCODE_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("themes"));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("opencode").join("themes"))
+    Some(crate::paths::config_home()?.join("opencode").join("themes"))
 }
 
 fn dirs(project: &str) -> Vec<PathBuf> {

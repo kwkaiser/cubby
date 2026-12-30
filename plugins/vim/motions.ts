@@ -2,11 +2,11 @@ function isWord(c: string): boolean {
     return /[A-Za-z0-9_]/.test(c);
 }
 
-function isSpace(c: string): boolean {
+export function isSpace(c: string): boolean {
     return c === " " || c === "\t" || c === "\n";
 }
 
-function kind(c: string | undefined, big: boolean): number {
+export function kind(c: string | undefined, big: boolean): number {
     if (c === undefined || isSpace(c)) return 0;
     if (big) return 1;
     return isWord(c) ? 1 : 2;

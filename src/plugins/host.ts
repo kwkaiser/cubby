@@ -15,7 +15,6 @@ const popovers = new Map<string, PopoverSpec<any>>();
 const commands = new Map<string, CommandSpec>();
 const keyHandlers: ComposerKeyHandler[] = [];
 const panelKeyHandlers: ComposerKeyHandler[] = [];
-let hot: { save: () => any; load: (saved: any) => void } | null = null;
 let catalog: Record<string, any> | null = null;
 
 function contribution<T extends { id: string }>(map: Map<string, T>, spec: T): Contribution {
@@ -492,9 +491,7 @@ const ctx = {
         let text = initial || "";
         return { Text: () => text, SetText: (t: string) => { text = t; } };
     },
-    BindHotState(save: () => any, load: (saved: any) => void) {
-        hot = { save, load };
-    },
+    BindHotState() {},
     AddPanel: (spec: PanelSpec) => contribution(panels, spec),
     AddDialog: (spec: DialogSpec<any>) => contribution(dialogs, spec),
     AddPopover: (spec: PopoverSpec<any>) => contribution(popovers, spec),
@@ -571,13 +568,6 @@ export default {
     textChanged(value: string) {
         composerSignals.TextChanged.Fire(value);
     },
-    sessionChanged(id: string) {
-        const s = Sessions.Get(id);
-        if (s) Sessions.Changed.Fire(s);
-    },
-    routedChanged() {
-        Sessions.RoutedChanged.Fire(Sessions.Routed() || undefined);
-    },
     panel(view: View) {
         const s = state();
         const spec = s.panel ? panels.get(s.panel) : null;
@@ -601,11 +591,5 @@ export default {
         const id = openId(s.popover);
         const spec = id ? popovers.get(id) : null;
         return spec ? spec.render(view, { data: s.popoverData ?? undefined }) : empty();
-    },
-    saveHotState() {
-        return hot ? hot.save() : null;
-    },
-    loadHotState(saved: unknown) {
-        if (hot && saved != null) hot.load(saved);
     },
 };

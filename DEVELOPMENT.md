@@ -50,7 +50,7 @@ as OpenCode's own terminal tabs.
 ## Architecture
 
 cubby is one binary crate. `App` (`src/app.rs`) holds the whole application state and implements
-the host traits that OpenCode's crates are generic over, so their views and logic run against it
+(mostly in `src/app/hosts.rs`) the host traits that OpenCode's crates are generic over, so their views and logic run against it
 unchanged.
 
 ```
@@ -208,7 +208,7 @@ in Rune's chord syntax (`"ctrl+a"`, `"mod+shift+r"`, `"escape"`, `"J"` for shift
 space-separated sequences (`"b t"`). `"none"` or `[]` unbinds; anything left out keeps its default.
 `cubby --print-keys` prints every action with its defaults, and the table itself is
 `ACTIONS` in `src/keymap.rs`. Unknown sections or actions, bad specs and clashes within a section
-are reported in the status line. `nav` actions work on the flat session list; `picker` binds tag
+are ignored. `nav` actions work on the flat session list; `picker` binds tag
 editing, `filter` binds the sidebar tag filter, and `find` binds the in-session find bar.
 
 ```toml

@@ -166,26 +166,30 @@ fn safe_join(dir: &str, rel: &str) -> Option<PathBuf> {
     canonical.starts_with(&root).then_some(canonical)
 }
 
+fn unreadable(error: &str) -> Value {
+    json!({"ok": false, "text": null, "error": error})
+}
+
 pub fn read_file(dir: &str, rel: &str) -> Value {
     let Some(path) = safe_join(dir, rel) else {
-        return json!({"ok": false, "text": null, "error": "Path is outside the worktree"});
+        return unreadable("Path is outside the worktree");
     };
     let Ok(meta) = fs::metadata(&path) else {
-        return json!({"ok": false, "text": null, "error": "File not found"});
+        return unreadable("File not found");
     };
     if !meta.is_file() {
-        return json!({"ok": false, "text": null, "error": "Not a file"});
+        return unreadable("Not a file");
     }
     if meta.len() > MAX_READ_BYTES {
-        return json!({"ok": false, "text": null, "error": "File is too large"});
+        return unreadable("File is too large");
     }
     match fs::read(&path) {
         Ok(bytes) if !bytes.contains(&0) => match String::from_utf8(bytes) {
             Ok(text) => json!({"ok": true, "text": text, "error": null}),
-            Err(_) => json!({"ok": false, "text": null, "error": "File is not UTF-8"}),
+            Err(_) => unreadable("File is not UTF-8"),
         },
-        Ok(_) => json!({"ok": false, "text": null, "error": "Binary file"}),
-        Err(e) => json!({"ok": false, "text": null, "error": e.to_string()}),
+        Ok(_) => unreadable("Binary file"),
+        Err(e) => unreadable(&e.to_string()),
     }
 }
 
@@ -337,6 +341,7 @@ pub fn definitions(dirs: &[String], word: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::temp_dir;
 
     #[test]
     fn scores_common_declarations() {
@@ -353,13 +358,6 @@ mod tests {
         assert!(contains_ident("foo bar", "bar"));
         assert!(!contains_ident("foobar", "bar"));
         assert!(!contains_ident("bar_baz", "bar"));
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cubby-task-review-{name}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
