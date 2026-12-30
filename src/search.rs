@@ -15,6 +15,7 @@ use session_view::palette::Pal;
 use crate::app::App;
 use crate::keymap::Scope;
 use crate::ui;
+use crate::workspace::title_of;
 
 const ROW_H: f32 = 30.0;
 const SNIPPET_ROW_H: f32 = 46.0;
@@ -260,11 +261,6 @@ fn base_hit(info: &SessionInfo, archived: bool) -> Hit {
     }
 }
 
-fn title_of(info: &SessionInfo) -> String {
-    let title = info.title.trim();
-    if title.is_empty() { "Untitled".into() } else { title.to_owned() }
-}
-
 fn folder_label(dir: &str) -> String {
     let trimmed = dir.trim_end_matches(['/', '\\']);
     opencode_kit::path::basename(trimmed).to_owned()
@@ -447,8 +443,7 @@ fn restore_focus(s: &mut App, tx: &mut Tx) {
     if crate::term::shown(s).is_some() {
         tx.focus(opencode_feature_terminal_surface::grid::SCREEN_KEY, tx.focus_visible());
     } else if !s.panel_is_plugin() {
-        s.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        s.focus_prompt(tx);
     }
 }
 
@@ -487,13 +482,8 @@ pub fn close(s: &mut App, tx: &mut Tx) {
         return;
     }
     let back = s.search.close_state();
-    let items = s.nav_items();
-    match back {
-        Some(item) => {
-            s.nav = if items.contains(&item) { Some(item) } else { s.current_item() };
-            tx.focus("sidebar", tx.focus_visible());
-        }
-        None => restore_focus(s, tx),
+    if !s.return_to_nav(back, tx) {
+        restore_focus(s, tx);
     }
     tx.animated();
 }
@@ -589,7 +579,7 @@ pub fn poll(s: &mut App, _tx: &mut Tx) -> bool {
     }
     s.search.fetches = keep;
     if s.search.is_open() {
-        if let Some(server) = s.link().map(|l| l.server.clone()) {
+        if let Some(server) = s.server() {
             let mut seen: HashSet<String> = HashSet::new();
             let cands: Vec<(String, i64)> = s
                 .sessions
@@ -645,12 +635,14 @@ fn relative_time(now: i64, then: i64) -> String {
     let m = s / 60;
     let h = m / 60;
     let d = h / 24;
-    match () {
-        _ if s < 60 => "now".into(),
-        _ if m < 60 => format!("{m}m"),
-        _ if h < 24 => format!("{h}h"),
-        _ if d < 7 => format!("{d}d"),
-        _ => format!("{d}d"),
+    if s < 60 {
+        "now".into()
+    } else if m < 60 {
+        format!("{m}m")
+    } else if h < 24 {
+        format!("{h}h")
+    } else {
+        format!("{d}d")
     }
 }
 
@@ -791,27 +783,24 @@ pub fn overlays(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{app, session};
     use crate::keymap::Keymap;
     use crate::keymap::Walk;
     use rune::{Key, Mods};
 
-    fn app() -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s.keys = Keymap::new(&Default::default()).0;
-        s
+    fn push(s: &mut App, id: &str, title: &str, updated: i64) -> SessionInfo {
+        let info = session(id, title, "/tmp/projects/cubby", updated);
+        s.sessions.push(info.clone());
+        info
     }
 
-    fn push(s: &mut App, id: &str, title: &str, updated: i64) -> SessionInfo {
-        let info = opencode_kit::model::parse_session(&serde_json::json!({
+    fn archived_session(id: &str, title: &str, at: i64) -> SessionInfo {
+        opencode_kit::model::parse_session(&serde_json::json!({
             "id": id,
             "title": title,
             "location": { "directory": "/tmp/projects/cubby" },
-            "time": { "created": 1, "updated": updated },
-        }));
-        s.sessions.push(info.clone());
-        info
+            "time": { "created": 1, "updated": at, "archived": at },
+        }))
     }
 
     fn cache(s: &mut App, id: &str, stamp: i64, entries: &[(EntryKind, &str)]) {
@@ -845,12 +834,7 @@ mod tests {
         let mut s = app();
         push(&mut s, "ses_a", "Older", 100);
         push(&mut s, "ses_b", "Newer", 300);
-        let archived = opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_z",
-            "title": "Archived",
-            "location": { "directory": "/tmp/projects/cubby" },
-            "time": { "created": 1, "updated": 900, "archived": 900 },
-        }));
+        let archived = archived_session("ses_z", "Archived", 900);
         s.archive.sessions.push(archived);
         let hits = s.search.results(&s);
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -888,12 +872,7 @@ mod tests {
     fn archived_sessions_appear_only_when_searching() {
         let mut s = app();
         push(&mut s, "ses_a", "Current", 100);
-        let archived = opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_old",
-            "title": "Old walrus thread",
-            "location": { "directory": "/tmp/projects/cubby" },
-            "time": { "created": 1, "updated": 50, "archived": 50 },
-        }));
+        let archived = archived_session("ses_old", "Old walrus thread", 50);
         s.archive.sessions.push(archived);
         s.search.edit = TextEdit::new("walrus");
         let hits = s.search.results(&s);
@@ -921,12 +900,7 @@ mod tests {
     fn opening_archived_match_restores_and_opens_it() {
         let mut s = app();
         push(&mut s, "ses_a", "Current", 100);
-        let archived = opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_old",
-            "title": "Old walrus thread",
-            "location": { "directory": "/tmp/projects/cubby" },
-            "time": { "created": 1, "updated": 50, "archived": 50 },
-        }));
+        let archived = archived_session("ses_old", "Old walrus thread", 50);
         s.archive.sessions.push(archived);
         s.active = Some("ses_a".into());
         let mut tx = Tx::default();

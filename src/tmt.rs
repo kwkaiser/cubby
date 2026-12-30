@@ -122,7 +122,7 @@ fn tmt_root() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("TMT_ROOT").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(root));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("tasks"))
+    crate::paths::home().map(|home| home.join("tasks"))
 }
 
 fn worktree_for_session_dir(dir: &str) -> Option<String> {
@@ -344,16 +344,7 @@ fn task_for_session(root: &Path, session_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-
-    fn temp_root() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cubby-tmt-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testing::{session, temp_dir};
 
     fn task(root: &Path, base: &str, topic: &str, updated: &str) -> PathBuf {
         let dir = root.join(base).join(topic);
@@ -372,7 +363,7 @@ mod tests {
 
     #[test]
     fn session_dir_maps_to_containing_worktree() {
-        let root = temp_root();
+        let root = temp_dir("tmt");
         let task = task(&root, "personal", "personal-one", "2026-12-28T00:00:00Z");
         let repo = worktree(&task, "repo");
         fs::create_dir_all(repo.join("src")).unwrap();
@@ -383,7 +374,7 @@ mod tests {
 
     #[test]
     fn newest_task_for_session_base_is_selected() {
-        let root = temp_root();
+        let root = temp_dir("tmt");
         let base_a = root.join("base-a");
         let base_b = root.join("base-b");
         fs::create_dir_all(&base_a).unwrap();
@@ -409,7 +400,7 @@ mod tests {
             task_for_session(&root, &base_a.join("repo").join("src")).as_deref(),
             Some(mine.as_path())
         );
-        assert_eq!(task_for_session(&root, &temp_root()).as_deref(), None);
+        assert_eq!(task_for_session(&root, &temp_dir("tmt")).as_deref(), None);
         assert_eq!(
             pick_worktree(&task_for_session(&root, &base_a).unwrap(), Some(&base_a)).as_deref(),
             Some(mine_wt.as_path())
@@ -419,7 +410,7 @@ mod tests {
 
     #[test]
     fn task_context_lists_sorted_worktrees() {
-        let root = temp_root();
+        let root = temp_dir("tmt");
         let task_dir = task(&root, "personal", "personal-review", "2026-12-28T00:00:00Z");
         fs::write(task_dir.join(".tmt"), "topic=personal-review\nbase=/tmp/personal\nbranch=u/kwkaiser/review-1\n").unwrap();
         let z = worktree(&task_dir, "zeta");
@@ -438,7 +429,7 @@ mod tests {
 
     #[test]
     fn associated_task_overrides_base_match() {
-        let root = temp_root();
+        let root = temp_dir("tmt");
         let base = root.join("base");
         fs::create_dir_all(&base).unwrap();
         let old = root.join("a").join("old");
@@ -451,16 +442,9 @@ mod tests {
         fs::write(new.join(".tmt"), format!("topic=new\nbase={}\nbranch=u/me/new-1\n", base.display())).unwrap();
         fs::write(new.join(".tmt-status"), "state=running\nupdated=2026-12-28T00:00:00Z\nmessage=\n").unwrap();
         let new_wt = worktree(&new, "new-repo");
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
+        let mut s = crate::testing::app();
         s.tags.set_task("ses_a", Some(old.to_string_lossy().into_owned()));
-        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_a",
-            "title": "A",
-            "location": { "directory": base },
-            "time": { "created": 1, "updated": 100 },
-        })));
+        s.sessions.push(session("ses_a", "A", &base.to_string_lossy(), 100));
         s.active = Some("ses_a".into());
         assert_eq!(associated_task(&s).map(|t| t.topic), Some("old".to_owned()));
         assert_eq!(active_task(&s).map(|t| t.topic), Some("old".to_owned()));
@@ -474,22 +458,15 @@ mod tests {
 
     #[test]
     fn task_containing_session_directory_is_active_without_association() {
-        let root = temp_root();
+        let root = temp_dir("tmt");
         let base = root.join("base");
         fs::create_dir_all(&base).unwrap();
         let task_dir = root.join("a").join("inside");
         fs::create_dir_all(&task_dir).unwrap();
         fs::write(task_dir.join(".tmt"), format!("topic=inside\nbase={}\nbranch=u/me/inside-1\n", base.display())).unwrap();
         let wt = worktree(&task_dir, "repo");
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
-            "id": "ses_a",
-            "title": "A",
-            "location": { "directory": wt },
-            "time": { "created": 1, "updated": 100 },
-        })));
+        let mut s = crate::testing::app();
+        s.sessions.push(session("ses_a", "A", &wt.to_string_lossy(), 100));
         s.active = Some("ses_a".into());
         assert_eq!(active_task(&s).map(|t| t.topic), Some("inside".to_owned()));
         let _ = fs::remove_dir_all(&root);

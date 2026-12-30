@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ pub fn ensure(cfg: &Config, paired: Option<&crate::remote::Paired>) -> Result<Se
         };
         return if server.reachable() { Ok(server) } else { Err(format!("{url} is not reachable")) };
     }
-    let dir = state_dir().ok_or("no state directory")?;
+    let dir = crate::paths::state_dir().ok_or("no state directory")?;
     local(&dir, &cfg.opencode, managed, true).0
 }
 
@@ -53,7 +53,7 @@ pub struct Recovery {
 }
 
 pub fn recover(cfg: &Config, current: &Server, may_start: bool) -> Recovery {
-    match state_dir() {
+    match crate::paths::state_dir() {
         Some(dir) => recover_in(&dir, &cfg.opencode, current, managed, may_start, RETURN_GRACE),
         None => Recovery { result: Err("no state directory".into()), started: false },
     }
@@ -125,31 +125,13 @@ fn start(dir: &Path, bin: &str) -> Result<Server, String> {
     Err(format!("`{bin} serve` did not answer within {}s", BOOT_TIMEOUT.as_secs()))
 }
 
-fn state_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))?;
-    Some(base.join("cubby"))
-}
-
 fn load(path: &Path) -> Option<LocalServer> {
     toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 fn save_at(path: &Path, local: &LocalServer) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let body = toml::to_string_pretty(local).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::paths::write_private(path, &body).map_err(|e| e.to_string())
 }
 
 fn probe(local: &LocalServer) -> Option<Server> {
@@ -289,7 +271,7 @@ mod tests {
     }
 
     struct Fixture {
-        dir: PathBuf,
+        dir: std::path::PathBuf,
         bin: String,
         url: String,
     }

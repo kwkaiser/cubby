@@ -99,12 +99,7 @@ impl State {
         let Some(path) = &self.path else { return };
         let write = || -> std::io::Result<()> {
             let body = toml::to_string_pretty(&self.ledger).map_err(std::io::Error::other)?;
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, body)?;
-            std::fs::rename(&tmp, path)
+            crate::paths::write_private(path, &body)
         };
         if let Err(error) = write() {
             eprintln!("cubby: auto-tags: couldn't save progress: {error}");
@@ -266,7 +261,7 @@ fn advance(s: &mut App, tx: &mut Tx) {
 }
 
 fn launch(s: &mut App, session: &str, texts: Option<Vec<String>>, preferred: Option<String>) {
-    let Some(server) = s.link().map(|l| l.server.clone()) else { return };
+    let Some(server) = s.server() else { return };
     let candidates = candidates(&s.tags);
     let cfg = s.cfg.auto_tags.clone();
     let id = session.to_owned();
@@ -613,9 +608,7 @@ mod tests {
     use crate::config::Config;
 
     fn app_with(defined: &[&str], auto_tags: AutoTags) -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = tags::Tags::default();
+        let mut s = crate::testing::app();
         for tag in defined {
             s.tags.define(tag);
         }
@@ -885,7 +878,7 @@ mod tests {
         let reads = opencode_kit::async_task::async_queue("test-reads", |_: opencode_kit::client::Request| async { ControlFlow::Continue(()) });
         let writes = opencode_kit::async_task::async_queue("test-writes", |_: opencode_kit::client::Write| async { ControlFlow::Continue(()) });
         let (_tx, inbox) = std::sync::mpsc::channel();
-        s.conn = crate::app::Conn::Live(crate::app::Link { server, reads, writes, inbox });
+        s.conn = crate::app::link::Conn::Live(crate::app::link::Link { server, reads, writes, inbox });
     }
 
     fn session(id: &str, created: i64) -> opencode_kit::model::SessionInfo {

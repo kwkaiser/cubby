@@ -64,7 +64,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if s.session_poll.rx.is_some() {
         return changed;
     }
-    let Some(server) = s.link().map(|l| l.server.clone()) else { return changed };
+    let Some(server) = s.server() else { return changed };
     let due = *s.session_poll.due.get_or_insert(now + REFRESH_EVERY);
     if now + 1e-6 < due {
         tx.wake_at_key(WAKE_KEY, due);
@@ -81,14 +81,12 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::connect;
     use std::io::{Read, Write as _};
-    use std::ops::ControlFlow;
     use std::time::{Duration, Instant};
 
-    use opencode_kit::client::{Request, Server, Write};
+    use opencode_kit::client::Server;
     use serde_json::json;
-
-    use crate::app::{Conn, Link};
 
     fn wire(id: &str, updated: i64) -> serde_json::Value {
         json!({ "id": id, "title": id, "location": { "directory": "/tmp" }, "time": { "created": 1, "updated": updated } })
@@ -99,20 +97,11 @@ mod tests {
     }
 
     fn app(sessions: Vec<SessionInfo>) -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
+        let mut s = crate::testing::app();
         s.pending_open = None;
         s.sessions = sessions;
         s.sessions_loaded = true;
         s
-    }
-
-    fn connect(s: &mut App, server: Server) {
-        let reads = opencode_kit::async_task::async_queue("test-reads", |_: Request| async { ControlFlow::Continue(()) });
-        let writes = opencode_kit::async_task::async_queue("test-writes", |_: Write| async { ControlFlow::Continue(()) });
-        let (_tx, inbox) = std::sync::mpsc::channel();
-        s.conn = Conn::Live(Link { server, reads, writes, inbox });
     }
 
     fn settle(s: &mut App, now: f64, tx: &mut Tx) {

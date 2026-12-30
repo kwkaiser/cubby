@@ -7,18 +7,18 @@ Upstream loses to anything under Keep. Ask before changing an entry.
 | Area | cubby's behaviour | Where |
 | --- | --- | --- |
 | Shell | Own sidebar, tabs, panels and layout; upstream's `apps/desktop` is reference only | `src/view.rs`, `src/workspace.rs`, `src/ui.rs` |
-| Session organisation | Tags, `workspace=` groups, `parent=` nesting and tag filter instead of projects and directories | `src/tags.rs`, `src/filter.rs` |
+| Session organisation | Tags, tag filter and TMT task associations instead of projects and directories | `src/tags.rs`, `src/filter.rs` |
 | Keys | herdr-style `Ctrl-a` leader and navigation mode; every cubby action configurable | `src/keymap.rs`, `src/keys.rs`, `src/workspace.rs` |
 | In-session find | OpenCode's `opencode-feature-find` with Neovim-style `leader f s`, `/`, `n`, `N`, enter and escape keys | `src/find.rs`, `src/keymap.rs` |
 | Removing sessions | Archive by default, delete only when configured | `src/archive.rs`, `src/config.rs` |
 | Steps | Per-turn summary line and timeline panel, through `message_footer` | `src/steps.rs` |
-| Agent picker | Hidden: `picker_agent_enabled` is `false` | `src/app.rs` |
-| Notifications | Status line instead of toasts | `src/term.rs` |
+| Agent picker | Hidden: `picker_agent_enabled` is `false` | `src/app/hosts.rs` |
+| Notifications | None: toasts and other `AppFeedback` calls are dropped | `src/term.rs` |
 | Timeline notices | Hide agent/model switch and session move notices; the server transcript keeps them, but the timeline relies on the step view | `src/notices.rs`, `src/events.rs` |
 | Config and state | Plaintext TOML, never sqlite; Home Manager module | `src/config.rs`, `nix/hm-module.nix` |
 | Theme | Follows stylix / opencode theme files, including dark or light | `src/theme.rs` |
 | Plugin host | A subset of upstream's API plus composer key handling for vim mode | `src/plugins/`, `plugins/vim/` |
-| Context plugin | Tool-definition browser; markdown and highlighted code in the raw reader; only the `en` locale | `plugins/context/tool_defs.js`, `plugins/context/raw_modal.js` |
+| Context plugin | Tool-definition browser; markdown and highlighted code in the raw reader; only the `en` locale | `plugins/context/tool_defs.ts`, `plugins/context/raw_modal.js` |
 | Slash commands | cubby's own built-in list | `src/suggest.rs` |
 
 ## Dropped

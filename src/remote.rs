@@ -29,10 +29,7 @@ pub struct Store {
 }
 
 fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))?;
-    Some(base.join("cubby").join("servers.toml"))
+    Some(crate::paths::state_dir()?.join("servers.toml"))
 }
 
 impl Store {
@@ -42,18 +39,8 @@ impl Store {
 
     pub fn save(&self) -> Result<(), String> {
         let p = path().ok_or("no state directory")?;
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = p.with_extension("toml.tmp");
-        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        crate::paths::write_private(&p, &body).map_err(|e| e.to_string())
     }
 
     pub fn selected(&self) -> Option<&Paired> {
@@ -95,48 +82,48 @@ pub struct ServersDialog {
 
 fn fetch_pair(server: Server, waker: Option<rune::Waker>) -> Receiver<Result<PairInfo, String>> {
     ui::background("cubby-pair", waker, async move {
-            let info = server.get("/api/info").await.map_err(|e| format!("Couldn't read the server's addresses: {e}"))?;
-            let info = ui::data(&info);
-            let urls: Vec<String> = info["urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-            if urls.is_empty() {
-                return Err("The server reported no addresses".to_owned());
-            }
-            let pair = server.write("POST", "/api/pair", None).await.map_err(|e| format!("The server refused to pair: {e}"))?;
-            let pair = ui::data(&pair);
-            let code = pair["code"].as_str().filter(|c| !c.is_empty()).ok_or("The server sent no pairing code")?.to_owned();
-            let secs = pair["expires_in"].as_i64().or_else(|| pair["expiresIn"].as_i64()).unwrap_or(300);
-            let link = |u: &str| format!("{}/auth/connect/{code}", u.trim_end_matches('/'));
-            let mut remote: Vec<&String> = urls.iter().filter(|u| !loopback(u)).collect();
-            let local_url = urls.iter().find(|u| loopback(u));
-            remote.sort_by_key(|u| !u.starts_with("https://"));
-            let links: Vec<String> = remote.iter().map(|u| link(u)).collect();
-            let local = local_url.map(|u| {
-                let port = u.rsplit_once(':').map(|(_, p)| p.trim_end_matches('/')).unwrap_or("");
-                link(&format!("http://localhost:{port}"))
-            });
-            let qr = links.first().or(local.as_ref()).and_then(|l| opencode_plugin_runtime::qr::encode_matrix(l));
-            Ok(PairInfo { loopback_only: links.is_empty(), links, local, expires_at: ui::now_ms() + secs * 1000, qr })
+        let info = server.get("/api/info").await.map_err(|e| format!("Couldn't read the server's addresses: {e}"))?;
+        let info = ui::data(&info);
+        let urls: Vec<String> = info["urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        if urls.is_empty() {
+            return Err("The server reported no addresses".to_owned());
+        }
+        let pair = server.write("POST", "/api/pair", None).await.map_err(|e| format!("The server refused to pair: {e}"))?;
+        let pair = ui::data(&pair);
+        let code = pair["code"].as_str().filter(|c| !c.is_empty()).ok_or("The server sent no pairing code")?.to_owned();
+        let secs = pair["expires_in"].as_i64().or_else(|| pair["expiresIn"].as_i64()).unwrap_or(300);
+        let link = |u: &str| format!("{}/auth/connect/{code}", u.trim_end_matches('/'));
+        let mut remote: Vec<&String> = urls.iter().filter(|u| !loopback(u)).collect();
+        let local_url = urls.iter().find(|u| loopback(u));
+        remote.sort_by_key(|u| !u.starts_with("https://"));
+        let links: Vec<String> = remote.iter().map(|u| link(u)).collect();
+        let local = local_url.map(|u| {
+            let port = u.rsplit_once(':').map(|(_, p)| p.trim_end_matches('/')).unwrap_or("");
+            link(&format!("http://localhost:{port}"))
+        });
+        let qr = links.first().or(local.as_ref()).and_then(|l| opencode_plugin_runtime::qr::encode_matrix(l));
+        Ok(PairInfo { loopback_only: links.is_empty(), links, local, expires_at: ui::now_ms() + secs * 1000, qr })
     })
 }
 
 fn redeem(link: String, waker: Option<rune::Waker>) -> Receiver<Result<Paired, String>> {
     ui::background("cubby-redeem", waker, async move {
-            let parsed = opencode_kit::pairing::parse(&link).ok_or("That isn't a pairing link. It looks like https://host/auth/connect/<code>.")?;
-            let token = opencode_kit::pairing::redeem(&parsed).await.map_err(|e| {
-                if e.contains("expired") { "That link has expired or was already used. Make a new pairing link on the other machine.".to_owned() } else { e }
-            })?;
-            let server = Server::new(&parsed.server).with_password(&token);
-            let info = server.get("/api/info").await.unwrap_or(Value::Null);
-            let info = ui::data(&info);
-            let host = parsed.server.split("://").nth(1).unwrap_or(&parsed.server).to_owned();
-            let name = info["hostname"].as_str().filter(|h| !h.is_empty()).map_or(host, str::to_owned);
-            Ok(Paired { name, url: parsed.server, token })
+        let parsed = opencode_kit::pairing::parse(&link).ok_or("That isn't a pairing link. It looks like https://host/auth/connect/<code>.")?;
+        let token = opencode_kit::pairing::redeem(&parsed).await.map_err(|e| {
+            if e.contains("expired") { "That link has expired or was already used. Make a new pairing link on the other machine.".to_owned() } else { e }
+        })?;
+        let server = Server::new(&parsed.server).with_password(&token);
+        let info = server.get("/api/info").await.unwrap_or(Value::Null);
+        let info = ui::data(&info);
+        let host = parsed.server.split("://").nth(1).unwrap_or(&parsed.server).to_owned();
+        let name = info["hostname"].as_str().filter(|h| !h.is_empty()).map_or(host, str::to_owned);
+        Ok(Paired { name, url: parsed.server, token })
     })
 }
 
 impl App {
     pub fn open_pair(&mut self, tx: &mut Tx) {
-        let Some(server) = self.link().map(|l| l.server.clone()) else {
+        let Some(server) = self.server() else {
             return;
         };
         self.nav = None;
@@ -159,8 +146,7 @@ impl App {
     pub fn close_remote(&mut self, tx: &mut Tx) {
         self.pair = None;
         self.servers_dialog = None;
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
         tx.animated();
     }
 
@@ -315,7 +301,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     changed
 }
 
-fn qr_el(p: &Pal, size: usize, modules: &[bool], px: f32) -> El {
+fn qr_el(size: usize, modules: &[bool], px: f32) -> El {
     let quiet = 2usize;
     let total = size + quiet * 2;
     let rows: Vec<El> = (0..size)
@@ -334,7 +320,6 @@ fn qr_el(p: &Pal, size: usize, modules: &[bool], px: f32) -> El {
             r
         })
         .collect();
-    let _ = p;
     col()
         .key("pair-qr")
         .size(total as f32 * px, total as f32 * px)
@@ -462,7 +447,7 @@ fn pair_card(p: &Pal, d: &PairDialog) -> El {
         );
     }
     links = links.child(row().child(again(p, "New code")));
-    let body = row().key("pair-body").w_full().gap(16.0).child(links).children(info.qr.as_ref().map(|(size, m)| qr_el(p, *size, m, 4.0)));
+    let body = row().key("pair-body").w_full().gap(16.0).child(links).children(info.qr.as_ref().map(|(size, m)| qr_el(*size, m, 4.0)));
     c.child(body)
 }
 

@@ -11,11 +11,6 @@ pub enum Target {
     Tab { sid: String, id: String, number: u8 },
 }
 
-#[derive(Clone, Copy)]
-pub enum Pick {
-    Tab,
-}
-
 pub struct Rename {
     pub target: Target,
     pub edit: TextEdit,
@@ -36,37 +31,28 @@ impl App {
 
     pub fn close_rename(&mut self, tx: &mut Tx) {
         self.rename = None;
-        if crate::term::shown(self).is_some() {
-            tx.focus(opencode_feature_terminal_surface::grid::SCREEN_KEY, tx.focus_visible());
-        } else {
-            self.edit.focused = true;
-            tx.focus("prompt", tx.focus_visible());
-        }
+        self.focus_session(tx);
         tx.animated();
     }
 
-    fn rename_target(&self, pick: Pick) -> Option<(Target, String)> {
-        match pick {
-            Pick::Tab => {
-                if let Some((sid, id)) = crate::term::shown(self) {
-                    let tab = crate::term::tabs(self, sid).into_iter().find(|t| t.id == id)?;
-                    let current = match tab.title.split_once(':') {
-                        Some((_, name)) => name.to_owned(),
-                        None if tab.title.parse::<u8>().is_ok() => String::new(),
-                        None => tab.title.clone(),
-                    };
-                    return Some((Target::Tab { sid: sid.to_owned(), id: id.to_owned(), number: tab.number }, current));
-                }
-                let sid = self.active.clone().filter(|id| self.session(id).is_some())?;
-                let title = self.session(&sid).map(|i| i.title.to_string()).unwrap_or_default();
-                Some((Target::Session(sid), title))
-            }
+    fn rename_target(&self) -> Option<(Target, String)> {
+        if let Some((sid, id)) = crate::term::shown(self) {
+            let tab = crate::term::tabs(self, sid).into_iter().find(|t| t.id == id)?;
+            let current = match tab.title.split_once(':') {
+                Some((_, name)) => name.to_owned(),
+                None if tab.title.parse::<u8>().is_ok() => String::new(),
+                None => tab.title.clone(),
+            };
+            return Some((Target::Tab { sid: sid.to_owned(), id: id.to_owned(), number: tab.number }, current));
         }
+        let sid = self.active.clone().filter(|id| self.session(id).is_some())?;
+        let title = self.session(&sid).map(|i| i.title.to_string()).unwrap_or_default();
+        Some((Target::Session(sid), title))
     }
 
-    pub fn open_rename(&mut self, pick: Pick, tx: &mut Tx) {
+    pub fn open_rename(&mut self, tx: &mut Tx) {
         self.nav = None;
-        match self.rename_target(pick) {
+        match self.rename_target() {
             Some((target, current)) => {
                 let mut edit = TextEdit::new(&current);
                 edit.focused = true;
@@ -96,7 +82,7 @@ impl App {
     fn submit_rename(&mut self, tx: &mut Tx) {
         let Some(r) = self.rename.take() else { return };
         let name = r.edit.text.trim().to_owned();
-        let srv = self.link().map(|l| l.server.clone());
+        let srv = self.server();
         match r.target {
             Target::Tab { sid, id, number } => {
                 let title = if name.is_empty() { number.to_string() } else { format!("{number}:{name}") };
@@ -212,7 +198,7 @@ fn rename_card(p: &Pal, r: &Rename) -> El {
     };
     let placeholder = match &r.target {
         Target::Tab { .. } => "terminal".to_owned(),
-        Target::Session(_) => "Untitled".to_owned(),
+        Target::Session(_) => crate::workspace::UNTITLED.to_owned(),
     };
     let field = opencode_ui::popover::search_field(p, "rename-field", &r.edit, &placeholder)
         .on_edit(|s: &mut App| &mut s.rename.as_mut().expect("rename").edit)

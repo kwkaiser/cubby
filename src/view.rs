@@ -6,7 +6,9 @@ use session_view::TimelineHost;
 use session_view::composer::dock;
 use session_view::palette::Pal;
 
-use crate::app::{App, Conn, Panel, PANEL_MIN, SIDEBAR_MAX, SIDEBAR_MIN, short_dir};
+use crate::app::link::Conn;
+use crate::app::panels::{PANEL_MIN, SIDEBAR_MAX, SIDEBAR_MIN};
+use crate::app::{App, Panel, short_dir};
 use crate::ui;
 use crate::workspace::LineageStep;
 
@@ -83,7 +85,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .child(sidebar(s, p, rm))
             .child(main)
             .children(side)
-            .children(resize_handle(s))
+            .children(s.sidebar_open.then(|| resize_handle(s.sidebar_width(), &SIDEBAR_RESIZE)))
     };
     let mut layers = vec![shell];
     layers.extend(session_view::overlays(s, p, cx));
@@ -163,7 +165,7 @@ fn drawer(s: &App, p: &Pal, rm: bool, shown: Option<Panel>) -> Option<El> {
     } else {
         slot.animated_width(if s.panel.is_some() { width } else { 0.0 }, side_spring(rm))
     };
-    let slot = slot.clip_x().children(inner).children(s.panel.and_then(|_| panel_resize_handle(s)));
+    let slot = slot.clip_x().children(inner).children(s.panel.map(|_| resize_handle(0.0, &PANEL_RESIZE)));
     Some(inert_when(slot, s.panel.is_none()))
 }
 
@@ -315,78 +317,61 @@ fn lineage_bar(s: &App, p: &Pal, rm: bool) -> Option<El> {
     Some(row().key("lineage-bar").w_full().h(32.0).px(16.0).gap(6.0).center_y().scroll_x().children(items))
 }
 
-fn resize_handle(s: &App) -> Option<El> {
-    if !s.sidebar_open {
-        return None;
-    }
-    Some(
-        el().key("sidebar-resize")
-            .absolute(s.sidebar_width(), 0.0)
-            .w(8.0)
-            .h_full()
-            .cursor(Cursor::ResizeColumn)
-            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    let start = s.sidebar_width();
-                    d.data = start;
-                    s.sidebar_dragging = true;
-                    s.sidebar_live.snap(start);
-                    tx.instant();
-                }
-                Phase::Move => {
-                    let width = (d.data + d.dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
-                    s.sidebar_live.snap(width);
-                    tx.live_only();
-                }
-                Phase::Up => {
-                    let width = if d.cancelled() {
-                        d.data
-                    } else {
-                        (d.data + d.dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX)
-                    };
-                    s.sidebar_dragging = false;
-                    s.set_sidebar_width(width);
-                    s.sidebar_live.snap(s.sidebar_width());
-                    tx.instant();
-                }
-            }),
-    )
+struct Resize {
+    key: &'static str,
+    sign: f32,
+    range: fn(&App) -> (f32, f32),
+    width: fn(&App) -> f32,
+    set: fn(&mut App, f32),
+    live: fn(&App) -> &rune::Live<f32>,
+    dragging: fn(&mut App) -> &mut bool,
 }
 
-fn panel_resize_handle(s: &App) -> Option<El> {
-    s.panel?;
-    Some(
-        el().key("panel-resize")
-            .absolute(0.0, 0.0)
-            .w(8.0)
-            .h_full()
-            .cursor(Cursor::ResizeColumn)
-            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    let start = s.panel_width();
-                    d.data = start;
-                    s.panel_dragging = true;
-                    s.panel_live.snap(start);
-                    tx.instant();
-                }
-                Phase::Move => {
-                    let width = (d.data - d.dx).clamp(PANEL_MIN, s.panel_max_width());
-                    s.panel_live.snap(width);
-                    tx.live_only();
-                }
-                Phase::Up => {
-                    let width = if d.cancelled() {
-                        d.data
-                    } else {
-                        (d.data - d.dx).clamp(PANEL_MIN, s.panel_max_width())
-                    };
-                    s.panel_dragging = false;
-                    s.set_panel_width(width);
-                    s.panel_live.snap(s.panel_width());
-                    tx.instant();
-                }
-            }),
-    )
+const SIDEBAR_RESIZE: Resize = Resize {
+    key: "sidebar-resize",
+    sign: 1.0,
+    range: |_| (SIDEBAR_MIN, SIDEBAR_MAX),
+    width: App::sidebar_width,
+    set: App::set_sidebar_width,
+    live: |s| &s.sidebar_live,
+    dragging: |s| &mut s.sidebar_dragging,
+};
+
+const PANEL_RESIZE: Resize = Resize {
+    key: "panel-resize",
+    sign: -1.0,
+    range: |s| (PANEL_MIN, s.panel_max_width()),
+    width: App::panel_width,
+    set: App::set_panel_width,
+    live: |s| &s.panel_live,
+    dragging: |s| &mut s.panel_dragging,
+};
+
+fn resize_handle(at: f32, r: &'static Resize) -> El {
+    let dragged = |s: &App, d: &Drag| {
+        let (min, max) = (r.range)(s);
+        (d.data + r.sign * d.dx).clamp(min, max)
+    };
+    el().key(r.key).absolute(at, 0.0).w(8.0).h_full().cursor(Cursor::ResizeColumn).on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+        Phase::Down => {
+            let start = (r.width)(s);
+            d.data = start;
+            *(r.dragging)(s) = true;
+            (r.live)(s).snap(start);
+            tx.instant();
+        }
+        Phase::Move => {
+            (r.live)(s).snap(dragged(s, d));
+            tx.live_only();
+        }
+        Phase::Up => {
+            let width = if d.cancelled() { d.data } else { dragged(s, d) };
+            *(r.dragging)(s) = false;
+            (r.set)(s, width);
+            (r.live)(s).snap((r.width)(s));
+            tx.instant();
+        }
+    })
 }
 
 fn tab_strip(s: &App, p: &Pal) -> El {
@@ -467,7 +452,7 @@ fn directory_prompt(s: &App, p: &Pal) -> Vec<El> {
 }
 
 fn panel_tabs(s: &App, p: &Pal, titlebar_inset: f32) -> El {
-    let tabs: Vec<El> = crate::bridge::panel_tabs(s, p)
+    let tabs: Vec<El> = crate::bridge::panel_tabs(s)
         .into_iter()
         .enumerate()
         .map(|(i, (panel, title))| {
@@ -661,7 +646,7 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
     let id = info.id.to_string();
     let active = s.active.as_deref() == Some(id.as_str());
     let archived = s.is_archived(&id);
-    let title = if info.title.trim().is_empty() { "Untitled".to_owned() } else { info.title.trim().to_owned() };
+    let title = crate::workspace::title_of(info);
     let confirming = s.confirm_delete.as_deref() == Some(id.as_str());
     let open_id = id.clone();
     let hover_id = id.clone();
@@ -714,14 +699,8 @@ fn session_row(s: &App, p: &Pal, info: &SessionInfo, rm: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::app;
     use opencode_kit::model::parse_session;
-
-    fn app() -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        s
-    }
 
     fn push(s: &mut App, value: serde_json::Value) -> SessionInfo {
         let info = parse_session(&value);

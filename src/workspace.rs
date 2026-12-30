@@ -12,6 +12,7 @@ use crate::config::Remove;
 use crate::keymap::{Scope, Walk};
 
 const PREFETCH: usize = 100;
+pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageStep {
@@ -34,6 +35,11 @@ pub fn activity(info: &SessionInfo) -> i64 {
     }
 }
 
+pub fn title_of(info: &SessionInfo) -> String {
+    let title = info.title.trim();
+    if title.is_empty() { UNTITLED.into() } else { title.to_owned() }
+}
+
 impl App {
     pub fn is_archived(&self, id: &str) -> bool {
         self.archived_session(id).is_some() || self.session(id).is_some_and(SessionInfo::is_archived)
@@ -52,11 +58,7 @@ impl App {
     }
 
     pub fn session_title(&self, id: &str) -> String {
-        self.session(id)
-            .map(|i| i.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| "Untitled".into())
+        self.session(id).map_or_else(|| UNTITLED.into(), title_of)
     }
 
     pub fn lineage(&self, id: &str) -> Vec<LineageStep> {
@@ -116,6 +118,10 @@ impl App {
 
     pub fn session_dir(&self, id: &str) -> Option<String> {
         self.session(id).map(|s| s.directory.to_string()).filter(|d| !d.is_empty())
+    }
+
+    pub fn active_directory(&self) -> String {
+        self.active.as_deref().and_then(|id| self.session_dir(id)).unwrap_or_else(|| self.directory.clone())
     }
 
     pub fn sidebar_sessions(&self) -> Vec<&SessionInfo> {
@@ -250,8 +256,7 @@ impl App {
 
     pub fn close_directory_prompt(&mut self, tx: &mut Tx) {
         self.dir_prompt = None;
-        self.edit.focused = true;
-        tx.focus("prompt", tx.focus_visible());
+        self.focus_prompt(tx);
         tx.instant();
     }
 
@@ -528,7 +533,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
         "tag-filter" => s.toggle_filter(tx),
         "connect" => s.open_connect(None, tx),
         "mcp" => s.toggle_mcp_dialog(tx),
-        "rename-tab" => s.open_rename(crate::keys::Pick::Tab, tx),
+        "rename-tab" => s.open_rename(tx),
         "help" => s.toggle_help(tx),
         tab => {
             if let Some(n) = tab.strip_prefix("tab-").and_then(|n| n.parse::<u8>().ok()) {
@@ -544,8 +549,7 @@ fn leader_command(s: &mut App, id: &str, shifted: bool, tx: &mut Tx) {
 
 fn leave_nav(s: &mut App, tx: &mut Tx) {
     s.nav = None;
-    s.edit.focused = true;
-    tx.focus("prompt", tx.focus_visible());
+    s.focus_prompt(tx);
 }
 
 fn nav_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -628,30 +632,12 @@ pub fn poll_leader(s: &mut App, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{app_with, session};
     use opencode_kit::model::parse_session;
-
-    fn session(id: &str, title: &str, updated: i64) -> SessionInfo {
-        parse_session(&serde_json::json!({
-            "id": id,
-            "title": title,
-            "location": { "directory": "/tmp" },
-            "time": { "created": 1, "updated": updated },
-        }))
-    }
-
-    fn app(ids: &[&str]) -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        for (i, id) in ids.iter().enumerate() {
-            s.sessions.push(session(id, id, 100 - i as i64));
-        }
-        s
-    }
 
     #[test]
     fn sidebar_lists_roots_only_in_activity_order() {
-        let mut s = app(&["ses_a", "ses_b"]);
+        let mut s = app_with(&["ses_a", "ses_b"]);
         let sub = parse_session(&serde_json::json!({
             "id": "ses_sub",
             "title": "Subagent",
@@ -679,7 +665,7 @@ mod tests {
 
     #[test]
     fn sidebar_filter_uses_direct_tags() {
-        let mut s = app(&["ses_a", "ses_b"]);
+        let mut s = app_with(&["ses_a", "ses_b"]);
         s.tags.put("ses_a", "spike".into());
         s.filter.push("spike".into());
         assert_eq!(s.nav_items(), vec!["ses_a".to_owned()]);
@@ -687,8 +673,8 @@ mod tests {
 
     #[test]
     fn archived_sessions_show_inline_when_enabled() {
-        let mut s = app(&["ses_a"]);
-        let mut archived = session("ses_old", "Old", 1);
+        let mut s = app_with(&["ses_a"]);
+        let mut archived = session("ses_old", "Old", "/tmp", 1);
         archived.set_archived(opencode_kit::model::OptTimestamp::some(10));
         s.archive.sessions.push(archived);
         assert_eq!(s.nav_items(), vec!["ses_a".to_owned()]);
@@ -698,7 +684,7 @@ mod tests {
 
     #[test]
     fn lineage_comes_from_server_parent_and_fork_source() {
-        let mut s = app(&["ses_root"]);
+        let mut s = app_with(&["ses_root"]);
         s.sessions.push(parse_session(&serde_json::json!({
             "id": "ses_child",
             "title": "Child",
@@ -739,7 +725,7 @@ mod tests {
 
     #[test]
     fn lineage_survives_missing_parents_and_cycles() {
-        let mut s = app(&["ses_a"]);
+        let mut s = app_with(&["ses_a"]);
         s.sessions.push(parse_session(&serde_json::json!({
             "id": "ses_orphan",
             "title": "Orphan",
@@ -754,7 +740,7 @@ mod tests {
 
     #[test]
     fn subagent_children_are_reachable_from_parent() {
-        let mut s = app(&["ses_root"]);
+        let mut s = app_with(&["ses_root"]);
         let child = parse_session(&serde_json::json!({
             "id": "ses_child",
             "title": "Child",
@@ -773,7 +759,7 @@ mod tests {
 
     #[test]
     fn running_subagents_counts_busy_descendants() {
-        let mut s = app(&["ses_root"]);
+        let mut s = app_with(&["ses_root"]);
         let child = parse_session(&serde_json::json!({
             "id": "ses_child",
             "title": "Child",

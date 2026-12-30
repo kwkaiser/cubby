@@ -25,7 +25,7 @@ pub fn start(s: &mut App) {
     if s.recovery.rx.is_some() || !service::owns_choice(&s.cfg, s.remote.selected().is_some()) {
         return;
     }
-    let Some(current) = s.link().map(|l| l.server.clone()) else { return };
+    let Some(current) = s.server() else { return };
     let may_start = s.recovery.may_start(s.clock);
     let (tx, rx) = std::sync::mpsc::channel();
     let (cfg, waker) = (s.cfg.clone(), s.waker.clone());
@@ -56,7 +56,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         Ok(None) => false,
         Ok(Some(server)) => {
             s.server_replaced();
-            crate::app::go_live(s, server, tx)
+            crate::app::link::go_live(s, server, tx)
         }
         Err(_) => true,
     }
@@ -79,8 +79,7 @@ mod tests {
 
     #[test]
     fn configured_server_is_never_replaced() {
-        let mut s = App::init();
-        s.headless = true;
+        let mut s = crate::testing::app();
         s.cfg.server = Some("http://127.0.0.1:1".into());
         start(&mut s);
         assert!(s.recovery.rx.is_none());

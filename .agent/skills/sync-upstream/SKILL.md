@@ -70,12 +70,12 @@ git -C ~/.cache/cubby/upstream/opencode log -p <old>..<new> -- packages/desktop/
 
 | cubby | Trait | Upstream, under `apps/desktop/src/` |
 | --- | --- | --- |
-| `src/app.rs` | `TimelineHost` | `shell/view/session/host.rs` |
-| `src/app.rs` | `ComposerHost` | `shell/view/composer.rs` |
-| `src/app.rs` | `PickerHost` | `session/composer/pickers/mod.rs` |
+| `src/app/hosts.rs` | `TimelineHost` | `shell/view/session/host.rs` |
+| `src/app/hosts.rs` | `ComposerHost` | `shell/view/composer.rs` |
+| `src/app/hosts.rs` | `PickerHost` | `session/composer/pickers/mod.rs` |
 | `src/dock.rs` | `DockHost` | `shell/view/composer.rs` |
 | `src/suggest.rs` | `SuggestionsHost`, `SlashHost` | `session/composer/{suggestions,slash}.rs` |
-| `src/review.rs` | `ReviewHost`, `AppEnv` | `surfaces/review/mod.rs`, `kernel.rs` |
+| `src/app/hosts.rs` | `AppEnv`, `PopupHost` | `kernel.rs` |
 | `src/term.rs` | `TerminalSurfaceHost`, `AppFeedback`, `AppOverlays` | `surfaces/terminal/mod.rs`, `kernel.rs` |
 | `src/connect.rs` | `ConnectHost` | `dialogs/connect/mod.rs` |
 
@@ -86,7 +86,7 @@ Make the smallest change that fits. Do not copy upstream's app structure, stub s
 A clean build is not the finish line. Check each of these against the diff:
 
 - **New trait methods with default bodies.** They compile unimplemented and quietly do the wrong thing. Diff the files under "changed files that define host traits" and decide on each new method. Example: `PickerHost::picker_zoom` defaults to `1.0`, but cubby has a `zoom` setting.
-- **Plugin host behaviour.** `src/plugins/host.js` and `src/plugins/mod.rs` reimplement part of upstream's plugin API. When the context plugin changes, check that everything it newly uses exists there and returns the same shape. Example: a context plugin fix branches on `res.status === 404`, but cubby's `request` returns status `0` for every failure. Also check changes to `packages/desktop/plugins/opencode.d.ts` and `types/`.
+- **Plugin host behaviour.** `src/plugins/host.ts` and `src/plugins/mod.rs` reimplement part of upstream's plugin API. When the context plugin changes, check that everything it newly uses exists there and returns the same shape. Example: a context plugin fix branches on `res.status === 404`, but cubby's `request` returns status `0` for every failure. Also check changes to `packages/desktop/plugins/opencode.d.ts` and `types/`.
 - **Server API.** `opencode-kit` may now expect a newer server. Compare against `opencode --version`; the home-manager module supplies the build pinned by the `opencode` flake input, but a running managed service is used first. Report a mismatch; don't upgrade the service.
 - **Defaults and keys.** New upstream keybindings, toolbar items or slash commands can surface inside linked widgets and collide with cubby's own.
 

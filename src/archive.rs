@@ -27,7 +27,7 @@ impl App {
     }
 
     pub fn fetch_archived(&mut self) {
-        let Some(server) = self.link().map(|l| l.server.clone()) else { return };
+        let Some(server) = self.server() else { return };
         let path = format!("/api/session?parentID=null&archived=true&order=desc&limit={LIMIT}");
         self.archive.rx = Some(ui::background("cubby-archived", self.waker.clone(), async move {
             server.fetch_sessions(&path).await.map_err(|e| format!("{e:?}"))
@@ -168,8 +168,7 @@ pub fn poll(s: &mut App) -> bool {
             s.want_children();
             true
         }
-        Some(Err(_)) => false,
-        None => false,
+        Some(Err(_)) | None => false,
     }
 }
 
@@ -222,21 +221,10 @@ pub fn delete_key(s: &mut App, id: &str, next: Option<String>, tx: &mut Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::app_with;
 
     fn app(ids: &[&str], active: &str) -> App {
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        let dir = s.directory.clone();
-        for (i, id) in ids.iter().enumerate() {
-            let info = opencode_kit::model::parse_session(&serde_json::json!({
-                "id": id,
-                "title": id,
-                "location": { "directory": dir },
-                "time": { "created": 1, "updated": 100 - i as i64 },
-            }));
-            s.sessions.push(info);
-        }
+        let mut s = app_with(ids);
         s.active = Some(active.to_owned());
         s
     }

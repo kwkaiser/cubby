@@ -11,7 +11,7 @@ use crate::app::{App, Panel};
 
 const PLUGIN_PREFIX: &str = "plugin:";
 
-fn utf16(text: &str, byte: usize) -> usize {
+pub fn utf16(text: &str, byte: usize) -> usize {
     text.get(..byte.min(text.len())).map_or(0, |s| s.encode_utf16().count())
 }
 
@@ -102,19 +102,13 @@ impl App {
     }
 
     fn composer_json(&self) -> Value {
-        let directory = self
-            .active
-            .as_deref()
-            .and_then(|id| self.session(id))
-            .map(|i| i.directory.to_string())
-            .unwrap_or_else(|| self.directory.clone());
         let t = &self.edit.text;
         json!({
             "text": t,
             "anchor": utf16(t, self.edit.anchor),
             "focus": utf16(t, self.edit.focus),
             "focused": self.edit.focused,
-            "directory": directory,
+            "directory": self.active_directory(),
             "agent": self.selection_agent(),
         })
     }
@@ -126,13 +120,7 @@ impl App {
     }
 
     fn current_task(&self) -> Value {
-        let directory = self
-            .active
-            .as_deref()
-            .and_then(|id| self.session(id))
-            .map(|i| i.directory.to_string())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| self.directory.clone());
+        let directory = self.active_directory();
         let active = self.active.as_deref().unwrap_or("");
         let associated = self.active.as_deref().and_then(|id| self.tags.task(id)).unwrap_or("");
         let key = format!("{active}\0{directory}\0{associated}");
@@ -214,7 +202,7 @@ impl App {
     fn push_plugin_state(&mut self) -> bool {
         let dark = self.dark;
         let (state, stamp) = self.plugin_state(dark);
-        let server = self.link().map(|l| l.server.clone());
+        let server = self.server();
         self.plugins.set_state(state, stamp, dark, server)
     }
 
@@ -231,9 +219,7 @@ impl App {
 
     fn open_plugin_panel(&mut self, plugin: &str, id: &str, toggle: bool, tx: &mut Tx) {
         let (plugin, id) = id.split_once(':').unwrap_or((plugin, id));
-        let Some(pi) = self.plugins.find(plugin) else { return };
-        let Some(si) = self.plugins.list[pi].panels.iter().position(|p| p.id == id) else { return };
-        let panel = Panel::Plugin(pi as u16, si as u16);
+        let Some(panel) = self.plugin_panel_id(plugin, id) else { return };
         if toggle || self.panel != Some(panel) {
             self.toggle_panel(panel, tx);
         }
@@ -347,24 +333,7 @@ impl App {
     }
 
     fn key_event_data(ev: &KeyEvent) -> Option<Data> {
-        let name = match &ev.key {
-            Key::Text(t) => t.clone(),
-            Key::Command(c) => c.to_string(),
-            Key::Enter => "Enter".into(),
-            Key::Backspace => "Backspace".into(),
-            Key::Delete => "Delete".into(),
-            Key::Left => "ArrowLeft".into(),
-            Key::Right => "ArrowRight".into(),
-            Key::Up => "ArrowUp".into(),
-            Key::Down => "ArrowDown".into(),
-            Key::Home => "Home".into(),
-            Key::End => "End".into(),
-            Key::PageUp => "PageUp".into(),
-            Key::PageDown => "PageDown".into(),
-            Key::Escape => "Escape".into(),
-            Key::Tab => "Tab".into(),
-            _ => return None,
-        };
+        let name = crate::plugins::nodes::key_name(ev)?;
         Some(Data::from_json(&json!({
             "key": name,
             "shift": ev.mods.shift,
@@ -440,8 +409,7 @@ impl App {
     }
 }
 
-pub fn panel_tabs(s: &App, p: &Pal) -> Vec<(Panel, String)> {
-    let _ = p;
+pub fn panel_tabs(s: &App) -> Vec<(Panel, String)> {
     let mut tabs = Vec::new();
     if s.steps.is_some() {
         tabs.push((Panel::Steps, "Steps".to_owned()));
@@ -516,18 +484,9 @@ pub fn mode_badge(s: &App, p: &Pal) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{session, temp_dir};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-
-    fn temp_root() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cubby-bridge-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn make_task(root: &Path, base: &Path, topic: &str, updated: &str) -> PathBuf {
         let dir = root.join("a").join(topic);
@@ -540,27 +499,16 @@ mod tests {
         dir
     }
 
-    fn add_session(s: &mut App, id: &str, title: &str, directory: &Path) {
-        s.sessions.push(opencode_kit::model::parse_session(&serde_json::json!({
-            "id": id,
-            "title": title,
-            "location": { "directory": directory },
-            "time": { "created": 1, "updated": 100 },
-        })));
-    }
-
     #[test]
     fn current_task_tracks_active_session_and_association_changes() {
-        let root = temp_root();
+        let root = temp_dir("bridge");
         let base = root.join("base");
         fs::create_dir_all(&base).unwrap();
         let old = make_task(&root, &base, "old", "2026-12-27T00:00:00Z");
         let new = make_task(&root, &base, "new", "2026-12-28T00:00:00Z");
-        let mut s = App::init();
-        s.headless = true;
-        s.tags = crate::tags::Tags::default();
-        add_session(&mut s, "ses_a", "A", &base);
-        add_session(&mut s, "ses_b", "B", &base);
+        let mut s = crate::testing::app();
+        s.sessions.push(session("ses_a", "A", &base.to_string_lossy(), 100));
+        s.sessions.push(session("ses_b", "B", &base.to_string_lossy(), 100));
         s.active = Some("ses_a".into());
 
         assert_eq!(s.current_task()["topic"], Value::Null);
