@@ -3,7 +3,7 @@ use rune::{Cursor, El, KeyEvent, Tx, col, el, row, text};
 use session_view::palette::Pal;
 
 use crate::app::App;
-use crate::keymap::Scope;
+use crate::keymap::{Keymap, Scope};
 use crate::picker::{self, FuzzyList};
 
 const ROW_H: f32 = 24.0;
@@ -103,6 +103,16 @@ fn filter_row(s: &App, f: &FuzzyList<String>, p: &Pal, at: usize, i: usize) -> E
         .child(picker::label(tag, f.query(), if picked || on { p.text } else { p.muted }, p.accent).shrink().min_w(0.0))
 }
 
+fn hints(keys: &Keymap) -> Option<String> {
+    let parts: Vec<String> = [("toggle", " toggle"), ("clear", " clear"), ("close", "")]
+        .into_iter()
+        .map(|(id, what)| (keys.label(Scope::Filter, id), what))
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, what)| format!("{key}{what}"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub fn panel(s: &App, p: &Pal) -> Vec<El> {
     let mut out = Vec::new();
     if let Some(f) = &s.filter_ui {
@@ -123,7 +133,7 @@ pub fn panel(s: &App, p: &Pal) -> Vec<El> {
                 .gap(4.0)
                 .child(row().key("filter-field").w_full().h(28.0).px(8.0).center_y().radius(7.0).fill(p.search_bg).child(el().grow(1.0).child(field)))
                 .child(col().key("filter-rows").w_full().gap(1.0).children(rows))
-                .child(text("tab toggle · ^c clear · esc").key("filter-hints").font(LABEL).color(p.faint).px(4.0)),
+                .children(hints(&s.keys).map(|h| text(h).key("filter-hints").font(LABEL).color(p.faint).px(4.0).wrap())),
         );
     }
     if !s.filter.is_empty() {
@@ -148,4 +158,30 @@ pub fn panel(s: &App, p: &Pal) -> Vec<El> {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Overrides;
+
+    fn hints_with(toml: &str) -> Option<String> {
+        let over: Overrides = toml::from_str(toml).expect("toml");
+        let (keys, errors) = Keymap::new(&over);
+        assert!(errors.is_empty(), "{errors:?}");
+        hints(&keys)
+    }
+
+    #[test]
+    fn hints_follow_the_keymap() {
+        assert_eq!(hints_with("").as_deref(), Some("tab toggle · C-c clear · esc"));
+        let rebound = "[filter]\ntoggle = \"ctrl+t\"\nclear = \"ctrl+l\"\nclose = [\"ctrl+g\", \"escape\"]";
+        assert_eq!(hints_with(rebound).as_deref(), Some("C-t toggle · C-l clear · C-g"));
+    }
+
+    #[test]
+    fn hints_leave_out_unbound_actions() {
+        assert_eq!(hints_with("[filter]\nclear = \"none\"").as_deref(), Some("tab toggle · esc"));
+        assert_eq!(hints_with("[filter]\ntoggle = \"none\"\nclear = []\nclose = \"none\""), None);
+    }
 }
