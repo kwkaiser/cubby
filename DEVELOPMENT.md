@@ -170,6 +170,15 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   terminal in the associated task's worktree, falling back to the active session's task worktree,
   then the most recent task for its base. `C-a ?` lists every binding; all of them are configurable
   (see Configuration).
+- **Shell commands** (`src/shell.rs`): a message starting with `!` runs in the session's folder
+  without going through the agent, on the machine the server runs on. The server picks the shell:
+  `shell` in OpenCode's config, else `$SHELL`. It is not a login or interactive shell, so aliases
+  from `.zshrc` are missing. The transcript shows the command unfolded, with its output once it
+  finishes, and the agent then replies to them; a busy agent reads them at its next step. OpenCode stores the output without
+  starting the agent, so cubby moves that inbox item to `queue` and back to `steer`, which does.
+  Stop interrupts the agent if it is working, otherwise the command; a stopped command loses its
+  output and gets no reply. Quitting cubby leaves the command running, and the agent sees its
+  output with the next message. Start with a space to send a message that begins with `!`.
 - **Steps**: a per-turn summary line and a timeline of thoughts and tool calls, modelled on pi's
   Roam transcript.
 - **Archive**: archiving, not deleting, is the default way to get rid of a session (`C-a h`

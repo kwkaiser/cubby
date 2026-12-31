@@ -28,6 +28,7 @@ mod search;
 mod service;
 mod settings;
 mod session_poll;
+mod shell;
 mod steps;
 mod suggest;
 mod sync;
@@ -88,6 +89,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed |= tag_sync::poll(s, tx);
     }
     changed |= autotag::poll(s, tx);
+    changed |= shell::poll(s);
     changed |= suggest::poll(s, tx);
     changed |= s.sync_plugins(tx);
     changed |= review::poll(s, tx);

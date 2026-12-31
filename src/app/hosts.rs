@@ -159,7 +159,7 @@ impl ComposerHost for App {
         &mut self.edit
     }
     fn composer_busy(&self) -> bool {
-        self.active.as_ref().is_some_and(|id| self.busy.contains(id))
+        self.active.as_ref().is_some_and(|id| self.busy.contains(id) || self.shell_running(id))
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         if self.suggest.state.is_open() {
@@ -172,7 +172,11 @@ impl ComposerHost for App {
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
         if let Some(id) = self.active.clone() {
-            self.write(Write::Interrupt(id));
+            if !self.busy.contains(&id) && self.shell_running(&id) {
+                self.stop_shell(&id);
+            } else {
+                self.write(Write::Interrupt(id));
+            }
         }
         tx.instant();
     }
@@ -205,7 +209,14 @@ impl ComposerHost for App {
     fn composer_on_change(&mut self, tx: &mut Tx) {
         crate::dictation::dismiss_error(self);
         self.plugins.text_changed(&self.edit.text);
-        suggestions::suggest_input(self, tx);
+        if self.shell_mode() {
+            suggestions::suggest_drop(self);
+        } else {
+            suggestions::suggest_input(self, tx);
+        }
+    }
+    fn composer_shell_mode(&self) -> bool {
+        self.shell_mode()
     }
     fn composer_active_popup(&self) -> Option<&'static str> {
         let state = &self.suggest.state;

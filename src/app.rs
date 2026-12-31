@@ -71,6 +71,7 @@ pub struct App {
     pub edit: TextEdit,
     pub drafts: HashMap<String, TextEdit>,
     pub history: PromptHistory,
+    pub shell: crate::shell::State,
     pub suggest: suggestions::Suggest,
     pub slash: slash::Slash,
     pub mentions: crate::suggest::Mentions,
@@ -197,6 +198,7 @@ impl App {
             edit,
             drafts: HashMap::new(),
             history: PromptHistory::default(),
+            shell: Default::default(),
             suggest: Default::default(),
             slash: Default::default(),
             mentions: Default::default(),
@@ -355,7 +357,7 @@ impl App {
         self.read(Request::Sessions { epoch: self.sessions_epoch });
     }
 
-    fn draft_key(&self) -> String {
+    pub(crate) fn draft_key(&self) -> String {
         self.active.clone().unwrap_or_else(|| DRAFT_KEY.to_owned())
     }
 
@@ -385,6 +387,7 @@ impl App {
         self.confirm = None;
         self.prefetched.retain(|s| s != id);
         self.view.expanded.clear();
+        self.shell.refold();
         if let Some(t) = self.transcripts.get(id) {
             self.view.media.transcript_ready(t);
             self.refresh_stale(id);
@@ -416,7 +419,7 @@ impl App {
         if self.pending.iter().any(|p| p.session() == id) {
             return Some(AgentState::Attention);
         }
-        if self.busy.contains(id) {
+        if self.busy.contains(id) || self.shell_running(id) {
             return Some(AgentState::Working);
         }
         self.unseen.contains(id).then_some(AgentState::Done)
@@ -556,7 +559,15 @@ impl App {
         if slash::run_slash(self, &raw, tx) {
             return;
         }
+        if self.active.as_ref().is_some_and(|id| self.shell_starting(id)) {
+            self.warn("This session is still starting", "Send it again in a moment.");
+            return;
+        }
         let Some((mid, mut prompt)) = self.compose() else { return };
+        if let Some(command) = crate::shell::command(&raw) {
+            self.run_shell(command, mid, prompt, tx);
+            return;
+        }
         crate::suggest::command(self, &mut prompt);
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);

@@ -49,7 +49,7 @@ pub struct Rename {
     pub edit: TextEdit,
 }
 
-const COMPOSER: &[(&str, &str)] = &[("/", "commands"), ("@", "mention a file or agent"), ("⏎", "send"), ("S-⏎", "new line")];
+const COMPOSER: &[(&str, &str)] = &[("/", "commands"), ("@", "mention a file or agent"), ("!", "run a shell command"), ("⏎", "send"), ("S-⏎", "new line")];
 
 impl App {
     pub fn toggle_help(&mut self, tx: &mut Tx) {
