@@ -24,6 +24,7 @@ pub fn app() -> App {
     s.voice_call = Default::default();
     s.keys = Keymap::new(&Default::default()).0;
     s.toasts = Default::default();
+    s.skills = Default::default();
     s
 }
 

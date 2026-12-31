@@ -29,6 +29,7 @@ mod service;
 mod settings;
 mod session_poll;
 mod shell;
+mod skills;
 mod steps;
 mod suggest;
 mod sync;
@@ -105,6 +106,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= connect::poll(s, tx);
     changed |= mcp::poll(s, tx);
     changed |= mcp_json::poll(s);
+    changed |= skills::poll(s, tx);
     changed |= opencode_ui::popup::poll(s, tx);
     changed |= dictation::poll(s, now, tx);
     changed |= voice_call::poll(s, tx);

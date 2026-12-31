@@ -91,6 +91,7 @@ fn handle(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.release(crate::toasts::CONNECTION);
             s.release(crate::toasts::RECOVERY);
             crate::mcp_json::invalidate(s);
+            s.skills.invalidate();
             s.tag_sync.reconnected();
             s.refresh_sessions();
             if s.archive.shown {
@@ -322,9 +323,11 @@ fn event(s: &mut App, ty: &str, data: &Value) -> bool {
         "mcp.status.changed" => {
             crate::mcp::resync_loaded(s, data["eventLocation"]["directory"].as_str());
         }
+        "skill.updated" => s.skills.updated(data["eventLocation"]["directory"].as_str()),
         "location.shutdown" => {
             if let Some(dir) = data["eventLocation"]["directory"].as_str() {
                 crate::mcp_json::location_shutdown(s, dir);
+                s.skills.location_shutdown(dir);
             }
             changed = true;
         }

@@ -244,7 +244,7 @@ impl SlashHost for App {
         self.server()
     }
     fn builtin_slash_stamp(&self) -> u64 {
-        1 + self.plugins.list.iter().map(|p| p.commands.len() as u64).sum::<u64>()
+        1 + self.plugins.list.iter().map(|p| p.commands.len() as u64).sum::<u64>() + self.skills.stamp()
     }
     fn builtin_slash_commands(&self) -> Vec<BuiltinSlashCommand> {
         let cmd = |id: &'static str, name: &str, title: &str, description: &str| BuiltinSlashCommand {
@@ -274,6 +274,7 @@ impl SlashHost for App {
             out.push(cmd(id, &format!("connect-{provider}"), &format!("Connect {title}"), &format!("Sign in to {title} or manage its accounts")));
         }
         out.extend(self.plugin_slash_commands());
+        out.extend(self.skill_commands(&out));
         out
     }
     fn run_builtin_command(&mut self, id: &str, tx: &mut Tx) {

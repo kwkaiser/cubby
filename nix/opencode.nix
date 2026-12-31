@@ -21,5 +21,6 @@ package.overrideAttrs (old: {
     ./cubby-default-model.patch
     ./cubby-session-lookup.patch
     ./cubby-session-tags.patch
+    ./cubby-client-skills.patch
   ];
 })

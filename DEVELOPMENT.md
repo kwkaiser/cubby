@@ -242,6 +242,21 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   or syncing the server list, the dialog shows a spinner. A server that fails to connect shows a
   warning indicator with its error as a tooltip; clicking the row or View error expands the error
   view without a pop-up toast.
+- **Skills** (`src/skills.rs`): `/<skill>` runs a skill. The `/` menu lists the skills available in
+  the session's folder after the commands, repo ones first and marked `Local skill`; whatever follows
+  the name is sent with it, and the skill's instructions are attached to the message. A command with
+  the same name wins. Skills are defined in layers, the later ones replacing earlier ones of the same
+  name: OpenCode's own (including `~/.claude/skills`), `~/.config/cubby/skills/<name>/SKILL.md`, the
+  active MCP profile's `~/.config/cubby/profiles/<profile>/skills/<name>/SKILL.md`, then
+  `.claude/skills`, `.agents/skills`, `.agent/skills` and `.opencode/skills` in the repo the session is
+  working in and its ancestors, nearest last. That repo is found the same way as for `.mcp.json`, so a
+  session started above a repo picks up its skills once it works there. The agent can also load any of
+  them by itself. Edits are picked up within a second or so. `nix/cubby-client-skills.patch` adds the
+  route cubby sends these files to, `PUT /api/experimental/client-skill`, which replaces the location's
+  whole set and lasts until the location shuts down. A server built without it still lists and runs the
+  skills it finds itself, and cubby says so when others are missing. Paired remote servers only list
+  their own. Claude Code's `$ARGUMENTS` placeholder is not substituted. Refresh the patch when bumping
+  the pinned revision; its test is in `packages/server/test/skill.test.ts`.
 - **Remote pairing** and **provider setup**: OpenCode's own flows, hosted in cubby.
 - **Dictation**: OpenCode's own, through a running [Hex](https://anoma.ly/hex/). `C-a m`
   (`dictate` under `[keys.leader]`) toggles it, or talks while held; without Hex the mic is hidden.
@@ -388,6 +403,8 @@ programs.cubby = {
     url = "https://mcp.notion.com/mcp";
   };
   mcpProfile = "work";
+  skills.release-notes = ./skills/release-notes;
+  skillProfiles.work.oncall = ./skills/oncall;
   defaultModel = "amazon-bedrock/us.anthropic.claude-sonnet-5-5";
   dictation = {
     enable = true;

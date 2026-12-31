@@ -15,6 +15,7 @@ pub const CONNECTION: &str = "connection";
 pub const RECOVERY: &str = "recovery";
 pub const MCP_FILE: &str = "mcp-file";
 pub const MCP_SERVER: &str = "mcp-server";
+pub const SKILLS: &str = "skills";
 
 #[derive(Default)]
 pub struct State {

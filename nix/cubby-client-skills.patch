@@ -1,0 +1,262 @@
+diff --git a/packages/core/src/instance.ts b/packages/core/src/instance.ts
+index b3a6b53..b67d544 100644
+--- a/packages/core/src/instance.ts
++++ b/packages/core/src/instance.ts
+@@ -53,6 +53,7 @@ import { SessionCompaction } from "./session/compaction.js"
+ import { SessionTitle } from "./session/title.js"
+ import { SessionContext } from "./session/context.js"
+ import { Skill } from "./skill.js"
++import { ClientSkills } from "./skill/client.js"
+ import { SkillInstructions } from "./skill/instructions.js"
+ import { Snapshot } from "./snapshot.js"
+ import { InstructionDiscovery } from "./instruction-discovery.js"
+@@ -97,6 +98,7 @@ const nodes = [
+   Pty.node,
+   Shell.node,
+   Skill.node,
++  ClientSkills.node,
+   InstructionBuiltIns.node,
+   InstructionDiscovery.node,
+   FileAccess.node,
+diff --git a/packages/core/src/plugin/client-skill.ts b/packages/core/src/plugin/client-skill.ts
+new file mode 100644
+index 0000000..77cf863
+--- /dev/null
++++ b/packages/core/src/plugin/client-skill.ts
+@@ -0,0 +1,15 @@
++export * as ClientSkillPlugin from "./client-skill.js"
++
++import { define } from "@opencode/plugin/effect/plugin"
++import { Effect } from "effect"
++import { ClientSkills } from "../skill/client.js"
++
++export const Plugin = define({
++  id: "opencode.client.skill",
++  effect: Effect.fn(function* (ctx) {
++    const client = yield* ClientSkills.Service
++    yield* ctx.skill.transform((editor) => {
++      for (const skill of client.list()) editor.add(skill)
++    })
++  }),
++})
+diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
+index 2c48531..0ce500e 100644
+--- a/packages/core/src/plugin/internal.ts
++++ b/packages/core/src/plugin/internal.ts
+@@ -75,6 +75,7 @@ import { Shell } from "../shell.js"
+ import { ShellSelect } from "../shell/select.js"
+ import { Snapshot } from "../snapshot.js"
+ import { Skill } from "../skill.js"
++import { ClientSkills } from "../skill/client.js"
+ import { SkillDiscovery } from "../skill/discovery.js"
+ import { Watcher } from "../filesystem/watcher.js"
+ import { PatchTool } from "../tool/plugin/patch.js"
+@@ -132,6 +133,7 @@ import { OpencodePlugin } from "./provider/opencode.js"
+ import { ClaudeWebSearch } from "./provider/claude-agent/claude/websearch.js"
+ import { WebSearchPlugins } from "./websearch/index.js"
+ import { SkillPlugin } from "./skill.js"
++import { ClientSkillPlugin } from "./client-skill.js"
+ import { McpSkillPlugin } from "./mcp-skill.js"
+ import { VcsHgPlugin } from "./vcs/hg.js"
+ import { ToolInputRepairPlugin } from "./tool-input-repair.js"
+@@ -208,6 +210,7 @@ const nodes = [
+   ShellSelect.node,
+   Snapshot.node,
+   Skill.node,
++  ClientSkills.node,
+   SkillDiscovery.node,
+   Tool.node,
+   ToolOutput.node,
+@@ -280,6 +283,7 @@ const pre = [
+   // skills while `ConfigPolicyPlugin` in `post` still enforces `skill.use` rules last.
+   ConfigSkillPlugin.CompatibilityPlugin,
+   ConfigSkillPlugin.Plugin,
++  ClientSkillPlugin.Plugin,
+   McpSkillPlugin.Plugin,
+ ] as const satisfies readonly InternalPlugin[]
+ 
+diff --git a/packages/core/src/skill/client.ts b/packages/core/src/skill/client.ts
+new file mode 100644
+index 0000000..2d8e5fb
+--- /dev/null
++++ b/packages/core/src/skill/client.ts
+@@ -0,0 +1,46 @@
++export * as ClientSkills from "./client.js"
++
++import { makeLocationNode } from "@opencode/util/effect/app-node"
++import { FSUtil } from "@opencode/util/fs-util"
++import path from "path"
++import { Context, Effect, Layer, Semaphore } from "effect"
++import { SkillFile } from "../config/plugin/skill-file.js"
++import { Skill } from "../skill.js"
++
++export interface Interface {
++  readonly list: () => ReadonlyArray<Skill.Info>
++  readonly replace: (files: ReadonlyArray<string>) => Effect.Effect<void>
++}
++
++export class Service extends Context.Service<Service, Interface>()("@opencode/ClientSkills") {}
++
++const layer = Layer.effect(
++  Service,
++  Effect.gen(function* () {
++    const fs = yield* FSUtil.Service
++    const skills = yield* Skill.Service
++    const lock = Semaphore.makeUnsafe(1)
++    let current: ReadonlyArray<Skill.Info> = []
++
++    return Service.of({
++      list: () => current,
++      replace: Effect.fn("ClientSkills.replace")(function* (files) {
++        yield* lock.withPermit(
++          Effect.gen(function* () {
++            const loaded = new Map<Skill.ID, Skill.Info>()
++            for (const file of files) {
++              const content = yield* fs.readFileStringSafe(file).pipe(Effect.orElseSucceed(() => undefined))
++              if (!content) continue
++              const parsed = SkillFile.parse(path.dirname(path.dirname(file)), file, content)
++              if (parsed._tag === "Parsed") loaded.set(parsed.skill.id, parsed.skill)
++            }
++            current = Array.from(loaded.values())
++            yield* skills.reload()
++          }),
++        )
++      }),
++    })
++  }),
++)
++
++export const node = makeLocationNode({ service: Service, layer, deps: [FSUtil.node, Skill.node] })
+diff --git a/packages/protocol/src/groups/skill.ts b/packages/protocol/src/groups/skill.ts
+index a9b3aad..41b23ef 100644
+--- a/packages/protocol/src/groups/skill.ts
++++ b/packages/protocol/src/groups/skill.ts
+@@ -1,5 +1,6 @@
+ import { Skill } from "@opencode/schema/skill"
+ import { Location } from "@opencode/schema/location"
++import { AbsolutePath } from "@opencode/schema/schema"
+ import { Schema } from "effect"
+ import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
+ import { FileNotFoundError, SkillLoadError, SkillNotFoundError } from "../errors.js"
+@@ -20,6 +21,28 @@ export const SkillGroup = HttpApiGroup.make("server.skill")
+         }),
+       ),
+   )
++  .add(
++    HttpApiEndpoint.put("skill.client", "/api/experimental/client-skill", {
++      query: LocationQuery,
++      payload: Schema.Struct({
++        files: Schema.Array(AbsolutePath).annotateKey({
++          description:
++            "SKILL.md files, lowest precedence first. A later file replaces an earlier one with the same ID.",
++        }),
++      }),
++      success: HttpApiSchema.NoContent,
++    })
++      .annotateMerge(locationQueryOpenApi)
++      .annotateMerge(
++        OpenApi.annotations({
++          identifier: "experimental.skill.client",
++          summary: "Replace client skills",
++          description:
++            "Replace the skills a client registers at runtime for a location, on top of the ones the server discovers. They last until the location shuts down.",
++          transform: (operation) => ({ ...operation, tags: ["experimental"] }),
++        }),
++      ),
++  )
+   .add(
+     HttpApiEndpoint.get("skill.file", "/api/experimental/skill/:skillID/file/*", {
+       params: { skillID: Skill.ID },
+diff --git a/packages/server/src/handlers/skill.ts b/packages/server/src/handlers/skill.ts
+index c2677e6..60c29b9 100644
+--- a/packages/server/src/handlers/skill.ts
++++ b/packages/server/src/handlers/skill.ts
+@@ -1,13 +1,19 @@
+ import { Skill } from "@opencode/core/skill"
++import { ClientSkills } from "@opencode/core/skill/client"
+ import { FileNotFoundError, SkillLoadError, SkillNotFoundError } from "@opencode/protocol/errors"
+ import { Effect } from "effect"
+-import { HttpApiBuilder } from "effect/http-api"
++import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
+ import { Api } from "../api"
+ import { response } from "../location"
+ 
+ export const SkillHandler = HttpApiBuilder.group(Api, "server.skill", (handlers) =>
+   handlers
+     .handle("skill.list", () => response(Skill.Service.use((skill) => skill.list())))
++    .handle("skill.client", (ctx) =>
++      ClientSkills.Service.use((skills) => skills.replace(ctx.payload.files)).pipe(
++        Effect.as(HttpApiSchema.NoContent.make()),
++      ),
++    )
+     .handle("skill.file", (ctx) =>
+       Effect.gen(function* () {
+         const skills = yield* Skill.Service
+diff --git a/packages/server/test/skill.test.ts b/packages/server/test/skill.test.ts
+index 0fb752d..2fdb328 100644
+--- a/packages/server/test/skill.test.ts
++++ b/packages/server/test/skill.test.ts
+@@ -57,6 +57,63 @@ it.live("lists configured skills and reads their files", () =>
+   }),
+ )
+ 
++it.live("replaces the skills a client registers for a location", () =>
++  Effect.gen(function* () {
++    const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-client-skill-")))
++    const write = (root: string, id: string, description: string) =>
++      Effect.promise(async () => {
++        const file = path.join(tmp.path, root, id, "SKILL.md")
++        await fs.mkdir(path.dirname(file), { recursive: true })
++        await fs.writeFile(file, `---\ndescription: ${description}\n---\n${description} body\n`)
++        return file
++      })
++    yield* write(".claude/skills", "shared", "Discovered")
++    yield* write(".claude/skills", "native", "Native")
++    const directory = path.join(tmp.path, "project")
++    yield* Effect.promise(() => fs.mkdir(directory))
++    const server = yield* serveRoutes({
++      database: { path: ":memory:" },
++      config: { directory: path.join(tmp.path, "config") },
++      fs: { filewatcher: false },
++      models: { fetch: false },
++    })
++    yield* server.pluginsLoaded(tmp.path)
++    yield* server.pluginsLoaded(directory)
++
++    const request = (route: string, location: string, init?: RequestInit) => {
++      const url = new URL(route, "http://opencode.local")
++      url.searchParams.set("location[directory]", location)
++      return Effect.promise(() => server.fetch(url, init))
++    }
++    const replace = (files: string[]) =>
++      request("/api/experimental/client-skill", tmp.path, {
++        method: "PUT",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify({ files }),
++      })
++    const list = Effect.fnUntraced(function* (location: string) {
++      const response = yield* request("/api/skill", location)
++      const body: unknown = yield* Effect.promise(() => response.json())
++      if (!isRecord(body) || !Array.isArray(body["data"])) throw new Error("Expected a skill list response")
++      return Object.fromEntries(body["data"].filter(isRecord).map((skill) => [skill["id"], skill["description"]]))
++    })
++
++    const global = yield* write("global", "shared", "Global")
++    const local = yield* write("local", "shared", "Local")
++    const extra = yield* write("global", "extra", "Extra")
++    expect((yield* replace([global, extra, path.join(tmp.path, "missing", "SKILL.md"), local])).status).toBe(204)
++    expect(yield* list(tmp.path)).toMatchObject({ shared: "Local", extra: "Extra", native: "Native" })
++    expect(yield* list(directory)).not.toHaveProperty("extra")
++
++    yield* write("global", "extra", "Edited")
++    expect((yield* replace([extra])).status).toBe(204)
++    expect(yield* list(tmp.path)).toMatchObject({ shared: "Discovered", extra: "Edited", native: "Native" })
++
++    expect((yield* replace([])).status).toBe(204)
++    expect(yield* list(tmp.path)).not.toHaveProperty("extra")
++  }),
++)
++
+ function isRecord(value: unknown): value is Record<string, unknown> {
+   return typeof value === "object" && value !== null && !Array.isArray(value)
+ }

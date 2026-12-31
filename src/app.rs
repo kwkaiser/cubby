@@ -133,6 +133,7 @@ pub struct App {
     pub providers: crate::connect::State,
     pub mcp: crate::mcp::State,
     pub mcp_json: crate::mcp_json::State,
+    pub skills: crate::skills::State,
     pub popup: opencode_ui::popup::Popup<App>,
     pub dir_prompt: Option<crate::workspace::Prompt>,
     pub terms: crate::term::Terminals,
@@ -260,6 +261,7 @@ impl App {
             providers,
             mcp: Default::default(),
             mcp_json: crate::mcp_json::State::load(),
+            skills: crate::skills::State::load(),
             popup: Default::default(),
             dir_prompt: None,
             terms: Default::default(),
@@ -556,7 +558,8 @@ impl App {
 
     pub fn send_from(&mut self, from: &str, tx: &mut Tx) {
         let raw = self.edit.text.clone();
-        if slash::run_slash(self, &raw, tx) {
+        let skill = self.slash_skill(raw.trim());
+        if skill.is_none() && slash::run_slash(self, &raw, tx) {
             return;
         }
         if self.active.as_ref().is_some_and(|id| self.shell_starting(id)) {
@@ -568,6 +571,7 @@ impl App {
             self.run_shell(command, mid, prompt, tx);
             return;
         }
+        prompt.skills.extend(skill);
         crate::suggest::command(self, &mut prompt);
         crate::suggest::wire(self, &mut prompt);
         let entry = Entry::of(&self.edit);

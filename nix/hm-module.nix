@@ -42,6 +42,7 @@ let
   } // lib.optionalAttrs (cfg.mcpProfiles != { }) {
     profiles = lib.mapAttrs (_: profile: { inherit (profile) mcpServers; }) cfg.mcpProfiles;
   };
+  skillLinks = dir: lib.mapAttrs' (name: source: lib.nameValuePair "${dir}/${name}" { inherit source; });
 in
 {
   imports = [ ./dictation.nix ];
@@ -159,6 +160,29 @@ in
       '';
     };
 
+    skills = lib.mkOption {
+      type = lib.types.attrsOf lib.types.path;
+      default = { };
+      example = lib.literalExpression "{ release-notes = ./skills/release-notes; }";
+      description = ''
+        Global skill directories (each holding a SKILL.md), keyed by skill
+        name and run with `/<name>`. Linked under
+        {file}`$XDG_CONFIG_HOME/cubby/skills`. Skills in the repo a session is
+        working in take precedence over these.
+      '';
+    };
+
+    skillProfiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.attrsOf lib.types.path);
+      default = { };
+      example = lib.literalExpression "{ work.oncall = ./skills/oncall; }";
+      description = ''
+        Skill directories available only while the MCP profile of the same
+        name is active, adding to or overriding `skills`. Linked under
+        {file}`$XDG_CONFIG_HOME/cubby/profiles/<profile>/skills`.
+      '';
+    };
+
     defaultModel = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -212,7 +236,10 @@ in
     assertions = lib.optional (cfg.mcpProfile != null && !(cfg.mcpProfiles ? ${cfg.mcpProfile})) {
       assertion = false;
       message = "programs.cubby.mcpProfile (${cfg.mcpProfile}) is not defined in programs.cubby.mcpProfiles.";
-    };
+    } ++ map (name: {
+      assertion = cfg.mcpProfiles ? ${name};
+      message = "programs.cubby.skillProfiles.${name} has no matching profile in programs.cubby.mcpProfiles.";
+    }) (lib.attrNames cfg.skillProfiles);
 
     home.packages = lib.optional (cfg.package != null) cfg.package;
 
@@ -220,12 +247,16 @@ in
       source = cfg.package.buildCache;
     };
 
-    xdg.configFile."cubby/config.toml" = lib.mkIf (settings != { }) {
-      source = toml.generate "cubby-config.toml" settings;
-    };
-
-    xdg.configFile."cubby/mcp.json" = lib.mkIf (cfg.mcpServers != { } || cfg.mcpProfiles != { }) {
-      source = json.generate "cubby-mcp.json" mcpConfig;
-    };
+    xdg.configFile = lib.mkMerge ([
+      {
+        "cubby/config.toml" = lib.mkIf (settings != { }) {
+          source = toml.generate "cubby-config.toml" settings;
+        };
+        "cubby/mcp.json" = lib.mkIf (cfg.mcpServers != { } || cfg.mcpProfiles != { }) {
+          source = json.generate "cubby-mcp.json" mcpConfig;
+        };
+      }
+      (skillLinks "cubby/skills" cfg.skills)
+    ] ++ lib.mapAttrsToList (name: skillLinks "cubby/profiles/${name}/skills") cfg.skillProfiles);
   };
 }

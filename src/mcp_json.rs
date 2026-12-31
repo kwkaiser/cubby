@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::toasts::{MCP_FILE, MCP_SERVER};
 use config::{Configs, load_focus, profile_names};
-use focus::focus_directory;
+pub use focus::focus_directory;
 
 const PROFILE_SETTLE: f64 = 2.0;
 
@@ -142,6 +142,10 @@ impl State {
 
     pub fn discovering(&self, dir: &str) -> bool {
         self.live && (self.profile_due.is_some() || self.in_flight.contains(dir) || !self.discovered.contains(dir))
+    }
+
+    pub fn settling(&self) -> bool {
+        self.profile_due.is_some()
     }
 
     pub fn active_profile(&self, declared: Option<&str>) -> Option<String> {
