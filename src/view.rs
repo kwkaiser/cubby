@@ -263,7 +263,7 @@ fn header(s: &App, p: &Pal, titlebar_inset: f32) -> El {
         .child(tab_strip(s, p))
         .child(el().grow(1.0))
         .children(crate::find::bar(s, p))
-        .children(s.active.as_deref().and_then(|id| s.session(id)).and_then(|i| cost_label(i.cost)).map(|c| {
+        .children(s.active.as_deref().and_then(|id| cost_label(s.session_cost(id))).map(|c| {
             text(c).key("session-cost").font(LABEL).color(p.muted).max_lines(1)
         }))
         .children(nav)
