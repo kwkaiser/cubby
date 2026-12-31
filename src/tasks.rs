@@ -51,7 +51,7 @@ impl App {
     fn apply_task(&mut self, id: &str, task: Option<&TaskContext>) {
         self.tags.set_task(id, task.map(|t| t.dir.clone()));
         self.save_tags();
-        *self.plugin_task.borrow_mut() = None;
+        *self.task_cache.borrow_mut() = None;
     }
 
     pub fn task_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

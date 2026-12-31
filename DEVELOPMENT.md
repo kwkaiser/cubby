@@ -44,7 +44,7 @@ as OpenCode's own terminal tabs.
   sessions, archives, credentials and terminals there, so it stays interoperable with OpenCode
   Desktop and the CLI.
 - **Fit the existing workflow.** herdr's Ctrl-a leader and keybindings, the stylix
-  theme, and vim-style editing through a plugin.
+  theme, and vim-style editing.
 - **Performance and cross-platform builds** come first. Rune targets macOS, Linux and Windows.
 
 ## Architecture
@@ -66,8 +66,8 @@ unchanged.
         ├ opencode-feature-terminal-surface                  terminal tabs
         ├ opencode-feature-connect / -composer-input        providers, / and @ suggestions
         ├ opencode-feature-dictation                        voice dictation through Hex
-        ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, vim mode)
-        └ cubby-only                                        tags and lineage breadcrumbs, steps,
+        ├ opencode-plugin-runtime + rune-psychoscript       plugins (context panel, user plugins)
+        └ cubby-only                                        task review, vim mode, tags and lineage breadcrumbs, steps,
                                                             archive, pairing, keybindings
 ```
 
@@ -87,7 +87,7 @@ plugin (`plugins/context/`), which Desktop loads from disk, its plugin type decl
 (`plugins/types/opencode.d.ts`), and the OpenMono fonts (`assets/fonts/`, OFL). The context plugin carries local changes: a tool-definition browser
 (`tool_defs.ts`) and markdown / highlighted-code rendering in the raw context reader
 (`raw_modal.js`). Re-apply them when bumping the pinned revision. The copied files stay JavaScript so
-they can be compared with upstream; cubby's own scripts are TypeScript.
+they can be compared with upstream; cubby's own plugin host script is TypeScript.
 
 The opencode server built by cubby's flake also patches the server's system prompts
 (`nix/cubby-prompts.patch`, applied in `nix/opencode.nix`) so the agent is told it is running in
@@ -176,9 +176,11 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   archives or restores it); `C-a H` shows or hides archived sessions inline in the sidebar.
   Removing or deleting takes two presses; after the first, the session's row shows what the
   second will do and its key.
-- **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys, which
-  the vim-mode plugin uses.
-- **Task Review plugin**: the built-in `task-review` plugin reviews changes across every git
+- **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys.
+- **Vim mode** (`src/vim.rs`): one native engine drives the composer and review comments. Options
+  (`showInsert`, `startInNormal`) stay under the `vim` plugin id, and listing `vim` in
+  `disabled_plugins`, or a user plugin with the id `vim`, turns it off in the composer.
+- **Task Review** (`src/review/`): a native panel that reviews changes across every git
   worktree in the active session's associated or containing tmt task (working tree or branch vs
   the default branch), with
   inline line/range comments, Neovim-style modal keys (`j`/`k`, `gg`/`G`, `v`, `c`, `d`, `gd`,
@@ -187,10 +189,9 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   file, skipping collapsed ones, without changing pane; `<C-w>h`/`<C-w>l` or `<leader>b` switch
   between the sidebar and the diff. The sidebar is one tree of repos, directories and files, where
   `h` collapses (the containing directory when on a file) and `l` expands or opens. Code is
-  coloured by Rune's built-in lexers from the file name, one side of a hunk at a time. It uses the
-  plugin host's `task` state, `review`/`readFile`/`definitions`/`highlight` native methods, the
-  `reveal` action, panel key routing, and `ui.field`. Review always fills the window.
-  The old built-in Review panel is gone.
+  coloured by Rune's built-in lexers from the file name, one side of a hunk at a time. Git
+  and parsing run on a background thread, polled every second while the panel is open. Review
+  always fills the window. `task-review` in `disabled_plugins` hides it.
 - **Panel toggles**: `C-a d r` (`review`), `C-a d s` (`steps`, also `C-a s`) and `C-a d c`
   (`context`) open a panel for the active session; the same keys close it and return focus to the
   session. `C-a d v` (`voice`) opens or switches to the voice transcript panel in the tool drawer.

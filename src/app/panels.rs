@@ -56,11 +56,11 @@ impl App {
     }
 
     pub fn review_panel(&self) -> Option<Panel> {
-        self.plugin_panel_id("task-review", "task")
+        self.review.enabled.then_some(Panel::Review)
     }
 
     pub fn panel_fullscreen(&self) -> bool {
-        self.panel.is_some() && (self.panel_fullscreen || self.panel == self.review_panel())
+        self.panel.is_some() && (self.panel_fullscreen || self.panel == Some(Panel::Review))
     }
 
     pub fn toggle_panel_fullscreen(&mut self, tx: &mut Tx) {
@@ -105,29 +105,24 @@ impl App {
             self.close_panel(tx);
             return;
         }
-        self.leave_plugin_field();
+        self.leave_review_field();
         self.panel = Some(panel);
         self.panel_fullscreen = false;
-        if matches!(panel, Panel::Plugin(_, _) | Panel::Voice) {
+        if matches!(panel, Panel::Plugin(_, _) | Panel::Voice | Panel::Review) {
             self.edit.focused = false;
         }
-        if let Some((_, normal)) = self.plugin_field_parked.take_if(|(parked, _)| *parked == panel) {
-            self.plugin_field.focused = true;
-            self.plugin_field_normal = normal;
+        if panel == Panel::Review && std::mem::take(&mut self.review_field_parked) {
+            self.review.field.focused = true;
         }
         tx.animated();
     }
 
-    pub fn leave_plugin_field(&mut self) {
-        if self.plugin_field.focused {
-            self.plugin_field_parked = self.panel.map(|panel| (panel, self.plugin_field_normal));
-        }
-        self.plugin_field.focused = false;
-        self.plugin_field_normal = false;
+    pub fn leave_review_field(&mut self) {
+        self.review_field_parked |= std::mem::take(&mut self.review.field.focused);
     }
 
     pub fn close_panel(&mut self, tx: &mut Tx) -> bool {
-        self.leave_plugin_field();
+        self.leave_review_field();
         let open = self.panel.take().is_some();
         self.panel_fullscreen = false;
         self.panel_dragging = false;

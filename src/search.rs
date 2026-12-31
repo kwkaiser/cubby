@@ -465,7 +465,7 @@ async fn fetch_entries(server: &Server, id: &str) -> Result<Vec<Entry>, String> 
 fn restore_focus(s: &mut App, tx: &mut Tx) {
     if crate::term::shown(s).is_some() {
         tx.focus(opencode_feature_terminal_surface::grid::SCREEN_KEY, tx.focus_visible());
-    } else if !s.panel_is_plugin() {
+    } else if !s.panel_owns_focus() {
         s.focus_prompt(tx);
     }
 }

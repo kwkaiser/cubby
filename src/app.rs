@@ -38,6 +38,7 @@ pub enum AgentState {
 pub enum Panel {
     Steps,
     Voice,
+    Review,
     Plugin(u16, u16),
 }
 
@@ -90,10 +91,10 @@ pub struct App {
     pub plugins: crate::plugins::Plugins,
     pub plugin_dialog: Option<(String, serde_json::Value)>,
     pub composer_mode: Option<String>,
-    pub plugin_field: TextEdit,
-    pub plugin_field_normal: bool,
-    pub plugin_field_parked: Option<(Panel, bool)>,
-    pub plugin_task: RefCell<Option<(String, serde_json::Value)>>,
+    pub composer_vim: Option<crate::vim::Composer>,
+    pub review: crate::review::Review,
+    pub review_field_parked: bool,
+    pub task_cache: RefCell<Option<(String, Option<crate::tmt::TaskContext>)>>,
     pub dictation: opencode_feature_dictation::Dictation,
     pub voice_call: crate::voice_call::State,
     pub settings: crate::settings::State,
@@ -216,10 +217,10 @@ impl App {
             plugins: Default::default(),
             plugin_dialog: None,
             composer_mode: None,
-            plugin_field: TextEdit::new(""),
-            plugin_field_normal: false,
-            plugin_field_parked: None,
-            plugin_task: RefCell::new(None),
+            composer_vim: None,
+            review: Default::default(),
+            review_field_parked: false,
+            task_cache: RefCell::new(None),
             dictation: Default::default(),
             voice_call: crate::voice_call::State::load(),
             settings: Default::default(),
@@ -280,18 +281,20 @@ impl App {
         self.waker = Some(waker.clone());
         self.view.setup(waker.clone(), self.headless);
         opencode_feature_find::setup(self, waker.clone());
-        self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), Some(waker.clone()));
+        self.start_plugins(Some(waker.clone()));
         if let Some(want) = arg("--panel") {
-            let want = if want == "review" { "task-review:task" } else { want.as_str() };
-            if want == "voice" || want == "steps" {
-                self.panel = Some(if want == "voice" { Panel::Voice } else { Panel::Steps });
-                self.edit.focused = false;
-            } else {
-                let (plugin, panel) = want.split_once(':').unwrap_or((want, ""));
-                if let Some(panel) = self.plugin_panel_id(plugin, panel).or_else(|| self.first_plugin_panel(plugin)) {
-                    self.panel = Some(panel);
-                    self.edit.focused = false;
+            let panel = match want.as_str() {
+                "voice" => Some(Panel::Voice),
+                "steps" => Some(Panel::Steps),
+                "review" => self.review_panel(),
+                want => {
+                    let (plugin, panel) = want.split_once(':').unwrap_or((want, ""));
+                    self.plugin_panel_id(plugin, panel).or_else(|| self.first_plugin_panel(plugin))
                 }
+            };
+            if panel.is_some() {
+                self.panel = panel;
+                self.edit.focused = false;
             }
         }
         if self.headless && !std::env::args().any(|a| a == "--live") {
@@ -313,6 +316,12 @@ impl App {
             waker();
         });
         self.conn = Conn::Connecting(rx);
+    }
+
+    pub fn start_plugins(&mut self, waker: Option<Waker>) {
+        self.plugins.boot(&self.cfg.disabled_plugins, self.cfg.plugins.clone(), waker);
+        self.review.enabled = !self.cfg.disabled_plugins.iter().any(|id| id == crate::review::PLUGIN);
+        self.start_vim();
     }
 
     pub fn request_session(&mut self, id: &str) {
@@ -383,7 +392,7 @@ impl App {
             self.request_session(id);
         }
         self.load_pending(id);
-        self.edit.focused = !self.terms.shown.contains_key(id) && !matches!(self.panel, Some(Panel::Plugin(_, _)));
+        self.edit.focused = !self.terms.shown.contains_key(id) && !self.panel_owns_focus();
         if !self.view.ends.try_reopen_at_end(id) {
             self.view.ends.reopen(id);
         }

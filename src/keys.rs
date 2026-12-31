@@ -1,5 +1,5 @@
 use opencode_ui::widgets::LABEL;
-use rune::{El, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use session_view::palette::Pal;
 
 use crate::app::App;
@@ -9,6 +9,39 @@ use crate::keymap::{ACTIONS, Scope};
 pub enum Target {
     Session(String),
     Tab { sid: String, id: String, number: u8 },
+}
+
+pub struct KeyPress {
+    pub key: String,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl KeyPress {
+    pub fn of(ev: &KeyEvent) -> Option<Self> {
+        let key = match &ev.key {
+            Key::Text(t) => t.clone(),
+            Key::Command(c) => c.to_string(),
+            Key::Enter => "Enter".into(),
+            Key::Backspace => "Backspace".into(),
+            Key::Delete => "Delete".into(),
+            Key::Left => "ArrowLeft".into(),
+            Key::Right => "ArrowRight".into(),
+            Key::Up => "ArrowUp".into(),
+            Key::Down => "ArrowDown".into(),
+            Key::Home => "Home".into(),
+            Key::End => "End".into(),
+            Key::PageUp => "PageUp".into(),
+            Key::PageDown => "PageDown".into(),
+            Key::Escape => "Escape".into(),
+            Key::Tab => "Tab".into(),
+            _ => return None,
+        };
+        let meta = ev.mods.logo || ev.mods.cmd && !ev.mods.ctrl;
+        Some(KeyPress { key, shift: ev.mods.shift, ctrl: ev.mods.ctrl, alt: ev.mods.alt, meta })
+    }
 }
 
 pub struct Rename {

@@ -20,21 +20,6 @@ pub struct TaskContext {
     pub worktrees: Vec<TaskWorktree>,
 }
 
-impl TaskContext {
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "dir": self.dir,
-            "topic": self.topic,
-            "base": self.base,
-            "branch": self.branch,
-            "worktrees": self.worktrees.iter().map(|w| serde_json::json!({
-                "name": w.name,
-                "path": w.path,
-            })).collect::<Vec<_>>(),
-        })
-    }
-}
-
 fn read_meta(task: &Path) -> (String, String, String) {
     let text = fs::read_to_string(task.join(".tmt")).unwrap_or_default();
     let value = |key: &str| {

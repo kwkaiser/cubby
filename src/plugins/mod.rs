@@ -1,5 +1,4 @@
-mod highlight;
-pub(crate) mod nodes;
+mod nodes;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -7,6 +6,7 @@ use std::rc::Rc;
 
 use opencode_kit::client::Server;
 use opencode_plugin_runtime::js::{arg_str, decode_data, json_into_data, json_to_val, method, val_to_data};
+use opencode_plugin_runtime::theme::palette;
 use opencode_plugin_runtime::ui_nodes::{base_nodes, dialog_header, node};
 use rune_psychoscript::bridge::{DirectArgs, HostCtx, Val};
 use rune_psychoscript::{Data, Host, JsResult, Script, ScriptOptions, Sources};
@@ -31,29 +31,6 @@ const CONTEXT: &[(&str, &str)] = &[
     ("tab_shared.js", include_str!("../../plugins/context/tab_shared.js")),
     ("tool_defs.ts", include_str!("../../plugins/context/tool_defs.ts")),
 ];
-const VIM: &[(&str, &str)] = &[
-    ("init.ts", include_str!("../../plugins/vim/init.ts")),
-    ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
-];
-const TASK_REVIEW: &[(&str, &str)] = &[
-    ("init.ts", include_str!("../../plugins/task-review/init.ts")),
-    ("comments.ts", include_str!("../../plugins/task-review/comments.ts")),
-    ("definitions.ts", include_str!("../../plugins/task-review/definitions.ts")),
-    ("diff_view.ts", include_str!("../../plugins/task-review/diff_view.ts")),
-    ("feedback.ts", include_str!("../../plugins/task-review/feedback.ts")),
-    ("header.ts", include_str!("../../plugins/task-review/header.ts")),
-    ("keys.ts", include_str!("../../plugins/task-review/keys.ts")),
-    ("loading.ts", include_str!("../../plugins/task-review/loading.ts")),
-    ("motions.ts", include_str!("../../plugins/vim/motions.ts")),
-    ("patch.ts", include_str!("../../plugins/task-review/patch.ts")),
-    ("selection.ts", include_str!("../../plugins/task-review/selection.ts")),
-    ("sidebar.ts", include_str!("../../plugins/task-review/sidebar.ts")),
-    ("state.ts", include_str!("../../plugins/task-review/state.ts")),
-    ("style.ts", include_str!("../../plugins/task-review/style.ts")),
-    ("tree.ts", include_str!("../../plugins/task-review/tree.ts")),
-    ("vim.ts", include_str!("../../plugins/task-review/vim.ts")),
-    ("words.ts", include_str!("../../plugins/task-review/words.ts")),
-];
 
 struct Embedded {
     id: &'static str,
@@ -64,8 +41,6 @@ struct Embedded {
 
 const EMBEDDED: &[Embedded] = &[
     Embedded { id: "context", entry: "init.js", sources: CONTEXT, catalog: include_str!("../../plugins/context/locales/en.json") },
-    Embedded { id: "vim", entry: "init.ts", sources: VIM, catalog: "{}" },
-    Embedded { id: "task-review", entry: "init.ts", sources: TASK_REVIEW, catalog: "{}" },
 ];
 
 #[derive(serde::Deserialize)]
@@ -121,7 +96,6 @@ pub struct Plugin {
     pub panels: Vec<PanelInfo>,
     pub commands: Vec<CommandInfo>,
     pub keys: bool,
-    pub panel_keys: bool,
 }
 
 pub struct Plugins {
@@ -142,10 +116,6 @@ pub fn user_dir() -> Option<PathBuf> {
 
 fn local<'a>(key: Option<&'a str>, id: &str) -> Option<&'a str> {
     key?.strip_prefix(id)?.strip_prefix(':')
-}
-
-fn palette(name: &str, dark: bool) -> Option<rune::Color> {
-    highlight::color(name, dark).or_else(|| opencode_plugin_runtime::theme::palette(name, dark))
 }
 
 fn hex(c: rune::Color) -> String {
@@ -291,14 +261,9 @@ fn bind_state(ctx: &mut HostCtx<'_>, obj: Val, id: &str, entry: &str, catalog: &
             Ok(Val::UNDEFINED)
         });
     }
-    method(ctx, obj, "highlight", move |ctx, args| {
-        let path = arg_str(ctx, args, 0)?;
-        let blocks: Vec<String> = serde_json::from_value(arg_json(ctx, args, 1)).unwrap_or_default();
-        ret(ctx, &json!(highlight::blocks(&path, &blocks)))
-    });
 }
 
-fn bind_tasks(host: &mut Host<'_>, obj: Val, shared: &SharedRef) -> JsResult<()> {
+fn bind_request(host: &mut Host<'_>, obj: Val, shared: &SharedRef) -> JsResult<()> {
     let shared = shared.clone();
     let request = host.async_function("request", move |ctx, args, done| {
         let method = text(ctx, &args, 0).unwrap_or_default();
@@ -313,29 +278,8 @@ fn bind_tasks(host: &mut Host<'_>, obj: Val, shared: &SharedRef) -> JsResult<()>
         std::thread::spawn(move || done.complete(json_into_data(request(server, method, path, body, timeout))));
         Ok(())
     })?;
-    let review = host.async_function("review", |ctx, args, done| {
-        let dirs: Vec<String> = arg(ctx, &args, 0).unwrap_or_default();
-        let mode = text(ctx, &args, 1).unwrap_or_else(|| "working".into());
-        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::diff(&dirs, &mode))));
-        Ok(())
-    })?;
-    let read_file = host.async_function("readFile", |ctx, args, done| {
-        let dir = text(ctx, &args, 0).unwrap_or_default();
-        let path = text(ctx, &args, 1).unwrap_or_default();
-        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::read_file(&dir, &path))));
-        Ok(())
-    })?;
-    let definitions = host.async_function("definitions", |ctx, args, done| {
-        let dirs: Vec<String> = arg(ctx, &args, 0).unwrap_or_default();
-        let word = text(ctx, &args, 1).unwrap_or_default();
-        std::thread::spawn(move || done.complete(json_into_data(crate::task_review::definitions(&dirs, &word))));
-        Ok(())
-    })?;
     let ctx = host.ctx();
     ctx.obj_set_str(obj, "request", request);
-    ctx.obj_set_str(obj, "review", review);
-    ctx.obj_set_str(obj, "readFile", read_file);
-    ctx.obj_set_str(obj, "definitions", definitions);
     Ok(())
 }
 
@@ -351,7 +295,6 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
                 close.cursor(rune::Cursor::Pointer).on_press(|s: &mut crate::app::App, tx: &mut rune::Tx| s.dismiss_plugin_dialog(tx))
             })
         }))
-        .node(node("field", nodes::field))
         .node(node("markdown", nodes::markdown))
         .node(node("code", nodes::code));
     opts
@@ -363,7 +306,7 @@ fn options(id: String, entry: String, catalog: Value, shared: SharedRef) -> Scri
             let ctx = host.ctx();
             let obj = ctx.new_object(12);
             bind_state(ctx, obj, &id, &entry, &catalog, &shared);
-            bind_tasks(host, obj, &shared)?;
+            bind_request(host, obj, &shared)?;
             host.register_module("@cubby/native", obj);
             Ok(())
         })
@@ -373,7 +316,7 @@ fn load(id: String, dir: Option<PathBuf>, mut sources: Sources, entry: String, c
     sources.insert(HOST_FILE, HOST_JS);
     let sources = sources.entry(HOST_FILE);
     let script = Script::with_options(&id, sources, options(id.clone(), entry, catalog, shared));
-    Plugin { id, dir, script, panels: Vec::new(), commands: Vec::new(), keys: false, panel_keys: false }
+    Plugin { id, dir, script, panels: Vec::new(), commands: Vec::new(), keys: false }
 }
 
 fn read_catalog(dir: &Path) -> Value {
@@ -451,7 +394,6 @@ impl Plugins {
                 p.commands = decode_data(&d).unwrap_or_default();
             }
             p.keys = p.ask("hasKeys", []);
-            p.panel_keys = p.ask("hasPanelKeys", []);
         }
     }
 
@@ -509,17 +451,6 @@ impl Plugins {
 
     pub fn any_keys(&self) -> bool {
         self.list.iter().any(|p| p.keys)
-    }
-
-    pub fn panel_key(&mut self, plugin: &str, ev: Data) -> bool {
-        let Some(p) = self.list.iter().find(|p| p.id == plugin && p.panel_keys) else { return false };
-        let handled = p.ask("panelKey", [ev]);
-        self.refresh_contributed();
-        handled
-    }
-
-    pub fn any_panel_keys(&self) -> bool {
-        self.list.iter().any(|p| p.panel_keys)
     }
 
     pub fn text_changed(&self, text: &str) {

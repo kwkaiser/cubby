@@ -130,6 +130,7 @@ fn panel_body(s: &App, p: &Pal, rm: bool, shown: Panel) -> El {
     match shown {
         Panel::Steps => crate::steps::panel(s, p, rm),
         Panel::Voice => crate::voice_call::panel(s, p),
+        Panel::Review => crate::review::panel(s, p),
         Panel::Plugin(pi, _) => crate::bridge::plugin_panel(s, pi),
     }
 }

@@ -22,8 +22,8 @@ fn blocked(s: &App) -> bool {
         || s.servers_dialog.is_some()
         || s.plugin_dialog.is_some()
         || s.help
-        || s.plugin_field.focused
-        || s.panel_is_plugin()
+        || s.review.field.focused
+        || s.panel_owns_focus()
         || s.providers.connect.is_open()
         || s.mcp_modal_open()
         || s.dictation.active()

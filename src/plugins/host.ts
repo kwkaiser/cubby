@@ -14,7 +14,6 @@ const dialogs = new Map<string, DialogSpec<any>>();
 const popovers = new Map<string, PopoverSpec<any>>();
 const commands = new Map<string, CommandSpec>();
 const keyHandlers: ComposerKeyHandler[] = [];
-const panelKeyHandlers: ComposerKeyHandler[] = [];
 let catalog: Record<string, any> | null = null;
 
 function contribution<T extends { id: string }>(map: Map<string, T>, spec: T): Contribution {
@@ -496,16 +495,6 @@ const ctx = {
     AddDialog: (spec: DialogSpec<any>) => contribution(dialogs, spec),
     AddPopover: (spec: PopoverSpec<any>) => contribution(popovers, spec),
     AddCommand: (spec: CommandSpec) => contribution(commands, spec),
-    OnPanelKey(handler: ComposerKeyHandler) {
-        panelKeyHandlers.push(handler);
-        return {
-            Withdraw() {
-                const i = panelKeyHandlers.indexOf(handler);
-                if (i >= 0) panelKeyHandlers.splice(i, 1);
-            },
-            Refresh() {},
-        };
-    },
     Disposing: signals.new(),
     FocusChanged: signals.new(),
 };
@@ -555,15 +544,6 @@ export default {
     },
     hasKeys() {
         return keyHandlers.length > 0;
-    },
-    panelKey(ev: ComposerKeyEvent) {
-        for (let i = panelKeyHandlers.length - 1; i >= 0; i--) {
-            if (panelKeyHandlers[i](ev)) return true;
-        }
-        return false;
-    },
-    hasPanelKeys() {
-        return panelKeyHandlers.length > 0;
     },
     textChanged(value: string) {
         composerSignals.TextChanged.Fire(value);

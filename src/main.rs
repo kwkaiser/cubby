@@ -22,6 +22,7 @@ mod picker;
 mod plugins;
 mod recovery;
 mod remote;
+mod review;
 mod scenes;
 mod search;
 mod service;
@@ -32,7 +33,6 @@ mod suggest;
 mod sync;
 mod tag_sync;
 mod tags;
-mod task_review;
 mod tasks;
 mod term;
 #[cfg(test)]
@@ -42,6 +42,7 @@ mod tmt;
 mod toasts;
 mod ui;
 mod view;
+mod vim;
 mod voice;
 mod voice_audio;
 mod voice_bedrock;
@@ -89,6 +90,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= autotag::poll(s, tx);
     changed |= suggest::poll(s, tx);
     changed |= s.sync_plugins(tx);
+    changed |= review::poll(s, tx);
     changed |= dock::sync(s, tx);
     changed |= term::poll(s, tx);
     changed |= workspace::poll_leader(s, tx);
@@ -133,8 +135,8 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let close = s.keys.hit(keymap::Scope::Dialog, "close", ev);
     let leading = s.leader.is_some() || !s.strokes.is_empty();
-    let panel_key = !leading && s.panel_is_plugin() && !s.edit.focused && !s.plugin_field.focused && s.task_picker.is_none() && !s.search.is_open();
-    if panel_key && !close && s.plugin_panel_key(ev, tx) {
+    let panel_key = !leading && s.panel == Some(app::Panel::Review) && !s.edit.focused && !s.review.field.focused && s.task_picker.is_none() && !s.search.is_open();
+    if panel_key && !close && review::key(s, ev, tx) {
         return true;
     }
     if find::capture(s, ev, tx)
@@ -146,7 +148,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    panel_key && close && s.plugin_panel_key(ev, tx)
+    panel_key && close && review::key(s, ev, tx)
 }
 
 fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {

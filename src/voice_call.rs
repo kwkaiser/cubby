@@ -1105,7 +1105,7 @@ fn overlay_open(s: &App) -> bool {
         || s.find.is_open()
         || s.help
         || s.plugin_dialog.is_some()
-        || s.plugin_field.focused
+        || s.review.field.focused
         || s.pair.is_some()
         || s.tag_picker.is_some()
         || s.task_picker.is_some()

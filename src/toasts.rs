@@ -273,8 +273,7 @@ mod tests {
     fn composer_escape_leaves_insert_mode_before_dismissing() {
         let mut s = app();
         let mut tx = Tx::default();
-        s.plugins.boot(&[], Default::default(), None);
-        s.apply_plugin_actions(&mut tx);
+        s.start_plugins(None);
         let ev = KeyEvent { key: Key::Escape, mods: Mods::NONE };
         s.fail("Broken", "");
         assert!(s.composer_on_key(&ev, &mut tx));

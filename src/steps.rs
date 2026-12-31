@@ -429,7 +429,7 @@ pub fn open(s: &mut App, session: String, message: Option<String>, tx: &mut Tx) 
     if s.panel == Some(Panel::Steps) && s.steps == target {
         s.close_panel(tx);
     } else {
-        s.leave_plugin_field();
+        s.leave_review_field();
         if s.steps != target {
             s.steps_open.clear();
             s.steps_closing.clear();

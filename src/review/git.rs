@@ -2,7 +2,20 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use serde_json::{json, Value};
+use super::Mode;
+
+pub struct Diff {
+    pub path: String,
+    pub branch: Option<String>,
+    pub patch: Result<String, String>,
+}
+
+pub struct Definition {
+    pub worktree: String,
+    pub path: String,
+    pub line: usize,
+    score: i32,
+}
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -79,75 +92,33 @@ fn untracked_patch(dir: &str) -> String {
     patch
 }
 
-fn diff_worktree(dir: &str, mode: &str) -> Value {
-    let inside = git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok();
-    if !inside {
-        return json!({
-            "path": dir,
-            "ok": false,
-            "error": "Not a git worktree",
-            "branch": null,
-            "patch": "",
-        });
-    }
-    let branch = branch_for(dir);
-    let result = match mode {
-        "branch" => {
-            let Some(base) = base_branch(dir) else {
-                return json!({
-                    "path": dir,
-                    "ok": false,
-                    "error": "No base branch (main/master) found",
-                    "branch": branch,
-                    "patch": "",
-                });
-            };
-            let merge_base = git(dir, &["merge-base", &base, "HEAD"]).map(|s| s.trim().to_owned());
-            match merge_base {
-                Ok(merge_base) if !merge_base.is_empty() => {
-                    git(dir, &["diff", "--no-color", "--unified=3", &merge_base, "HEAD", "--"])
-                }
-                Ok(_) => Err(format!("No merge base with {base}")),
-                Err(e) => Err(e),
-            }
-        }
-        _ => {
-            let head = git(dir, &["diff", "--no-color", "--unified=3", "HEAD", "--"]);
-            match head {
-                Ok(mut patch) => {
-                    patch.push_str(&untracked_patch(dir));
-                    Ok(patch)
-                }
-                Err(_) => {
-                    let mut patch = git(dir, &["diff", "--no-color", "--unified=3", "--"]).unwrap_or_default();
-                    patch.push_str(&untracked_patch(dir));
-                    Ok(patch)
-                }
-            }
-        }
-    };
-    match result {
-        Ok(patch) => json!({
-            "path": dir,
-            "ok": true,
-            "error": null,
-            "branch": branch,
-            "patch": patch,
-        }),
-        Err(error) => json!({
-            "path": dir,
-            "ok": false,
-            "error": error,
-            "branch": branch,
-            "patch": "",
-        }),
-    }
+fn working_patch(dir: &str) -> String {
+    let mut patch = git(dir, &["diff", "--no-color", "--unified=3", "HEAD", "--"])
+        .or_else(|_| git(dir, &["diff", "--no-color", "--unified=3", "--"]))
+        .unwrap_or_default();
+    patch.push_str(&untracked_patch(dir));
+    patch
 }
 
-pub fn diff(dirs: &[String], mode: &str) -> Value {
-    let mode = if mode == "branch" { "branch" } else { "working" };
-    let worktrees: Vec<Value> = dirs.iter().map(|dir| diff_worktree(dir, mode)).collect();
-    json!({ "mode": mode, "worktrees": worktrees })
+fn branch_patch(dir: &str) -> Result<String, String> {
+    let base = base_branch(dir).ok_or("No base branch (main/master) found")?;
+    let merge_base = git(dir, &["merge-base", &base, "HEAD"])?;
+    let merge_base = merge_base.trim();
+    if merge_base.is_empty() {
+        return Err(format!("No merge base with {base}"));
+    }
+    git(dir, &["diff", "--no-color", "--unified=3", merge_base, "HEAD", "--"])
+}
+
+pub fn diff(dir: &str, mode: Mode) -> Diff {
+    if git(dir, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Diff { path: dir.to_owned(), branch: None, patch: Err("Not a git worktree".into()) };
+    }
+    let patch = match mode {
+        Mode::Branch => branch_patch(dir),
+        Mode::Working => Ok(working_patch(dir)),
+    };
+    Diff { path: dir.to_owned(), branch: branch_for(dir), patch }
 }
 
 fn safe_join(dir: &str, rel: &str) -> Option<PathBuf> {
@@ -166,31 +137,20 @@ fn safe_join(dir: &str, rel: &str) -> Option<PathBuf> {
     canonical.starts_with(&root).then_some(canonical)
 }
 
-fn unreadable(error: &str) -> Value {
-    json!({"ok": false, "text": null, "error": error})
-}
-
-pub fn read_file(dir: &str, rel: &str) -> Value {
-    let Some(path) = safe_join(dir, rel) else {
-        return unreadable("Path is outside the worktree");
-    };
-    let Ok(meta) = fs::metadata(&path) else {
-        return unreadable("File not found");
-    };
+pub fn read_file(dir: &str, rel: &str) -> Result<String, String> {
+    let path = safe_join(dir, rel).ok_or("Path is outside the worktree")?;
+    let meta = fs::metadata(&path).map_err(|_| "File not found")?;
     if !meta.is_file() {
-        return unreadable("Not a file");
+        return Err("Not a file".into());
     }
     if meta.len() > MAX_READ_BYTES {
-        return unreadable("File is too large");
+        return Err("File is too large".into());
     }
-    match fs::read(&path) {
-        Ok(bytes) if !bytes.contains(&0) => match String::from_utf8(bytes) {
-            Ok(text) => json!({"ok": true, "text": text, "error": null}),
-            Err(_) => unreadable("File is not UTF-8"),
-        },
-        Ok(_) => unreadable("Binary file"),
-        Err(e) => unreadable(&e.to_string()),
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.contains(&0) {
+        return Err("Binary file".into());
     }
+    String::from_utf8(bytes).map_err(|_| "File is not UTF-8".into())
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -270,72 +230,38 @@ fn definition_score(line: &str, word: &str) -> i32 {
     0
 }
 
-pub fn definitions(dirs: &[String], word: &str) -> Value {
+pub fn definition(dirs: &[String], word: &str) -> Option<Definition> {
     let word = word.trim();
     if word.is_empty() || word.len() > 128 || !word.chars().all(is_ident_char) {
-        return json!({"matches": []});
+        return None;
     }
-    let mut matches = Vec::new();
+    let mut best: Option<Definition> = None;
+    let mut offer = |worktree: &str, path: &str, line: usize, code: &str| {
+        let score = definition_score(code, word);
+        if score > best.as_ref().map_or(0, |b| b.score) {
+            best = Some(Definition { worktree: worktree.to_owned(), path: path.to_owned(), line, score });
+        }
+    };
     for dir in dirs {
         if let Some(raw) = git_raw(dir, &["grep", "-n", "-I", "-F", "--", word]) {
-            let text = String::from_utf8_lossy(&raw);
-            for line in text.lines() {
+            for line in String::from_utf8_lossy(&raw).lines() {
                 let mut parts = line.splitn(3, ':');
-                let Some(path) = parts.next() else { continue };
-                let Some(line_no) = parts.next().and_then(|n| n.parse::<u32>().ok()) else { continue };
-                let Some(code) = parts.next() else { continue };
-                let score = definition_score(code, word);
-                if score > 0 {
-                    matches.push((
-                        score,
-                        json!({
-                            "worktree": dir,
-                            "path": path,
-                            "line": line_no,
-                            "col": 0,
-                            "text": code.trim(),
-                            "score": score,
-                        }),
-                    ));
+                let (Some(path), Some(number), Some(code)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                if let Ok(number) = number.parse() {
+                    offer(dir, path, number, code);
                 }
             }
         }
-        if let Some(raw) = git_raw(dir, &["ls-files", "--others", "--exclude-standard", "-z"]) {
-            let root = Path::new(dir);
-            for item in raw.split(|&b| b == 0).filter(|item| !item.is_empty()) {
-                let Ok(rel) = std::str::from_utf8(item) else { continue };
-                let path = root.join(rel);
-                let Ok(meta) = fs::metadata(&path) else { continue };
-                if !meta.is_file() || meta.len() > MAX_READ_BYTES {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else { continue };
-                if bytes.contains(&0) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else { continue };
-                for (i, code) in text.lines().enumerate() {
-                    let score = definition_score(code, word);
-                    if score > 0 {
-                        matches.push((
-                            score,
-                            json!({
-                                "worktree": dir,
-                                "path": rel,
-                                "line": i + 1,
-                                "col": 0,
-                                "text": code.trim(),
-                                "score": score,
-                            }),
-                        ));
-                    }
-                }
+        let Some(raw) = git_raw(dir, &["ls-files", "--others", "--exclude-standard", "-z"]) else { continue };
+        for item in raw.split(|&b| b == 0).filter(|item| !item.is_empty()) {
+            let Ok(rel) = std::str::from_utf8(item) else { continue };
+            let Ok(text) = read_file(dir, rel) else { continue };
+            for (i, code) in text.lines().enumerate() {
+                offer(dir, rel, i + 1, code);
             }
         }
     }
-    matches.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let out: Vec<Value> = matches.into_iter().take(50).map(|(_, v)| v).collect();
-    json!({ "matches": out })
+    best
 }
 
 #[cfg(test)]
@@ -364,11 +290,8 @@ mod tests {
     fn read_file_stays_inside_worktree() {
         let dir = temp_dir("read");
         fs::write(dir.join("a.txt"), "hello").unwrap();
-        let ok = read_file(&dir.to_string_lossy(), "a.txt");
-        assert_eq!(ok["ok"], true);
-        assert_eq!(ok["text"], "hello");
-        let bad = read_file(&dir.to_string_lossy(), "../a.txt");
-        assert_eq!(bad["ok"], false);
+        assert_eq!(read_file(&dir.to_string_lossy(), "a.txt").as_deref(), Ok("hello"));
+        assert!(read_file(&dir.to_string_lossy(), "../a.txt").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -384,11 +307,8 @@ mod tests {
             return;
         }
         fs::write(dir.join("main.rs"), "fn helper() {}\n\npub fn target() {}\n").unwrap();
-        let out = definitions(&[dir.to_string_lossy().into_owned()], "target");
-        let matches = out["matches"].as_array().unwrap();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0]["path"], "main.rs");
-        assert_eq!(matches[0]["line"], 3);
+        let found = definition(&[dir.to_string_lossy().into_owned()], "target").unwrap();
+        assert_eq!((found.path.as_str(), found.line), ("main.rs", 3));
         let _ = fs::remove_dir_all(&dir);
     }
 }

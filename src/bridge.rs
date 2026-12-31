@@ -8,10 +8,12 @@ use serde_json::{Map, Value, json};
 use session_view::palette::Pal;
 
 use crate::app::{App, Panel};
+use crate::keys::KeyPress;
+use crate::tmt::TaskContext;
 
 const PLUGIN_PREFIX: &str = "plugin:";
 
-pub fn utf16(text: &str, byte: usize) -> usize {
+fn utf16(text: &str, byte: usize) -> usize {
     text.get(..byte.min(text.len())).map_or(0, |s| s.encode_utf16().count())
 }
 
@@ -70,6 +72,7 @@ impl App {
         match self.panel? {
             Panel::Steps => None,
             Panel::Voice => Some("voice".to_owned()),
+            Panel::Review => Some("review".to_owned()),
             Panel::Plugin(pi, si) => {
                 let p = self.plugins.list.get(pi as usize)?;
                 let panel = p.panels.get(si as usize)?;
@@ -120,13 +123,13 @@ impl App {
         (!agent.is_empty()).then_some(agent)
     }
 
-    fn current_task(&self) -> Value {
+    pub fn current_task(&self) -> Option<TaskContext> {
         let directory = self.active_directory();
         let active = self.active.as_deref().unwrap_or("");
         let associated = self.active.as_deref().and_then(|id| self.tags.task(id)).unwrap_or("");
         let key = format!("{active}\0{directory}\0{associated}");
         {
-            let cache = self.plugin_task.borrow();
+            let cache = self.task_cache.borrow();
             if let Some((cached, task)) = cache.as_ref()
                 && *cached == key
             {
@@ -134,10 +137,8 @@ impl App {
             }
         }
         let task = crate::tmt::active_task(self)
-            .or_else(|| if self.active.is_none() { crate::tmt::task_for_dir(&self.directory) } else { None })
-            .map(|t| t.to_json())
-            .unwrap_or(Value::Null);
-        *self.plugin_task.borrow_mut() = Some((key, task.clone()));
+            .or_else(|| if self.active.is_none() { crate::tmt::task_for_dir(&self.directory) } else { None });
+        *self.task_cache.borrow_mut() = Some((key, task.clone()));
         task
     }
 
@@ -162,7 +163,6 @@ impl App {
         let panel_fullscreen = self.panel_fullscreen();
         let theme = self.cfg.theme.clone().unwrap_or_else(|| crate::theme::DEFAULT.to_owned());
         let live = self.link().is_some();
-        let task = self.current_task();
         (
             &self.active,
             &panel_key,
@@ -173,7 +173,6 @@ impl App {
             self.pickers.catalog.models.len(),
             self.edit.text.len(),
             self.edit.focus,
-            &task,
             self.panel_width().to_bits(),
         )
             .hash(&mut h);
@@ -181,7 +180,6 @@ impl App {
         self.window_w.to_bits().hash(&mut h);
         let state = json!({
             "routed": self.active,
-            "task": task,
             "sessions": sessions,
             "models": models,
             "dark": dark,
@@ -277,34 +275,6 @@ impl App {
                 }
                 "focus" => self.edit.focused = true,
                 "mode" => self.composer_mode = s("mode").filter(|m| !m.is_empty()),
-                "pluginField" => {
-                    let text = s("text").unwrap_or_default();
-                    let focus = a.data.get("focus").and_then(Value::as_bool).unwrap_or(true);
-                    let sel_anchor = a.data.get("selAnchor").and_then(Value::as_u64);
-                    let sel_focus = a.data.get("selFocus").and_then(Value::as_u64);
-                    self.plugin_field = rune::TextEdit::new(&text);
-                    self.plugin_field.focused = focus;
-                    if let (Some(anchor), Some(focus)) = (sel_anchor, sel_focus) {
-                        let (anchor, focus) = (byte(&text, anchor as usize), byte(&text, focus as usize));
-                        self.plugin_field.set_selection(anchor, focus);
-                    } else {
-                        self.plugin_field.set_caret(text.len());
-                    }
-                }
-                "pluginFieldMode" => {
-                    self.plugin_field_normal = a.data.get("normal").and_then(Value::as_bool).unwrap_or(false);
-                }
-                "pluginFieldBlur" => {
-                    self.plugin_field.focused = false;
-                    self.plugin_field_normal = false;
-                }
-                "blurComposer" => self.edit.focused = false,
-                "reveal" => {
-                    if let (Some(scope), Some(key)) = (s("scope"), s("key")) {
-                        tx.scroll_into_view_in(scope, key);
-                    }
-                }
-                "refreshTask" => *self.plugin_task.borrow_mut() = None,
                 "send" => {
                     use session_view::composer::ComposerHost as _;
                     self.composer_send(tx);
@@ -335,21 +305,25 @@ impl App {
     }
 
     fn key_event_data(ev: &KeyEvent) -> Option<Data> {
-        let name = crate::plugins::nodes::key_name(ev)?;
+        let press = KeyPress::of(ev)?;
         Some(Data::from_json(&json!({
-            "key": name,
-            "shift": ev.mods.shift,
-            "ctrl": ev.mods.ctrl,
-            "alt": ev.mods.alt,
-            "meta": ev.mods.logo || ev.mods.cmd && !ev.mods.ctrl,
+            "key": press.key,
+            "shift": press.shift,
+            "ctrl": press.ctrl,
+            "alt": press.alt,
+            "meta": press.meta,
         })))
+    }
+
+    pub fn suggest_owns(&self, ev: &KeyEvent) -> bool {
+        self.suggest.state.is_open() && matches!(ev.key, Key::Escape | Key::Enter | Key::Up | Key::Down | Key::Tab)
     }
 
     pub fn plugin_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.plugins.any_keys() {
             return false;
         }
-        if self.suggest.state.is_open() && matches!(ev.key, Key::Escape | Key::Enter | Key::Up | Key::Down | Key::Tab) {
+        if self.suggest_owns(ev) {
             return false;
         }
         let Some(event) = Self::key_event_data(ev) else { return false };
@@ -362,23 +336,8 @@ impl App {
         handled
     }
 
-    pub fn plugin_panel_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if matches!(ev.key, Key::Modifier { .. }) || !self.plugins.any_panel_keys() {
-            return false;
-        }
-        let Some(key) = self.panel_key() else { return false };
-        let Some((plugin, _)) = key.split_once(':') else { return false };
-        let Some(event) = Self::key_event_data(ev) else { return false };
-        let handled = self.plugins.panel_key(plugin, event);
-        self.apply_plugin_actions(tx);
-        if handled {
-            tx.instant();
-        }
-        handled
-    }
-
-    pub fn panel_is_plugin(&self) -> bool {
-        matches!(self.panel, Some(Panel::Plugin(_, _)))
+    pub fn panel_owns_focus(&self) -> bool {
+        matches!(self.panel, Some(Panel::Plugin(_, _) | Panel::Review))
     }
 
     pub fn plugin_slash_commands(&self) -> Vec<BuiltinSlashCommand> {
@@ -422,6 +381,9 @@ pub fn panel_tabs(s: &App) -> Vec<(Panel, String)> {
             tabs.push((Panel::Plugin(pi as u16, si as u16), panel.title.clone()));
         }
     }
+    if s.review.enabled {
+        tabs.push((Panel::Review, "Task Review".to_owned()));
+    }
     tabs
 }
 
@@ -433,7 +395,7 @@ fn themed(script: &rune_psychoscript::Script, name: &str, dark: bool) -> El {
 pub fn plugin_panel(s: &App, pi: u16) -> El {
     match s.plugins.list.get(pi as usize) {
         Some(p) => {
-            let body = crate::plugins::nodes::with_field_snapshot(s.plugin_field.clone(), || themed(&p.script, "panel", s.dark_seen.get()));
+            let body = themed(&p.script, "panel", s.dark_seen.get());
             col().key(format!("plugin-panel-{}", p.id)).w_full().grow(1.0).min_h(0.0).child(body)
         }
         None => el(),
@@ -502,6 +464,10 @@ mod tests {
         dir
     }
 
+    fn topic(s: &App) -> Option<String> {
+        s.current_task().map(|t| t.topic)
+    }
+
     #[test]
     fn current_task_tracks_active_session_and_association_changes() {
         let root = temp_dir("bridge");
@@ -514,18 +480,18 @@ mod tests {
         s.sessions.push(session("ses_b", "B", &base.to_string_lossy(), 100));
         s.active = Some("ses_a".into());
 
-        assert_eq!(s.current_task()["topic"], Value::Null);
+        assert_eq!(topic(&s), None);
         s.tags.set_task("ses_a", Some(old.to_string_lossy().into_owned()));
-        assert_eq!(s.current_task()["topic"], "old");
+        assert_eq!(topic(&s).as_deref(), Some("old"));
         s.tags.set_task("ses_a", Some(new.to_string_lossy().into_owned()));
-        assert_eq!(s.current_task()["topic"], "new");
+        assert_eq!(topic(&s).as_deref(), Some("new"));
         s.tags.set_task("ses_b", Some(old.to_string_lossy().into_owned()));
         s.active = Some("ses_b".into());
-        assert_eq!(s.current_task()["topic"], "old");
+        assert_eq!(topic(&s).as_deref(), Some("old"));
         s.tags.set_task("ses_b", None);
-        assert_eq!(s.current_task(), Value::Null);
+        assert_eq!(topic(&s), None);
         s.tags.set_task("ses_b", Some(root.join("missing").to_string_lossy().into_owned()));
-        assert_eq!(s.current_task(), Value::Null);
+        assert_eq!(topic(&s), None);
         let _ = fs::remove_dir_all(&root);
     }
 
