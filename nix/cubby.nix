@@ -5,6 +5,8 @@
 , linkFarm
 , pkg-config
 , patchelf
+, makeDesktopItem
+, desktopToDarwinBundle
 , zstd
 , kache
 , wayland
@@ -109,12 +111,29 @@ let
     vendor = cargoVendorDir;
     ghostty = libghostty-vt.dev;
   };
+
+  desktopItem = makeDesktopItem {
+    name = "cubby";
+    desktopName = "Cubby";
+    comment = "Desktop client for opencode";
+    exec = "cubby";
+    icon = "cubby";
+    categories = [ "Development" ];
+    terminal = false;
+    startupNotify = true;
+    startupWMClass = "cubby";
+  };
 in
 craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts;
   env = commonArgs.env // { CUBBY_GIT_HASH = gitHash; };
   disallowedReferences = [ cargoVendorDir ];
-  postInstall = lib.optionalString (compilerCacheDir != null) ''
+  nativeBuildInputs = commonArgs.nativeBuildInputs
+    ++ lib.optionals stdenv.hostPlatform.isDarwin [ desktopToDarwinBundle ];
+  postInstall = ''
+    install -Dm644 ${desktopItem}/share/applications/cubby.desktop $out/share/applications/cubby.desktop
+    install -Dm644 assets/icon/icon.png $out/share/icons/hicolor/1024x1024/apps/cubby.png
+  '' + lib.optionalString (compilerCacheDir != null) ''
     sed -i 's!/kache/cc-root/[a-z0-9]\{32\}-!/kache/cc-root/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-!g' $out/bin/cubby
   '';
   postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
