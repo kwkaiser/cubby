@@ -28,6 +28,7 @@ session-view = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6
 hex-client = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 net-trust = { git = "https://github.com/anomalyco/opencode", rev = "09fb927b6d2ec0baf56c7049d5c442efc4db52d8" }
 base64 = "0.23"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 toml = "0.9"

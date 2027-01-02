@@ -887,6 +887,7 @@ dependencies = [
  "hex-client",
  "http-body",
  "http-body-util",
+ "libc",
  "net-trust",
  "opencode-feature-composer-input",
  "opencode-feature-connect",

@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,10 @@ struct LocalServer {
     password: String,
     #[serde(default)]
     hostname: String,
+    #[serde(default)]
+    bin: String,
+    #[serde(default)]
+    build: String,
 }
 
 pub fn ensure(cfg: &Config, paired: Option<&crate::remote::Paired>) -> Result<Server, String> {
@@ -92,8 +96,16 @@ fn local(dir: &Path, bin: &str, managed: impl Fn() -> Option<Server>, may_start:
         Ok(file) => file,
         Err(e) => return (Err(format!("couldn't lock {}: {e}", dir.display())), false),
     };
-    if let Some(server) = managed().or_else(|| existing(dir)) {
+    if let Some(server) = managed() {
         return (Ok(server), false);
+    }
+    if let Some(local) = recorded(dir)
+        && let Some(server) = probe(&local)
+    {
+        if !outdated(&local, bin, dir) {
+            return (Ok(server), false);
+        }
+        stop(&local);
     }
     if !may_start {
         return (Err("The opencode server keeps stopping. Restart cubby to try again.".into()), false);
@@ -182,9 +194,104 @@ fn managed() -> Option<Server> {
     answers(&server).then_some(server)
 }
 
-fn existing(dir: &Path) -> Option<Server> {
+fn recorded(dir: &Path) -> Option<LocalServer> {
     let local = load(&dir.join(STATE_FILE))?;
-    (local.hostname == LISTEN_HOST).then(|| probe(&local)).flatten()
+    (local.hostname == LISTEN_HOST).then_some(local)
+}
+
+fn resolve_bin(bin: &str, dir: &Path) -> Option<PathBuf> {
+    let path = Path::new(bin);
+    let candidate = if path.is_absolute() || path.components().count() > 1 {
+        if path.is_absolute() { path.to_path_buf() } else { dir.join(path) }
+    } else {
+        let paths = std::env::var_os("PATH")?;
+        let names: Vec<String> = if cfg!(windows) { vec![bin.to_owned(), format!("{bin}.exe")] } else { vec![bin.to_owned()] };
+        std::env::split_paths(&paths)
+            .flat_map(|entry| names.iter().map(move |name| entry.join(name)))
+            .find(|path| path.is_file())?
+    };
+    std::fs::canonicalize(&candidate).ok().or(Some(candidate))
+}
+
+fn build_id(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = String::new();
+    Some(format!("{}:{}:{}:{}", modified.as_secs(), modified.subsec_nanos(), meta.len(), identity))
+}
+
+fn build_of(bin: &str, dir: &Path) -> Option<(String, String)> {
+    let path = resolve_bin(bin, dir)?;
+    let build = build_id(&path)?;
+    Some((path.to_string_lossy().into_owned(), build))
+}
+
+fn outdated(local: &LocalServer, bin: &str, dir: &Path) -> bool {
+    let Some((path, build)) = build_of(bin, dir) else { return false };
+    local.bin != path || local.build != build
+}
+
+fn info(server: &Server) -> Option<ServerInfo> {
+    let info = block_on_fast(server.get("/api/info")).ok()?;
+    ServerInfo::from_json(crate::ui::data(&info))
+}
+
+fn stop(local: &LocalServer) -> bool {
+    let Some(server) = probe(local) else { return true };
+    let Some(pid) = info(&server).and_then(|info| info.pid).filter(|pid| *pid > 0) else { return false };
+    terminate(pid, false);
+    if wait_gone(&server, pid, Duration::from_secs(5)) {
+        return true;
+    }
+    terminate(pid, true);
+    wait_gone(&server, pid, Duration::from_secs(2))
+}
+
+fn wait_gone(server: &Server, pid: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !process_alive(pid) || !present(server) {
+            return true;
+        }
+        std::thread::sleep(POLL);
+    }
+    !process_alive(pid) || !present(server)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u64) -> bool {
+    let pid = pid as libc::pid_t;
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u64) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn terminate(pid: u64, force: bool) {
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let pid = pid as libc::pid_t;
+    if unsafe { libc::kill(-pid, signal) } != 0 {
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+#[cfg(windows)]
+fn terminate(pid: u64, force: bool) {
+    let mut command = Command::new("taskkill");
+    command.args(["/PID", &pid.to_string(), "/T"]);
+    if force {
+        command.arg("/F");
+    }
+    let _ = command.status();
 }
 
 fn parse_startup(line: &str, url: &mut Option<String>, password: &mut Option<String>) {
@@ -244,7 +351,8 @@ fn spawn(bin: &str, dir: &Path) -> Result<(LocalServer, Child), String> {
             return Err(format!("`{bin} serve` did not report its address within {}s", BOOT_TIMEOUT.as_secs()));
         }
     };
-    Ok((LocalServer { url, password, hostname: LISTEN_HOST.to_owned() }, child))
+    let (bin_path, build) = build_of(bin, dir).unwrap_or_default();
+    Ok((LocalServer { url, password, hostname: LISTEN_HOST.to_owned(), bin: bin_path, build }, child))
 }
 
 #[cfg(test)]
@@ -275,12 +383,20 @@ mod tests {
     fn local_server_state_round_trips() {
         let dir = std::env::temp_dir().join(format!("cubby-service-test-{}", std::process::id()));
         let path = dir.join("opencode.toml");
-        let local = LocalServer { url: "http://127.0.0.1:4096".into(), password: "pw".into(), hostname: LISTEN_HOST.into() };
+        let local = LocalServer {
+            url: "http://127.0.0.1:4096".into(),
+            password: "pw".into(),
+            hostname: LISTEN_HOST.into(),
+            bin: "/bin/opencode".into(),
+            build: "1:2:3:4".into(),
+        };
         save_at(&path, &local).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.url, local.url);
         assert_eq!(loaded.password, local.password);
         assert_eq!(loaded.hostname, LISTEN_HOST);
+        assert_eq!(loaded.bin, local.bin);
+        assert_eq!(loaded.build, local.build);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -313,7 +429,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("cubby-service-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let url = serve("200 OK", r#"{"version":"2.6.7","pid":1}"#);
+            let url = serve("200 OK", r#"{"version":"2.6.7"}"#);
             let bin = dir.join("opencode");
             let script = format!(
                 "#!/bin/sh\npwd >> starts\nprintf '%s\\n' \"$@\" >> args\nsleep 0.2\necho 'server listening on {url}'\necho 'server password pw'\n"
@@ -332,7 +448,17 @@ mod tests {
         }
 
         fn record(&self, url: &str) {
-            save_at(&self.dir.join(STATE_FILE), &LocalServer { url: url.into(), password: "pw".into(), hostname: LISTEN_HOST.into() }).unwrap();
+            save_at(
+                &self.dir.join(STATE_FILE),
+                &LocalServer {
+                    url: url.into(),
+                    password: "pw".into(),
+                    hostname: LISTEN_HOST.into(),
+                    bin: String::new(),
+                    build: String::new(),
+                },
+            )
+            .unwrap();
         }
 
         fn record_legacy(&self, url: &str) {
@@ -341,8 +467,9 @@ mod tests {
         }
     }
 
-    fn serve(status: &'static str, body: &'static str) -> String {
+    fn serve(status: &'static str, body: impl Into<String> + Send + 'static) -> String {
         use std::io::{Read, Write};
+        let body = body.into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -398,6 +525,50 @@ mod tests {
         let (server, started) = local(&f.dir, &f.bin, || None, true);
         assert_eq!(server.unwrap().base, f.url);
         assert!(started);
+    }
+
+    #[test]
+    fn recorded_server_without_a_build_is_restarted() {
+        let f = Fixture::new("no-build");
+        let url = serve("200 OK", r#"{"version":"2.6.7"}"#);
+        f.record(&url);
+        let (server, started) = local(&f.dir, &f.bin, || None, true);
+        assert_eq!(server.unwrap().base, f.url);
+        assert!(started);
+        assert_eq!(f.starts().len(), 1);
+    }
+
+    #[test]
+    fn outdated_recorded_server_is_restarted() {
+        let f = Fixture::new("outdated");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = alive.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let url = serve("200 OK", format!(r#"{{"version":"2.6.7","pid":{pid}}}"#));
+        save_at(
+            &f.dir.join(STATE_FILE),
+            &LocalServer {
+                url,
+                password: "pw".into(),
+                hostname: LISTEN_HOST.into(),
+                bin: "old".into(),
+                build: "old".into(),
+            },
+        )
+        .unwrap();
+        let (server, started) = local(&f.dir, &f.bin, || None, true);
+        assert_eq!(server.unwrap().base, f.url);
+        assert!(started);
+        assert_eq!(f.starts().len(), 1);
+        assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+        let saved = load(&f.dir.join(STATE_FILE)).unwrap();
+        assert_eq!(saved.bin, std::fs::canonicalize(&f.bin).unwrap().to_string_lossy());
+        assert!(!saved.build.is_empty());
     }
 
     #[test]
