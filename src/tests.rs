@@ -220,3 +220,32 @@ fn focused_review_field_and_pickers_own_escape_before_panel_close() {
     s.open_tag_picker("", &mut tx);
     assert!(!on_key_capture(&mut s, &escape(), &mut tx));
 }
+
+#[test]
+fn terminal_area_follows_window_width_with_panel_open() {
+    let mut s = app();
+    s.sessions.push(session("ses_a", "A", "/tmp", 100));
+    s.active = Some("ses_a".into());
+    s.sidebar_open = false;
+    s.panel = Some(Panel::Steps);
+    let wk = opencode_feature_terminal_surface::terminal_workspace_key_for_session(&s, "ses_a");
+    let id = opencode_feature_terminal_surface::new_terminal_in(&mut s, &wk, opencode_feature_terminal_surface::calls::After::Nothing).expect("fixture terminal");
+    s.terms.shown.insert("ses_a".into(), id);
+    let mut rt = rune::Runtime::new(s, view::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    let body_w = |rt: &rune::Runtime<App>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("body")).expect("body").rect[2];
+    let settle = |rt: &mut rune::Runtime<App>| {
+        for _ in 0..120 {
+            rt.frame(1.0 / 120.0);
+        }
+    };
+    settle(&mut rt);
+    assert!((rt.state.terms.area.get().0 - body_w(&rt)).abs() < 0.5);
+    rt.set_viewport((800.0, 800.0), 1.0);
+    settle(&mut rt);
+    assert!((rt.state.terms.area.get().0 - body_w(&rt)).abs() < 0.5);
+    rt.set_viewport((1200.0, 800.0), 1.0);
+    settle(&mut rt);
+    assert!((rt.state.terms.area.get().0 - body_w(&rt)).abs() < 0.5);
+    let grid = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("terminal-rows")).expect("terminal grid");
+    assert!(grid.rect[2] > 500.0, "{:?}", grid.rect);
+}

@@ -514,6 +514,8 @@ fn panel_toggle(s: &App, p: &Pal, panel: Panel, label: &'static str) -> El {
 }
 
 fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
+    let area = cx.layout_with("main-body", |r| (r[2], r[3])).unwrap_or(s.terms.area.get());
+    s.terms.area.set(area);
     if let Some((sid, id)) = crate::term::shown(s) {
         return col()
             .key("body")
@@ -521,7 +523,6 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
             .shrink()
             .min_w(0.0)
             .min_h(0.0)
-            .on_layout(|s: &mut App, r: [f32; 4]| s.terms.area = (r[2], r[3]))
             .child(crate::term::surface(s, p, cx, sid, id));
     }
     session_view::style::set_content_w(s.content_width());
@@ -538,7 +539,6 @@ fn body(s: &App, p: &Pal, cx: &Cx<App>, rm: bool) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            s.terms.area = (r[2], r[3]);
             let width = (r[2] - session_view::style::sides()).max(0.0);
             if (s.session_content_w - width).abs() > 0.5 {
                 s.session_content_w = width;

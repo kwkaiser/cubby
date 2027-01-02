@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use opencode_feature_terminal_surface as ts;
@@ -24,7 +25,7 @@ pub struct Terminals {
     pub queued: Option<Goto>,
     pub naming: std::collections::HashMap<String, (u8, Vec<String>)>,
     pub creating: Option<(Goto, Receiver<Result<SessionInfo, String>>)>,
-    pub area: (f32, f32),
+    pub area: Cell<(f32, f32)>,
     replies: (Sender<TerminalReply>, Receiver<TerminalReply>),
 }
 
@@ -37,7 +38,7 @@ impl Default for Terminals {
             queued: None,
             naming: Default::default(),
             creating: None,
-            area: (900.0, 700.0),
+            area: Cell::new((900.0, 700.0)),
             replies: channel(),
         }
     }
@@ -293,7 +294,7 @@ pub fn surface(s: &App, p: &Pal, cx: &Cx<App>, sid: &str, id: &str) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(ts::surface(s, p, sid, id, s.terms.area, scale, true))
+        .child(ts::surface(s, p, sid, id, s.terms.area.get(), scale, true))
 }
 
 impl opencode_kernel::AppOverlays for App {}
@@ -324,7 +325,7 @@ impl TerminalSurfaceHost for App {
         self.dark
     }
     fn terminal_pane_estimate(&self, _session_id: Option<&str>) -> (f32, f32) {
-        self.terms.area
+        self.terms.area.get()
     }
     fn focus_side_pane(&mut self, _tab: Option<(&str, &str)>) {
         self.edit.focused = false;
