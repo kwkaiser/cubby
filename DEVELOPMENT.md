@@ -37,6 +37,9 @@ as OpenCode's own terminal tabs.
 - **Reuse opencode, don't reimplement.** Depend on OpenCode Desktop's crates and follow their
   patterns. Code here is mostly the glue those crates expect a host to provide, plus cubby-only
   features. When opencode moves, bump the pinned revision and fix the glue.
+- **Stay close to stock OpenCode.** Don't deviate far from upstream's API or behavior. The patches
+  in `nix/` are only for small, additive gaps that stock OpenCode can't express; never move core
+  functionality into them. Prefer stock config, plugins or client-side behavior first.
 - **Stay close to the Rune team.** Plugin UI goes through `rune-psychoscript`, as in OpenCode
   Desktop, rather than a separate scripting layer of our own.
 - **Plaintext config and state.** TOML files, not sqlite.
@@ -91,8 +94,9 @@ they can be compared with upstream; cubby's own plugin host script is TypeScript
 
 The opencode server built by cubby's flake also patches the server's system prompts
 (`nix/cubby-prompts.patch`, applied in `nix/opencode.nix`) so the agent is told it is running in
-Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Refresh the
-patch when bumping the pinned revision.
+Cubby, a soft fork of OpenCode with small changes that relies on the OpenCode API. Keep these
+patches minimal and additive; they are for narrow gaps in stock OpenCode, not core behavior, and
+should stay easy to refresh when bumping the pinned revision.
 
 `nix/cubby-default-model.patch`, applied after it, adds `experimental.cubby_default_model` to
 OpenCode's config and to `PATCH /api/experimental/config`, and makes the `session.create` tool use
@@ -346,8 +350,12 @@ names one that answers; it never starts, upgrades or stops that service. Otherwi
 server, recorded in `~/.local/state/cubby/opencode.toml`, or starts
 `<opencode> serve --hostname 0.0.0.0 --port 0` and saves the loopback address and password there. A lock
 file keeps two cubby launches from both starting one. The server runs from cubby's state directory
-and outlives cubby. If the server in use disappears, cubby waits ten seconds for it or the managed
-service to return, then falls back the same way, starting at most three servers in ten minutes.
+and outlives cubby. Cubby also records the executable and build fingerprint of the server it
+started; if the configured executable has changed since then (for example after upgrading
+OpenCode), it stops that server and starts a new one. It never stops the managed service or a
+server configured with `server`. If the server in use disappears, cubby waits ten seconds for it
+or the managed service to return, then falls back the same way, starting at most three servers in
+ten minutes.
 On Apple silicon the home-manager module sets `opencode` to a build of the revision cubby's crates
 are pinned to, so no separate OpenCode install is needed; other systems use `opencode` on `PATH`
 until their hash is added to `nodeModulesHashes` in `flake.nix`. Set `server` (and `password` when needed) to connect to an
