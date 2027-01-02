@@ -134,6 +134,7 @@ impl App {
     }
 
     pub fn open_servers(&mut self, tx: &mut Tx) {
+        self.modal_vim.remove("pair-link");
         self.nav = None;
         self.pair = None;
         let mut edit = TextEdit::new("");

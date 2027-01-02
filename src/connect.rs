@@ -39,6 +39,7 @@ impl App {
             self.warn("Providers need a live opencode server", "");
             return;
         }
+        self.modal_vim.retain(|k, _| !k.starts_with("connect-") && !k.starts_with("account-rename-"));
         self.nav = None;
         let dir = Some(ConnectHost::active_directory(self));
         connect::sync_catalogs(self, dir);

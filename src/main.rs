@@ -118,6 +118,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= session_view::poll(s, now, tx);
     changed |= opencode_pickers::hover::poll(s, now, tx);
     changed |= toasts::poll(s, now, tx);
+    vim::prune(s);
     changed
 }
 
@@ -130,6 +131,11 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.voice_call.setup_open() || s.settings.page_open() {
         return false;
+    }
+    if let Some(focused) = tx.focused().map(str::to_owned)
+        && vim::modal_key(s, &focused, ev, tx)
+    {
+        return true;
     }
     if search::capture(s, ev, tx) {
         return true;

@@ -186,6 +186,13 @@ pub struct Picker {
 }
 
 impl Picker {
+    pub fn query_changed(&mut self) {
+        if self.list.typed() {
+            self.armed = None;
+            self.error = None;
+        }
+    }
+
     fn mark(&mut self, tag: &str, on: bool) {
         self.marked.retain(|t| t != tag);
         if on {
@@ -224,6 +231,7 @@ impl App {
     }
 
     pub fn open_tag_picker(&mut self, start: &str, tx: &mut Tx) {
+        self.modal_vim.remove("tags-query");
         let target = self.tag_target();
         let rows = self.picker_rows(target.as_deref());
         let marked: Vec<String> = match &target {
@@ -308,10 +316,7 @@ impl App {
 
     pub fn tag_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(p) = &mut self.tag_picker else { return false };
-        if p.list.typed() {
-            p.armed = None;
-            p.error = None;
-        }
+        p.query_changed();
         if p.list.key(&self.keys, ev) {
             p.armed = None;
             tx.instant();

@@ -81,6 +81,7 @@ impl App {
         if !matches!(self.providers.connect.modal, opencode_feature_connect::Modal::Closed) {
             return;
         }
+        self.modal_vim.remove("mcp-search");
         self.nav = None;
         let dir = App::active_directory(self);
         opencode_feature_connect::sync_catalogs(self, Some(dir.clone()));

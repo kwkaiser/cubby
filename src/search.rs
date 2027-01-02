@@ -98,7 +98,7 @@ struct MatchesCache {
 
 pub struct SessionSearch {
     open: bool,
-    edit: TextEdit,
+    pub(crate) edit: TextEdit,
     active: usize,
     seen: String,
     back: Option<String>,
@@ -135,6 +135,13 @@ impl Default for SessionSearch {
 impl SessionSearch {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn query_changed(&mut self) {
+        if self.edit.text != self.seen {
+            self.seen = self.edit.text.clone();
+            self.active = 0;
+        }
     }
 
     fn loading(&self) -> bool {
@@ -477,6 +484,7 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     if s.find.is_open() {
         crate::find::close(s, tx);
     }
+    s.modal_vim.remove("session-search-query");
     s.search.back = s.nav.take();
     s.search.open = true;
     s.search.edit = TextEdit::new("");
@@ -534,10 +542,7 @@ pub fn capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. }) {
         return false;
     }
-    if s.search.edit.text != s.search.seen {
-        s.search.seen = s.search.edit.text.clone();
-        s.search.active = 0;
-    }
+    s.search.query_changed();
     if s.keys.hit(Scope::Dialog, "close", ev) {
         close(s, tx);
         return true;

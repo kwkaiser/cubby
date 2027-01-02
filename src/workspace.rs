@@ -259,6 +259,7 @@ impl App {
     }
 
     pub fn open_directory_prompt(&mut self, tx: &mut Tx) {
+        self.modal_vim.remove("dir-path");
         let start = format!("{}/", crate::app::short_dir(&self.directory).trim_end_matches('/'));
         let mut edit = TextEdit::new(&start);
         edit.focused = true;

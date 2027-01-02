@@ -1,5 +1,7 @@
 mod motions;
 
+use std::collections::{HashMap, HashSet};
+
 use rune::{KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 
@@ -101,6 +103,11 @@ fn byte_at(text: &str, chars: usize) -> usize {
 impl Vim {
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    fn starting(start_in_normal: bool) -> Self {
+        let mode = if start_in_normal { Mode::Normal } else { Mode::Insert };
+        Vim { mode, ..Vim::default() }
     }
 
     pub fn editing(text: &str) -> Self {
@@ -525,6 +532,228 @@ impl Composer {
 
     fn badge(&self) -> Option<String> {
         (self.vim.mode != Mode::Insert || self.show_insert).then(|| self.vim.mode.label().to_owned())
+    }
+}
+
+fn options(cfg: &crate::config::Config) -> Options {
+    serde_json::from_value(cfg.plugins.get("vim").cloned().unwrap_or(Value::Null)).unwrap_or_default()
+}
+
+fn modal_vim<'a>(map: &'a mut HashMap<String, Vim>, key: &str, start_in_normal: bool) -> &'a mut Vim {
+    map.entry(key.to_owned()).or_insert_with(|| Vim::starting(start_in_normal))
+}
+
+fn modal_press(vim: &mut Vim, edit: &mut TextEdit, press: &KeyPress, tx: &mut Tx) -> bool {
+    let inserting = vim.mode == Mode::Insert;
+    let redo = !inserting && press.ctrl && press.key == "r";
+    let key = if inserting && press.ctrl && press.key == "[" { "Escape" } else { press.key.as_str() };
+    if !inserting && (press.meta || press.ctrl) && !redo {
+        return false;
+    }
+    match vim.key(edit, key, redo) {
+        Outcome::Handled => {
+            tx.instant();
+            true
+        }
+        Outcome::Ignored | Outcome::Commit | Outcome::Cancel => false,
+    }
+}
+
+pub fn modal_key(s: &mut App, focused: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.composer_vim.is_none() {
+        return false;
+    }
+    let Some(press) = KeyPress::of(ev) else { return false };
+    let start_normal = options(&s.cfg).start_in_normal;
+    match focused {
+        "dir-path" => {
+            let Some(prompt) = &mut s.dir_prompt else { return false };
+            let vim = modal_vim(&mut s.modal_vim, "dir-path", start_normal);
+            modal_press(vim, &mut prompt.edit, &press, tx)
+        }
+        "picker-search" => {
+            if s.pickers.open().is_none() {
+                return false;
+            }
+            let before = s.pickers.search.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "picker-search", start_normal);
+                let edit: &mut TextEdit = &mut s.pickers.search;
+                modal_press(vim, edit, &press, tx)
+            };
+            if consumed && s.pickers.search.text != before {
+                s.pickers.query_changed();
+            }
+            consumed
+        }
+        "q-input" => {
+            let Some(form) = session_view::dock::question::asking(s) else { return false };
+            let Some(field) = s.dock.focused_field(&form.id, &form.fields) else { return false };
+            let key = format!("{}/{}", form.id, field);
+            if !s.dock.typed.contains_key(&key) {
+                return false;
+            }
+            let state_key = format!("q-input:{key}");
+            let before = s.dock.typed.get(&key).map(|e| e.text.clone()).unwrap_or_default();
+            let consumed = {
+                let edit = s.dock.typed.get_mut(&key).expect("question input");
+                let vim = modal_vim(&mut s.modal_vim, &state_key, start_normal);
+                modal_press(vim, edit, &press, tx)
+            };
+            if consumed && s.dock.typed.get(&key).is_some_and(|e| e.text != before) {
+                let text = s.dock.typed.get(&key).map(|e| e.text.clone()).unwrap_or_default();
+                if !s.dock.custom_on(&key) && !text.is_empty() {
+                    let taken = s.dock.typed.get_mut(&key).map(std::mem::take).unwrap_or_default();
+                    session_view::dock::question::type_text(s, &text);
+                    if let Some(slot) = s.dock.typed.get_mut(&key) {
+                        *slot = taken;
+                    }
+                }
+            }
+            consumed
+        }
+        "tags-query" => {
+            let Some(p) = &mut s.tag_picker else { return false };
+            let before = p.list.edit.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "tags-query", start_normal);
+                modal_press(vim, &mut p.list.edit, &press, tx)
+            };
+            if consumed && p.list.edit.text != before {
+                p.query_changed();
+            }
+            consumed
+        }
+        "task-query" => {
+            let Some(p) = &mut s.task_picker else { return false };
+            let before = p.list.edit.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "task-query", start_normal);
+                modal_press(vim, &mut p.list.edit, &press, tx)
+            };
+            if consumed && p.list.edit.text != before {
+                p.query_changed();
+            }
+            consumed
+        }
+        "session-search-query" => {
+            if !s.search.is_open() {
+                return false;
+            }
+            let before = s.search.edit.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "session-search-query", start_normal);
+                modal_press(vim, &mut s.search.edit, &press, tx)
+            };
+            if consumed && s.search.edit.text != before {
+                s.search.query_changed();
+            }
+            consumed
+        }
+        "filter-query" => {
+            let Some(f) = &mut s.filter_ui else { return false };
+            let before = f.edit.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "filter-query", start_normal);
+                modal_press(vim, &mut f.edit, &press, tx)
+            };
+            if consumed && f.edit.text != before {
+                f.typed();
+            }
+            consumed
+        }
+        "rename-field" => {
+            let Some(r) = &mut s.rename else { return false };
+            let vim = modal_vim(&mut s.modal_vim, "rename-field", start_normal);
+            modal_press(vim, &mut r.edit, &press, tx)
+        }
+        "pair-link" => {
+            let Some(d) = &mut s.servers_dialog else { return false };
+            let vim = modal_vim(&mut s.modal_vim, "pair-link", start_normal);
+            modal_press(vim, &mut d.edit, &press, tx)
+        }
+        "mcp-search" => {
+            let Some(open) = &mut s.mcp.mcp.open else { return false };
+            let before = open.search.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "mcp-search", start_normal);
+                modal_press(vim, &mut open.search, &press, tx)
+            };
+            if consumed && open.search.text != before {
+                open.active = None;
+            }
+            consumed
+        }
+        "connect-models-search" => {
+            let Some(open) = s.providers.connect.dialog_mut() else { return false };
+            let before = open.search.text.clone();
+            let consumed = {
+                let vim = modal_vim(&mut s.modal_vim, "connect-models-search", start_normal);
+                modal_press(vim, &mut open.search, &press, tx)
+            };
+            if consumed && open.search.text != before {
+                open.active = None;
+            }
+            consumed
+        }
+        "connect-entry" | "connect-redirect" => {
+            let Some(open) = s.providers.connect.dialog_mut() else { return false };
+            let vim = modal_vim(&mut s.modal_vim, focused, start_normal);
+            modal_press(vim, &mut open.entry, &press, tx)
+        }
+        "connect-field" => {
+            let Some(open) = s.providers.connect.dialog_mut() else { return false };
+            let vim = modal_vim(&mut s.modal_vim, "connect-field", start_normal);
+            modal_press(vim, &mut open.field, &press, tx)
+        }
+        key if key.starts_with("account-rename-") => {
+            let Some(open) = s.providers.connect.dialog_mut() else { return false };
+            let vim = modal_vim(&mut s.modal_vim, key, start_normal);
+            modal_press(vim, &mut open.rename, &press, tx)
+        }
+        _ => false,
+    }
+}
+
+pub fn prune(s: &mut App) {
+    if s.dir_prompt.is_none() {
+        s.modal_vim.remove("dir-path");
+    }
+    if s.rename.is_none() {
+        s.modal_vim.remove("rename-field");
+    }
+    if s.servers_dialog.is_none() {
+        s.modal_vim.remove("pair-link");
+    }
+    if s.tag_picker.is_none() {
+        s.modal_vim.remove("tags-query");
+    }
+    if s.task_picker.is_none() {
+        s.modal_vim.remove("task-query");
+    }
+    if !s.search.is_open() {
+        s.modal_vim.remove("session-search-query");
+    }
+    if s.filter_ui.is_none() {
+        s.modal_vim.remove("filter-query");
+    }
+    if s.pickers.open().is_none() {
+        s.modal_vim.remove("picker-search");
+    }
+    if s.mcp.mcp.open.is_none() {
+        s.modal_vim.remove("mcp-search");
+    }
+    if s.providers.connect.dialog().is_none() {
+        for key in ["connect-models-search", "connect-entry", "connect-redirect", "connect-field"] {
+            s.modal_vim.remove(key);
+        }
+        s.modal_vim.retain(|k, _| !k.starts_with("account-rename-"));
+    }
+    if let Some(form) = session_view::dock::question::asking(s) {
+        let live: HashSet<String> = form.fields.iter().map(|f| format!("q-input:{}/{}", form.id, f.key)).collect();
+        s.modal_vim.retain(|k, _| !k.starts_with("q-input:") || live.contains(k));
+    } else {
+        s.modal_vim.retain(|k, _| !k.starts_with("q-input:"));
     }
 }
 

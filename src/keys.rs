@@ -84,6 +84,7 @@ impl App {
     }
 
     pub fn open_rename(&mut self, tx: &mut Tx) {
+        self.modal_vim.remove("rename-field");
         self.nav = None;
         match self.rename_target() {
             Some((target, current)) => {

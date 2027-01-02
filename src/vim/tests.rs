@@ -133,3 +133,66 @@ fn composer_leaves_shortcuts_alone_in_normal_mode() {
     assert!(s.vim_key(&KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE }, &mut tx));
     assert_eq!(s.edit.text, "bc");
 }
+
+#[test]
+fn modal_vim_edits_the_directory_prompt() {
+    let mut s = app();
+    s.start_vim();
+    let mut tx = Tx::default();
+    s.open_directory_prompt(&mut tx);
+    let edit = &mut s.dir_prompt.as_mut().expect("directory prompt").edit;
+    *edit = TextEdit::new("notes");
+    edit.focused = true;
+    edit.set_caret(edit.text.len());
+    assert!(modal_key(&mut s, "dir-path", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.modal_vim["dir-path"].mode(), Mode::Normal);
+    assert!(modal_key(&mut s, "dir-path", &KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.dir_prompt.as_ref().expect("directory prompt").edit.text, "note");
+    assert!(!modal_key(&mut s, "dir-path", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+    assert!(modal_key(&mut s, "dir-path", &KeyEvent { key: Key::Text("i".into()), mods: Mods::NONE }, &mut tx));
+    assert!(!modal_key(&mut s, "dir-path", &KeyEvent { key: Key::Text("s".into()), mods: Mods::NONE }, &mut tx));
+}
+
+#[test]
+fn modal_vim_edits_the_model_picker_search() {
+    use opencode_pickers::{Kind, PickerHost as _};
+    let mut s = app();
+    s.start_vim();
+    let mut tx = Tx::default();
+    s.open_picker(Kind::Model);
+    *s.pickers.search = TextEdit::new("claude");
+    s.pickers.search.focused = true;
+    assert!(modal_key(&mut s, "picker-search", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.modal_vim["picker-search"].mode(), Mode::Normal);
+    assert!(modal_key(&mut s, "picker-search", &KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.pickers.search.text, "claud");
+    assert!(!modal_key(&mut s, "picker-search", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+}
+
+#[test]
+fn modal_vim_edits_the_question_custom_answer() {
+    use opencode_kit::model::parse_form;
+    let mut s = app();
+    s.start_vim();
+    s.sessions.push(crate::testing::session("ses_a", "A", "/tmp", 100));
+    s.active = Some("ses_a".into());
+    s.pending.push(parse_form(&serde_json::json!({
+        "id": "frm_1",
+        "sessionID": "ses_a",
+        "fields": [{
+            "key": "pick",
+            "type": "text",
+            "title": "Pick one",
+            "custom": true,
+            "options": [{"value": "a", "label": "A"}]
+        }]
+    })).expect("form"));
+    let mut tx = Tx::default();
+    session_view::dock::question::type_text(&mut s, "mine");
+    assert!(modal_key(&mut s, "q-input", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.modal_vim["q-input:frm_1/pick"].mode(), Mode::Normal);
+    assert!(modal_key(&mut s, "q-input", &KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE }, &mut tx));
+    assert_eq!(s.dock.typed["frm_1/pick"].text, "min");
+    assert!(s.dock.custom_on("frm_1/pick"));
+    assert!(!modal_key(&mut s, "q-input", &KeyEvent { key: Key::Escape, mods: Mods::NONE }, &mut tx));
+}

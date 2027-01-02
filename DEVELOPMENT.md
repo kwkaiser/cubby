@@ -186,9 +186,10 @@ so with `partial`. They replace upstream's `search` and `read` when its `sqlite_
   Removing or deleting takes two presses; after the first, the session's row shows what the
   second will do and its key.
 - **Plugins**: OpenCode's plugin contract, with a small cubby extension for composer keys.
-- **Vim mode** (`src/vim.rs`): one native engine drives the composer and review comments. Options
-  (`showInsert`, `startInNormal`) stay under the `vim` plugin id, and listing `vim` in
-  `disabled_plugins`, or a user plugin with the id `vim`, turns it off in the composer.
+- **Vim mode** (`src/vim.rs`): one native engine drives the composer, review comments, question
+  answers and modal text fields. Options (`showInsert`, `startInNormal`) stay under the `vim`
+  plugin id, and listing `vim` in `disabled_plugins`, or a user plugin with the id `vim`, turns it
+  off in the composer, question answers and modal fields.
 - **Task Review** (`src/review/`): a native panel that reviews changes across every git
   worktree in the active session's associated or containing tmt task (working tree or branch vs
   the default branch), with

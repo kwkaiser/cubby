@@ -23,6 +23,7 @@ impl App {
         }
         let mut list = FuzzyList::new("");
         list.set_rows(rows, String::clone);
+        self.modal_vim.remove("filter-query");
         self.filter_ui = Some(list);
         self.sidebar_open = true;
         self.nav = None;

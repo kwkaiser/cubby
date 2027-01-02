@@ -304,4 +304,7 @@ impl PickerHost for App {
     fn picker_model_action(&mut self, _action: opencode_pickers::ModelAction, tx: &mut Tx) {
         self.open_connect(None, tx);
     }
+    fn picker_model_opening(&mut self, _tx: &mut Tx) {
+        self.modal_vim.remove("picker-search");
+    }
 }

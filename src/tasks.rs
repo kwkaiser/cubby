@@ -14,6 +14,14 @@ pub struct TaskPicker {
     back: Option<String>,
 }
 
+impl TaskPicker {
+    pub fn query_changed(&mut self) {
+        if self.list.typed() {
+            self.error = None;
+        }
+    }
+}
+
 fn search_text(task: &TaskContext) -> String {
     format!("{} {} {}", task.topic, task.base, task.branch)
 }
@@ -27,6 +35,7 @@ impl App {
     }
 
     pub fn open_task_picker(&mut self, tx: &mut Tx) {
+        self.modal_vim.remove("task-query");
         let target = self.task_target();
         let current = target.as_deref().and_then(|id| self.tags.task(id)).map(str::to_owned);
         let rows = crate::tmt::list_tasks();
@@ -56,9 +65,7 @@ impl App {
 
     pub fn task_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(p) = &mut self.task_picker else { return false };
-        if p.list.typed() {
-            p.error = None;
-        }
+        p.query_changed();
         if p.list.key(&self.keys, ev) {
             tx.instant();
             return true;
